@@ -1,42 +1,78 @@
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace Kelpie;
 
-public sealed class Session(ILanguageModel model, Workspace workspace)
+public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionModel? advisor = null,
+    IReadOnlyDictionary<string, Skill>? enabled = null, Action<Activity>? report = null)
 {
+    public Session(ILanguageModel model, Workspace workspace)
+        : this(new ModelCatalog("default", new Dictionary<string, ModelProfile>
+            { ["default"] = new(model, true) }), workspace) { }
+
+    private readonly Dictionary<string, Skill> skills = new(enabled ?? new Dictionary<string, Skill>());
+    private readonly ConcurrentQueue<User> steering = new(), followUps = new();
     private Message[] history = [];
     private int running;
-
     public IReadOnlyList<Message> History => Array.AsReadOnly(Volatile.Read(ref history));
+    public void Steer(string text) => steering.Enqueue(new(text));
+    public void FollowUp(string text) => followUps.Enqueue(new(text));
 
-    public async IAsyncEnumerable<string> SendAsync(string prompt,
+    public IAsyncEnumerable<string> SendAsync(string prompt, CancellationToken token = default)
+        => RunAsync(prompt, new(), token);
+
+    public async IAsyncEnumerable<string> RunAsync(string prompt, TurnOptions options,
         [EnumeratorCancellation] CancellationToken token = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(prompt);
         if (Interlocked.Exchange(ref running, 1) != 0)
             throw new InvalidOperationException("This session is busy.");
 
+        var pending = new List<Message>();
+        void Add(Message message)
+        {
+            report?.Invoke(new("message_start", Message: message));
+            pending.Add(message);
+            report?.Invoke(new("message_end", Message: message));
+        }
+
         try
         {
-            List<Message> pending = [.. history, new User(prompt)];
+            token.ThrowIfCancellationRequested();
+            report?.Invoke(new("agent_start"));
+            var (name, profile) = await models.SelectAsync(options.Model, prompt, advisor, token);
+            report?.Invoke(new("model", name));
+            var context = await Turn.ContextAsync(history, options, advisor, token);
+            var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, advisor, profile, token);
             var ids = new HashSet<string>();
+            User? next = new(prompt);
             while (true)
             {
                 token.ThrowIfCancellationRequested();
+                report?.Invoke(new("turn_start"));
+                if (next != null) Add(next);
+                while (steering.TryDequeue(out var update)) Add(update);
+
                 var text = new StringBuilder();
-                ReadCall? call = null;
-                await foreach (var item in model.StreamAsync(pending.ToArray(), token))
+                List<ReadCall> calls = [];
+                report?.Invoke(new("message_start", Message: new Assistant("", [])));
+                await foreach (var item in profile.Provider.StreamAsync(
+                    [guidance, .. context, .. pending], token))
                 {
                     token.ThrowIfCancellationRequested();
                     switch (item)
                     {
-                        case Delta delta when call == null:
+                        case Delta delta:
                             text.Append(delta.Text);
+                            report?.Invoke(new("message_update", delta.Text));
                             yield return delta.Text;
                             break;
-                        case Request request when call == null && request.Call != null:
-                            call = request.Call;
+                        case Request request when request.Call != null:
+                            if (string.IsNullOrWhiteSpace(request.Call.Id) ||
+                                !ids.Add(request.Call.Id) || ids.Count > 32)
+                                throw new InvalidDataException("Invalid call ID or tool limit exceeded.");
+                            calls.Add(request.Call);
                             break;
                         default:
                             throw new InvalidDataException("Unexpected model event.");
@@ -44,21 +80,35 @@ public sealed class Session(ILanguageModel model, Workspace workspace)
                 }
 
                 token.ThrowIfCancellationRequested();
-                pending.Add(new Assistant(text.ToString(), call));
-                if (call == null)
+                var answer = new Assistant(text.ToString(), calls.AsReadOnly());
+                pending.Add(answer);
+                report?.Invoke(new("message_end", Message: answer));
+                foreach (var call in calls)
                 {
-                    Volatile.Write(ref history, pending.ToArray());
-                    yield break;
+                    token.ThrowIfCancellationRequested();
+                    report?.Invoke(new("tool_execution_start", Call: call));
+                    var result = call.Name == "skill" && options.Skills == null &&
+                        skills.TryGetValue(call.Resource, out var skill)
+                        ? new Result(call.Id, true, await skill.Load(token))
+                        : await workspace.ExecuteAsync(call, token, options.ReadOnly, advisor, report);
+                    result = result with { Tool = call.Name };
+                    report?.Invoke(new("tool_execution_end", Message: result, Call: call));
+                    Add(result);
                 }
-
-                if (!ids.Add(call.Id) || ids.Count > 8)
-                    throw new InvalidDataException("Repeated call ID or tool limit exceeded.");
-                pending.Add(await workspace.ExecuteAsync(call, token));
+                token.ThrowIfCancellationRequested();
+                Volatile.Write(ref history, (Message[])[.. history, .. pending]);
+                context = [.. context, .. pending];
+                pending.Clear();
+                report?.Invoke(new("turn_end", Message: answer));
+                next = null;
+                if (calls.Count > 0 || !steering.IsEmpty) continue;
+                if (!followUps.TryDequeue(out next)) yield break;
             }
         }
         finally
         {
             Volatile.Write(ref running, 0);
+            report?.Invoke(new("agent_end", token.IsCancellationRequested ? "cancelled" : ""));
         }
     }
 }

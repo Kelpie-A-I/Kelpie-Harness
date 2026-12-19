@@ -2,4 +2,5 @@
   <Project Path="Checks/Checks.csproj" />
   <Project Path="Core/Core.csproj" />
   <Project Path="Demo/Demo.csproj" />
+  <Project Path="Providers/Providers.csproj" />
 </Solution>

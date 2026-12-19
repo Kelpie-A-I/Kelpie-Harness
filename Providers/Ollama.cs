@@ -7,15 +7,16 @@ public sealed class Ollama(HttpClient client, string model) : ILanguageModel
 {
     private static object Encode(Message message) => message switch
     {
+        Instructions instructions => new { role = "system", content = instructions.Text },
         User user => new { role = "user", content = user.Text },
-        Assistant { Call: ReadCall call } answer => new
+        Assistant { Calls.Count: > 0 } answer => new
         {
             role = "assistant", content = answer.Text,
-            tool_calls = new[] { new { function = new { name = call.Name,
-                arguments = new { resource = call.Resource } } } }
+            tool_calls = answer.Calls.Select(call => new { function = new { name = call.Name,
+                arguments = new { resource = call.Resource } } })
         },
         Assistant answer => new { role = "assistant", content = answer.Text },
-        Result result => new { role = "tool", tool_name = "read",
+        Result result => new { role = "tool", tool_name = result.Tool,
             content = JsonSerializer.Serialize(new { result.Success, result.Text }) },
         _ => throw new InvalidDataException()
     };
@@ -23,27 +24,18 @@ public sealed class Ollama(HttpClient client, string model) : ILanguageModel
     public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
         [EnumeratorCancellation] CancellationToken token)
     {
-        var read = new
-        {
-            name = "read", description = "Read the workspace resource named note.",
-            parameters = new
-            {
-                type = "object", properties = new { resource = new { type = "string" } },
-                required = new[] { "resource" }, additionalProperties = false
-            }
-        };
         using var request = new HttpRequestMessage(HttpMethod.Post, "api/chat")
         {
             Content = JsonContent.Create(new
             {
                 model, stream = true, messages = history.Select(Encode),
-                tools = new[] { new { type = "function", function = read } }
+                tools = Functions.Definitions
             })
         };
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
         response.EnsureSuccessStatusCode();
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(token));
-        ReadCall? call = null;
+        List<ReadCall> batch = [];
         while (await reader.ReadLineAsync(token) is { } line)
         {
             using var document = JsonDocument.Parse(line);
@@ -57,16 +49,15 @@ public sealed class Ollama(HttpClient client, string model) : ILanguageModel
                 {
                     var function = entry.GetProperty("function");
                     var args = function.GetProperty("arguments");
-                    if (call != null || function.GetProperty("name").GetString() != "read" ||
-                        args.EnumerateObject().Count() != 1 ||
-                        args.GetProperty("resource").GetString() is not string resource)
-                        throw new InvalidDataException("Expected a single read request.");
-                    call = new ReadCall(Guid.NewGuid().ToString(), "read", resource);
+                    batch.Add(Functions.Parse(Guid.NewGuid().ToString(),
+                        function.GetProperty("name").GetString(), args));
                 }
             }
             if (root.GetProperty("done").GetBoolean())
             {
-                if (call != null) yield return new Request(call);
+                if (root.TryGetProperty("done_reason", out var reason) && reason.GetString() == "length")
+                    throw new InvalidDataException("Truncated response.");
+                foreach (var call in batch) yield return new Request(call);
                 yield break;
             }
         }

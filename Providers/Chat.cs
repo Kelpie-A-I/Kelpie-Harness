@@ -1,0 +1,99 @@
+using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json;
+
+namespace Kelpie.Providers;
+
+public sealed class Chat(HttpClient client, Uri endpoint, string model, string? key = null) : ILanguageModel
+{
+    private static object Encode(Message message) => message switch
+    {
+        Instructions system => new { role = "system", content = system.Text },
+        User user => new { role = "user", content = user.Text },
+        Assistant { Calls.Count: > 0 } answer => new
+        {
+            role = "assistant", content = answer.Text,
+            tool_calls = answer.Calls.Select(call => new
+            {
+                id = call.Id, type = "function",
+                function = new { name = call.Name, arguments = JsonSerializer.Serialize(new { resource = call.Resource }) }
+            })
+        },
+        Assistant answer => new { role = "assistant", content = answer.Text },
+        Result result => new { role = "tool", tool_call_id = result.Id,
+            content = JsonSerializer.Serialize(new { result.Success, result.Text }) },
+        _ => throw new InvalidDataException()
+    };
+
+    private sealed class Partial
+    {
+        public string? Id, Name;
+        public readonly StringBuilder Arguments = new();
+    }
+
+    public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
+        [EnumeratorCancellation] CancellationToken token)
+    {
+        if (endpoint.Scheme != "https" && (!endpoint.IsLoopback || key != null))
+            throw new InvalidOperationException("Remote providers require HTTPS.");
+        var payload = new Dictionary<string, object>
+        {
+            ["model"] = model, ["stream"] = true, ["messages"] = history.Select(Encode),
+            ["tools"] = Functions.Definitions
+        };
+        if (history.OfType<Instructions>().FirstOrDefault()?.Effort is string effort)
+            payload["reasoning_effort"] = effort;
+        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+        {
+            Content = JsonContent.Create(payload)
+        };
+        if (key != null) request.Headers.Authorization = new("Bearer", key);
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+        response.EnsureSuccessStatusCode();
+        using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(token));
+        var calls = new SortedDictionary<int, Partial>();
+        string? finish = null;
+        while (await reader.ReadLineAsync(token) is { } line)
+        {
+            if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+            var data = line[5..].Trim();
+            if (data == "[DONE]")
+            {
+                if (finish is not ("stop" or "tool_calls") || calls.Count > 0 && finish != "tool_calls")
+                    throw new InvalidDataException("Incomplete generation.");
+                foreach (var call in calls.Values)
+                {
+                    using var json = JsonDocument.Parse(call.Arguments.ToString());
+                    yield return new Request(Functions.Parse(call.Id ?? Guid.NewGuid().ToString("N"),
+                        call.Name, json.RootElement));
+                }
+                yield break;
+            }
+
+            using var chunk = JsonDocument.Parse(data);
+            var choices = chunk.RootElement.GetProperty("choices");
+            if (choices.GetArrayLength() == 0) continue;
+            var choice = choices[0];
+            if (finish != null) throw new InvalidDataException("Data after finish.");
+            if (choice.TryGetProperty("finish_reason", out var reason)) finish = reason.GetString();
+            var delta = choice.GetProperty("delta");
+            if (delta.TryGetProperty("content", out var content) && content.GetString() is { } text)
+                yield return new Delta(text);
+            if (!delta.TryGetProperty("tool_calls", out var batch) || batch.ValueKind != JsonValueKind.Array)
+                continue;
+            foreach (var fragment in batch.EnumerateArray())
+            {
+                var index = fragment.GetProperty("index").GetInt32();
+                if (index is < 0 or >= 32) throw new InvalidDataException();
+                if (!calls.TryGetValue(index, out var part)) calls[index] = part = new();
+                if (fragment.TryGetProperty("id", out var id)) part.Id = id.GetString();
+                if (!fragment.TryGetProperty("function", out var function)) continue;
+                if (function.TryGetProperty("name", out var name)) part.Name = name.GetString();
+                if (function.TryGetProperty("arguments", out var args)) part.Arguments.Append(args.GetString());
+                if (part.Arguments.Length > 65536) throw new InvalidDataException();
+            }
+        }
+        throw new EndOfStreamException("Incomplete chat stream.");
+    }
+}
