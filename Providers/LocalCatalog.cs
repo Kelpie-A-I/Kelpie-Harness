@@ -18,6 +18,7 @@ public sealed class LocalCatalog(HttpClient client, string directory) : IDisposa
     private const string ServerHash = "986a28507e102befd988dea0c351f04ae808a79dad4f491174453bef0e4b647c";
     private const string ModelHash = "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031";
     private readonly SemaphoreSlim gate = new(1);
+    private readonly HttpClient inference = new(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
     private Process? process;
     private Uri? managed;
     public ModelProfile? Installed { get; private set; }
@@ -50,7 +51,7 @@ public sealed class LocalCatalog(HttpClient client, string directory) : IDisposa
         timeout.CancelAfter(TimeSpan.FromSeconds(3));
         try
         {
-            using var json = await client.GetFromJsonAsync<JsonDocument>(new Uri(root, "v1/models"), timeout.Token);
+            using var json = await inference.GetFromJsonAsync<JsonDocument>(new Uri(root, "v1/models"), timeout.Token);
             return json!.RootElement.GetProperty("data").EnumerateArray()
                 .Any(item => item.GetProperty("id").GetString() == Model);
         }
@@ -88,11 +89,15 @@ public sealed class LocalCatalog(HttpClient client, string directory) : IDisposa
                 var port = ((IPEndPoint)listener.LocalEndpoint).Port;
                 listener.Stop();
                 managed = root = new Uri($"http://127.0.0.1:{port}/");
+                var credential = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+                var credentialPath = Path.Combine(runtimePath, "key");
+                await File.WriteAllTextAsync(credentialPath, credential, token);
+                inference.DefaultRequestHeaders.Authorization = new("Bearer", credential);
                 var start = new ProcessStartInfo(Path.Combine(runtimePath, "llama-" + Version, "llama-server"))
                 {
                     UseShellExecute = false, WorkingDirectory = runtimePath,
                     ArgumentList = { "-m", file, "--alias", Model, "--host", "127.0.0.1",
-                        "--port", port.ToString(), "--offline", "--no-webui", "--reasoning", "off",
+                        "--port", port.ToString(), "--api-key-file", credentialPath, "--offline", "--no-webui", "--reasoning", "off",
                         "--jinja", "--ctx-size", "4096", "--parallel", "1", "--threads", "4" }
                 };
                 start.Environment.Clear();
@@ -107,7 +112,7 @@ public sealed class LocalCatalog(HttpClient client, string directory) : IDisposa
             }
             progress("Checking inference");
             var endpoint = new Uri(root, "v1/chat/completions");
-            using var probe = await client.PostAsJsonAsync(endpoint, new
+            using var probe = await inference.PostAsJsonAsync(endpoint, new
             {
                 model = Model, messages = new[] { new { role = "user", content = "Say hello." } },
                 max_tokens = 16
@@ -117,7 +122,7 @@ public sealed class LocalCatalog(HttpClient client, string directory) : IDisposa
             if (string.IsNullOrWhiteSpace(result!.RootElement.GetProperty("choices")[0]
                 .GetProperty("message").GetProperty("content").GetString()))
                 throw new IOException("No model output.");
-            return Installed = new(new Chat(client, endpoint, Model), true);
+            return Installed = new(new Chat(inference, endpoint, Model), true);
         }
         catch { Stop(); throw; }
         finally { gate.Release(); }
@@ -126,6 +131,7 @@ public sealed class LocalCatalog(HttpClient client, string directory) : IDisposa
     private string? runtimePath;
     private void Stop()
     {
+        inference.DefaultRequestHeaders.Authorization = null;
         Installed = null;
         managed = null;
         if (process is { HasExited: false }) { process.Kill(true); process.WaitForExit(); }
@@ -134,5 +140,5 @@ public sealed class LocalCatalog(HttpClient client, string directory) : IDisposa
         if (runtimePath != null) Directory.Delete(runtimePath, true);
         runtimePath = null;
     }
-    public void Dispose() => Stop();
+    public void Dispose() { Stop(); inference.Dispose(); }
 }

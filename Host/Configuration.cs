@@ -1,0 +1,45 @@
+using Kelpie;
+using Kelpie.Providers;
+using Kelpie.Runtime;
+
+public sealed class Configuration(HttpClient client, LocalCatalog catalog)
+{
+    public string? RemoteName { get; } = Environment.GetEnvironmentVariable("KELPIE_MODEL");
+    private readonly string? key = Environment.GetEnvironmentVariable("KELPIE_API_KEY");
+    private readonly string? url = Environment.GetEnvironmentVariable("KELPIE_CHAT_URL");
+    private readonly string? snapKey = Environment.GetEnvironmentVariable("SUBQ_API_KEY");
+    public bool CanUseSnap => !string.IsNullOrWhiteSpace(snapKey);
+    public bool CanUseExternal => !string.IsNullOrWhiteSpace(RemoteName) && !string.IsNullOrWhiteSpace(key)
+        && Uri.TryCreate(url, UriKind.Absolute, out var endpoint) && endpoint.Scheme == "https";
+
+    public Dictionary<string, ModelProfile> Models()
+    {
+        Dictionary<string, ModelProfile> profiles = [];
+        if (catalog.Installed != null) profiles.Add("local", catalog.Installed);
+        if (CanUseExternal)
+            profiles.Add("external", new(new Chat(client, new Uri(url!), RemoteName!, key)));
+        return profiles;
+    }
+
+    public Conversation Open(string project, ApprovalMode mode, bool snap)
+    {
+        var grants = new Dictionary<string, ReadGrant>
+        {
+            ["note"] = new(_ => Task.FromResult("The lighthouse opens at sunrise."), EligibleForAutomaticApproval: true)
+        };
+        // Freeze only files explicitly selected by the host. Model input is never used as a path.
+        if (Environment.GetEnvironmentVariable("KELPIE_FILES") is string files)
+        {
+            foreach (string path in files.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                using var input = File.OpenRead(path);
+                if (input.Length > 65536) throw new IOException("Workspace file exceeds 64 KiB.");
+                using var reader = new StreamReader(input);
+                var snapshot = reader.ReadToEnd();
+                grants.Add("file/" + Path.GetFileName(path), new(_ => Task.FromResult(snapshot)));
+            }
+        }
+        return new Conversation(project, new ModelCatalog("local", Models()), grants, mode,
+            snap && CanUseSnap ? new Snap(client, snapKey!) : null);
+    }
+}

@@ -3,13 +3,23 @@
 @using Kelpie.Runtime
 @using Microsoft.AspNetCore.Components.Web
 @implements IDisposable
-@inject HttpClient Client
+@inject Configuration Config
 @inject LocalCatalog Catalog
 @inject Shared State
 
 <main>
     <h1>Kelpie Harness</h1>
     <small>Local workspace · Session console</small>
+    @if (!unlocked)
+    {
+        <section>
+            <input type="password" aria-label="Session token" placeholder="Session token" @bind="secret" />
+            <button @onclick="Unlock">Unlock</button>
+            <small>@error</small>
+        </section>
+    }
+    else
+    {
     <section>
         <strong>@LocalCatalog.Model</strong>
         <button disabled="@(busy || Catalog.Installed != null)" @onclick="Install">Install</button>
@@ -20,7 +30,7 @@
             <select @bind="model" disabled="@busy">
                 <option value="">Automatic</option>
                 @if (Catalog.Installed != null) { <option value="local">Local Qwen3</option> }
-                @if (remote != null) { <option value="external">External · @remoteName</option> }
+                @if (Config.CanUseExternal) { <option value="external">External · @Config.RemoteName</option> }
             </select>
         </label>
         <label>Approval
@@ -28,7 +38,7 @@
                 @foreach (var policy in Enum.GetValues<ApprovalMode>()) { <option>@policy</option> }
             </select>
         </label>
-        @if (snapKey != null)
+        @if (Config.CanUseSnap)
         {
             <label><input type="checkbox" disabled="@(session != null)" @bind="snap" />
                 Use Snap for decisions (shares task data and uses credits)</label>
@@ -66,16 +76,25 @@
         </section>
         <small>@error</small>
     </article>
+    }
 </main>
 
 @code {
     string status = "Linux x64 · 634 MiB", prompt = "Read the resource note. When does the lighthouse open?";
     string model = "", phase = "", stream = "", reply = "", error = "";
-    string? remoteName = Environment.GetEnvironmentVariable("KELPIE_MODEL");
-    ModelProfile? remote;
-    string? snapKey = Environment.GetEnvironmentVariable("SUBQ_API_KEY");
     bool busy, snap;
-    bool Ready => model == "external" ? remote != null : Catalog.Installed != null;
+    string secret = "";
+    bool unlocked = string.IsNullOrEmpty(Environment.GetEnvironmentVariable("KELPIE_SESSION_TOKEN"));
+
+    void Unlock()
+    {
+        var expected = Environment.GetEnvironmentVariable("KELPIE_SESSION_TOKEN") ?? "";
+        unlocked = System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+            System.Text.Encoding.UTF8.GetBytes(secret), System.Text.Encoding.UTF8.GetBytes(expected));
+        secret = "";
+        error = unlocked ? "" : "Invalid session token.";
+    }
+    bool Ready => model == "external" ? Config.CanUseExternal : Catalog.Installed != null;
     ApprovalMode mode = ApprovalMode.Ask;
     Conversation? session;
     Interaction? pending;
@@ -84,9 +103,6 @@
 
     protected override void OnInitialized()
     {
-        if (Environment.GetEnvironmentVariable("KELPIE_API_KEY") is string key && remoteName != null &&
-            Environment.GetEnvironmentVariable("KELPIE_CHAT_URL") is string url)
-            remote = new(new Chat(Client, new Uri(url), remoteName, key));
         if (Catalog.Installed != null) status = "Ready";
     }
 
@@ -110,15 +126,7 @@
 
     Conversation Open()
     {
-        var profiles = new Dictionary<string, ModelProfile>();
-        if (Catalog.Installed != null) profiles.Add("local", Catalog.Installed);
-        if (remote != null) profiles.Add("external", remote);
-        var grants = new Dictionary<string, ReadGrant>
-        {
-            ["note"] = new(_ => Task.FromResult("The lighthouse opens at sunrise."))
-        };
-        var conversation = State.Open(new Conversation("local", new("local", profiles), grants, mode,
-            snap && snapKey != null ? new Snap(Client, snapKey) : null));
+        var conversation = State.Open(Config.Open("local", mode, snap));
         watch = new();
         _ = Observe(conversation, watch.Token);
         return conversation;

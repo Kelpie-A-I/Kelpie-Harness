@@ -93,7 +93,73 @@ internal static class Integration
         var chat = new Chat(http, new Uri("https://fixture.invalid/chat"), "fixture", "key");
         var batch = await chat.StreamAsync([new User("read")], token).ToArrayAsync(token);
         check(batch is [Request { Call.Resource: "one" }], "Chat provider assembles fragmented arguments");
+        var truncated = new Session(new Incomplete(), allowed);
+        var before = reads;
+        try
+        {
+            await truncated.SendAsync("truncate", token).ToArrayAsync(token);
+            throw new Exception("Expected incomplete stream");
+        }
+        catch (EndOfStreamException)
+        {
+            check(before == reads && truncated.History.Count == 0, "Incomplete batches are never dispatched");
+        }
+
+        var illegal = new Advisor(_ => "external");
+        check((await catalog.SelectAsync(null, "test", illegal, token)).Name == "local",
+            "Automatic selection rejects an unauthorized model");
+        var mandatory = new Workspace(new Dictionary<string, ReadGrant>
+        {
+            ["edit"] = new(_ => throw new Exception("Confirmation bypass"), MandatoryConfirmation: true)
+        }, ApprovalMode.FullAccess);
+        check(!(await mandatory.ExecuteAsync(new("id", "read", "edit"), token)).Success,
+            "Mandatory confirmations survive Full Access");
+
+        var steered = new Fake([new Delta("initial")], [new Delta("changed")]);
+        var steerSession = new Session(steered, allowed);
+        await foreach (var chunk in steerSession.SendAsync("original", token))
+            if (chunk == "initial") steerSession.Steer("new direction");
+        check(steered.Inputs[1].Last() is User("new direction"), "Steering precedes natural termination");
+
+        var compact = new Fake([new Delta("first")], [new Delta("second")], [new Delta("third")]);
+        var compactSession = new Session(new("m", new Dictionary<string, ModelProfile> { ["m"] = new(compact, true) }),
+            allowed, new Advisor(choice => choice.Point == Decision.Context ? "compact" : "unsupported"));
+        foreach (var text in new[] { "one", "two", "three" })
+            await compactSession.RunAsync(text, new(ContextTurns: 2), token).ToArrayAsync(token);
+        check(compactSession.History.Count == 6 && compact.Inputs.Last().OfType<Assistant>().Count() == 1,
+            "Context advice preserves complete canonical history");
+
+        var judge = new Fake([new Delta("ready")], [new Delta("complete")]);
+        var checkedWorker = new Conversation("test", new("m", new Dictionary<string, ModelProfile>
+            { ["m"] = new(judge, true) }), grants);
+        var verified = new Master(new Shared(), broken).Delegate(checkedWorker, "validate",
+            [new("test passes", _ => Task.FromResult(new Evidence(true, "exit status 0")))], new(), token);
+        check((await verified.Completion).Evaluation.Complete && judge.Inputs.Count == 2,
+            "LLM evaluates verified evidence when the advisor is unavailable");
+
+        var cancelled = new Conversation("test", new("m", new Dictionary<string, ModelProfile>
+            { ["m"] = new(new Fake([new Request(new("id", "read", "one"))]), true) }), grants);
+        var inFlight = cancelled.RunAsync("wait", new(), token);
+        await foreach (var item in cancelled.Watch(0, token))
+            if (item.Interaction != null) { cancelled.Cancel(); break; }
+        try { await inFlight; throw new Exception("Cancellation failed"); }
+        catch (OperationCanceledException)
+        {
+            check(cancelled.Agent.History.Count == 0 && reads == before, "Consumer cancellation interrupts approval");
+        }
     }
+
+    private sealed class Incomplete : ILanguageModel
+    {
+        public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
+            [EnumeratorCancellation] CancellationToken token)
+        {
+            await Task.Yield();
+            yield return new Request(new("id", "read", "one"));
+            throw new EndOfStreamException();
+        }
+    }
+
 
     private sealed class Fake(params ModelEvent[][] replies) : ILanguageModel
     {

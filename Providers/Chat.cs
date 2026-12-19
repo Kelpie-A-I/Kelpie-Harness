@@ -42,6 +42,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             ["model"] = model, ["stream"] = true, ["messages"] = history.Select(Encode),
             ["tools"] = Functions.Definitions
         };
+        if (endpoint.IsLoopback) payload["temperature"] = 0;
         if (history.OfType<Instructions>().FirstOrDefault()?.Effort is string effort)
             payload["reasoning_effort"] = effort;
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)

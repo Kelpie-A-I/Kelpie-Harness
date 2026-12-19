@@ -30,30 +30,14 @@ internal static class SessionApi
             return Results.Ok(LocalCatalog.Model);
         });
 
-        api.MapPost("/", (Start start, Shared state, LocalCatalog catalog, HttpClient http) =>
+        api.MapPost("/", (Start start, Shared state, Configuration config) =>
         {
             if (string.IsNullOrWhiteSpace(start.Project) || !Enum.IsDefined(start.Approval))
                 return Results.BadRequest();
-            var profiles = new Dictionary<string, ModelProfile>();
-            if (catalog.Installed is { } local) profiles.Add("local", local);
-            if (Environment.GetEnvironmentVariable("KELPIE_API_KEY") is string key &&
-                Environment.GetEnvironmentVariable("KELPIE_CHAT_URL") is string url &&
-                Environment.GetEnvironmentVariable("KELPIE_MODEL") is string model)
-                profiles.Add("external", new(new Chat(http, new Uri(url), model, key)));
+            var profiles = config.Models();
             if (profiles.Count == 0) return Results.Conflict("Install or configure a model first.");
-            IDecisionModel? advisor = null;
-            if (start.Snap)
-            {
-                if (Environment.GetEnvironmentVariable("SUBQ_API_KEY") is not string snapKey)
-                    return Results.Conflict("Snap is unavailable.");
-                advisor = new Snap(http, snapKey);
-            }
-
-            var conversation = state.Open(new Conversation(start.Project, new ModelCatalog("local", profiles),
-                new Dictionary<string, ReadGrant>
-                {
-                    ["note"] = new(_ => Task.FromResult("The lighthouse opens at sunrise."))
-                }, start.Approval, advisor));
+            if (start.Snap && !config.CanUseSnap) return Results.Conflict("Snap is unavailable.");
+            var conversation = state.Open(config.Open(start.Project, start.Approval, start.Snap));
             return Results.Ok(new { conversation.Id, Models = profiles.Keys });
         });
 
