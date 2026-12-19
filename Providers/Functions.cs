@@ -72,7 +72,7 @@ internal static class Functions
         {
             "codemode" => "code", "ask_user" => "question", "tool_search" => "query",
             "read" when args.TryGetProperty("path", out _) && !args.TryGetProperty("resource", out _) => null,
-            "read" or "ask" or "skill" or "code" => "resource", _ => null
+            "read" or "ask" or "skill" or "recall" or "code" => "resource", _ => null
         };
         if (field == null) return new(id, name, args.GetRawText());
         if (fields.Length != 1 || !args.TryGetProperty(field, out var value) || value.ValueKind != JsonValueKind.String)

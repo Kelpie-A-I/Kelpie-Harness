@@ -30,6 +30,34 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
         return (followUp ? FollowUpMode : SteeringMode) == QueueMode.All ? queue.ToArray() : queue.Take(1).ToArray();
     }
 
+    public SessionState Capture()
+    {
+        lock (lifecycle)
+        {
+            if (active != null) throw new InvalidOperationException("Cannot checkpoint an active run.");
+            return new(history.ToArray(), workspace.Todos.Snapshot.ToArray(), workspace.Scripts.Snapshot(),
+                workspace.Scripts.SavedOutputs(), steering.ToArray(), followUps.ToArray(), SteeringMode, FollowUpMode);
+        }
+    }
+
+    public void Restore(SessionState snapshot)
+    {
+        lock (lifecycle)
+        {
+            if (active != null) throw new InvalidOperationException("Cannot replace an active run.");
+            Reset();
+            workspace.Scripts.Restore(snapshot);
+            workspace.Todos.Replace(snapshot.Todos);
+            foreach (var user in snapshot.Steering) steering.Enqueue(user);
+            foreach (var user in snapshot.FollowUps) followUps.Enqueue(user);
+            SteeringMode = snapshot.SteeringMode;
+            FollowUpMode = snapshot.FollowUpMode;
+            Volatile.Write(ref history, snapshot.Messages.Select(message =>
+                message is Assistant answer ? answer with { Calls = Array.AsReadOnly(answer.Calls.ToArray()) }
+                : message).ToArray());
+        }
+    }
+
     public void Reset()
     {
         lock (lifecycle)
@@ -42,26 +70,38 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
         }
     }
 
-    private async Task<Result> Dispatch(ReadCall call, TurnOptions options, CancellationToken token)
+    private async Task<Result> Dispatch(ReadCall call, TurnOptions options, CancellationToken token, bool nested = false)
     {
         token.ThrowIfCancellationRequested();
         report?.Invoke(new("tool_execution_start", Call: call));
         Result result;
         try
         {
-            var blocked = options.CodeMode switch
+            var blocked = !nested && options.CodeMode switch
             {
                 CodeExposure.Only => call.Name != "codemode",
                 CodeExposure.Off => call.Name is "codemode" or "code",
                 _ => false
             };
-            if (blocked || hooks?.BeforeTool != null && !await hooks.BeforeTool(call, token))
+            if (options.EvaluationOnly || blocked || hooks?.BeforeTool != null && !await hooks.BeforeTool(call, token))
                 result = new(call.Id, false, "Tool disabled by session policy.");
             else if (call.Name == "skill" && options.Skills == null &&
                 skills.TryGetValue(call.Resource, out var skill))
                 result = new(call.Id, true, await skill.Load(token));
+            else if (call.Name == "recall")
+            {
+                if (int.TryParse(call.Resource, out var index) && index >= 0 && index < history.Length)
+                    result = new(call.Id, true, System.Text.Json.JsonSerializer.Serialize<Message>(history[index]));
+                else result = new(call.Id, false, "Unknown history index.");
+            }
             else
-                result = await workspace.ExecuteAsync(call, token, options.ReadOnly, advisor, report);
+            {
+                Dictionary<string, string> extras = [];
+                if (history.Length > 0) extras["recall"] = "Retrieve a message by zero-based index.";
+                if (skills.Count > 0 && options.Skills == null) extras["skill"] = "Load an enabled skill by name.";
+                result = await workspace.ExecuteAsync(call, token, options.ReadOnly, advisor, report,
+                    (child, ct) => Dispatch(child, options, ct, true), extras);
+            }
             if (hooks?.AfterTool != null && result.Success)
                 result = await hooks.AfterTool(call, result, token);
         }
@@ -129,6 +169,14 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
             var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, advisor, profile, token);
             report?.Invoke(new("mode", options.Mode.ToString()));
             var iterations = 0;
+            if (!options.EvaluationOnly && context.Length > 0 && context[0] is Instructions && guidance.Tools != null &&
+                options.CodeMode != CodeExposure.Only)
+            {
+                var withRecall = new Dictionary<string, string>(guidance.Tools)
+                    { ["recall"] = "Read an earlier message by zero-based resource index." };
+                guidance = guidance with { Tools = withRecall };
+                report?.Invoke(new("context_compacted", history.Length.ToString()));
+            }
             var ids = new HashSet<string>();
             User? next = input == null ? null : new(input);
             while (true)

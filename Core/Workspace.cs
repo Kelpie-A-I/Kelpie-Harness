@@ -8,11 +8,11 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     Func<string, CancellationToken, Task<string>>? clarify = null, Sandbox? sandbox = null,
     IReadOnlyList<ScriptModel>? models = null)
 {
-    private readonly CodeMode scripts = new();
+    internal readonly CodeMode Scripts = new();
     public Sandbox Isolation { get; } = sandbox ?? new();
     public TodoBoard Todos { get; } = new();
     private readonly ScriptModel[] scriptModels = models?.ToArray() ?? [];
-    public void Reset() { scripts.Clear(); Todos.Clear(); }
+    public void Reset() { Scripts.Clear(); Todos.Clear(); }
 
     public Dictionary<string, string> Tools(bool readOnly)
     {
@@ -61,7 +61,9 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
         resources.Where(x => (!readOnly && Isolation.Scope != SandboxScope.ReadOnly) || !x.Value.Mutates).Select(x => x.Key);
 
     public async Task<Result> ExecuteAsync(ReadCall call, CancellationToken token,
-        bool readOnly = false, IDecisionModel? advisor = null, Action<Activity>? report = null)
+        bool readOnly = false, IDecisionModel? advisor = null, Action<Activity>? report = null,
+        Func<ReadCall, CancellationToken, Task<Result>>? nestedDispatch = null,
+        IReadOnlyDictionary<string, string>? extraTools = null)
     {
         readOnly |= Isolation.Scope == SandboxScope.ReadOnly;
         token.ThrowIfCancellationRequested();
@@ -70,8 +72,12 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             || call.Resource.Length > 262144) return Denied();
 
         if (call.Name == "codemode")
-            return await scripts.Run(call, Tools(readOnly), readOnly ? [] : scriptModels,
-                (nested, ct) => ExecuteAsync(nested, ct, readOnly, advisor, report), token);
+        {
+            var tools = Tools(readOnly);
+            foreach (var pair in extraTools ?? new Dictionary<string, string>()) tools.TryAdd(pair.Key, pair.Value);
+            return await Scripts.Run(call, tools, readOnly ? [] : scriptModels,
+                nestedDispatch ?? ((nested, ct) => ExecuteAsync(nested, ct, readOnly, advisor, report)), token);
+        }
         try
         {
             if (call.Name == "todo") return Todos.Apply(call, report);
@@ -94,7 +100,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             if (keys.Length != 1 || call.Resource != "{}") return Denied();
             call = call with { Name = "read", Resource = keys[0] };
         }
-        if (call.Name == "read" && scripts.Output(call.Resource) is string stored)
+        if (call.Name == "read" && Scripts.Output(call.Resource) is string stored)
             return new(call.Id, true, stored);
         if (call.Name == "code")
         {
@@ -110,8 +116,9 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             var results = new List<string>();
             foreach (var key in steps)
             {
-                var result = await ExecuteAsync(new($"{call.Id}.{results.Count}", "read", key),
-                    token, readOnly, advisor, report);
+                var step = new ReadCall($"{call.Id}.{results.Count}", "read", key);
+                var result = nestedDispatch != null ? await nestedDispatch(step, token)
+                    : await ExecuteAsync(step, token, readOnly, advisor, report);
                 if (!result.Success) return result with { Id = call.Id };
                 results.Add(result.Text);
             }

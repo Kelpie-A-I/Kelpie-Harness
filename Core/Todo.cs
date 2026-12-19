@@ -9,6 +9,10 @@ public sealed class TodoBoard
     private readonly object sync = new();
     private readonly List<TodoItem> items = [];
     public IReadOnlyList<TodoItem> Snapshot { get { lock (sync) return items.ToArray(); } }
+    internal void Replace(TodoItem[] snapshot)
+    {
+        lock (sync) { items.Clear(); items.AddRange(snapshot); }
+    }
     internal void Clear() { lock (sync) items.Clear(); }
     internal Result Apply(ReadCall call, Action<Activity>? report)
     {

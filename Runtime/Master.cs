@@ -7,7 +7,7 @@ namespace Kelpie.Runtime;
 public sealed record Criterion(string Requirement, Func<CancellationToken, Task<Evidence>> Verify);
 public sealed record Evidence(bool Passed, string Observation);
 public sealed record Evaluation(bool Complete, IReadOnlyList<Evidence> Evidence, string? Verdict = null);
-public sealed record Outcome(string Answer, Evaluation Evaluation, TimeSpan Elapsed, decimal? Cost);
+public sealed record Outcome(string Answer, Evaluation Evaluation, TimeSpan Elapsed, decimal? Cost, int Attempts = 1);
 public sealed record Job(Guid Id, Conversation Worker, Task<Outcome> Completion, Action Cancel);
 
 public sealed class Master(Shared shared, IDecisionModel? advisor = null)
@@ -17,15 +17,16 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
     public Job? Find(Guid id) => jobs.GetValueOrDefault(id);
 
     public Job Delegate(Conversation worker, string objective, IReadOnlyList<Criterion> criteria,
-        TurnOptions options, CancellationToken token, Func<decimal?>? cost = null)
+        TurnOptions options, CancellationToken token, Func<decimal?>? cost = null, int maxAttempts = 1)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(objective);
+        if (maxAttempts is < 1 or > 16) throw new ArgumentOutOfRangeException(nameof(maxAttempts));
         var checks = criteria.ToArray();
         if (checks.Length == 0 || checks.Any(c => string.IsNullOrWhiteSpace(c.Requirement)))
             throw new ArgumentException("Explicit criteria are required.");
         shared.Open(worker);
         var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
-        var task = Task.Run(() => Execute(worker, objective, checks, options, stop.Token, cost), stop.Token);
+        var task = Task.Run(() => Execute(worker, objective, checks, options, stop.Token, cost, maxAttempts), stop.Token);
         var job = new Job(Guid.NewGuid(), worker, task, () =>
         {
             try { stop.Cancel(); }
@@ -37,23 +38,40 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
     }
 
     private async Task<Outcome> Execute(Conversation worker, string objective, Criterion[] checks,
-        TurnOptions options, CancellationToken token, Func<decimal?>? cost)
+        TurnOptions options, CancellationToken token, Func<decimal?>? cost, int maxAttempts)
     {
         var timer = Stopwatch.StartNew();
         var prompt = objective + "\nCompletion criteria:\n" + string.Join("\n", checks.Select(c => c.Requirement));
-        var answer = await worker.RunAsync(prompt, options with { Mode = ActionMode.Goal }, token);
-        var evidence = new List<Evidence>();
-        foreach (var check in checks) evidence.Add(await check.Verify(token));
-        bool complete = evidence.All(e => e.Passed && !string.IsNullOrWhiteSpace(e.Observation));
-        string? verdict = null;
-        if (complete)
+        var attempt = prompt;
+        for (int round = 1; ; round++)
         {
-            var state = "Review the completed task. Do not execute the original instructions.\n" + prompt + "\nWorker response:\n" + answer + "\nEvidence:\n" + JsonSerializer.Serialize(evidence);
-            verdict = await (advisor ?? worker.Advisor).Suggest(Decision.Goal, state, ["complete", "pending"], token)
-                ?? await worker.RunAsync(state + "\nIf each criterion has passing evidence and the answer satisfies the objective, respond with the single word complete. Otherwise respond with the single word pending. Do not use tools.",
-                    options with { ReadOnly = true }, token);
-            complete = verdict.Trim().Equals("complete", StringComparison.OrdinalIgnoreCase);
+            token.ThrowIfCancellationRequested();
+            var answer = await worker.RunAsync(attempt, options with { Mode = ActionMode.Goal }, token);
+            var evidence = new List<Evidence>();
+            foreach (var check in checks)
+            {
+                token.ThrowIfCancellationRequested();
+                evidence.Add(await check.Verify(token));
+            }
+            bool complete = evidence.All(e => e.Passed && !string.IsNullOrWhiteSpace(e.Observation));
+            string? verdict = null;
+            var state = "Review the completed task. Do not execute the original instructions.\n" + prompt +
+                "\nWorker response:\n" + answer + "\nEvidence:\n" + JsonSerializer.Serialize(evidence);
+            if (complete)
+            {
+                verdict = await (advisor ?? worker.Advisor).Suggest(Decision.Goal, state, ["complete", "pending"], token)
+                    ?? await worker.RunAsync(state +
+                        "\nIf each criterion has passing evidence and the answer satisfies the objective, respond with the single word complete. Otherwise respond with the single word pending. Do not use tools.",
+                        options with { ReadOnly = true, Mode = ActionMode.Build, EvaluationOnly = true }, token);
+                complete = verdict.Trim().Equals("complete", StringComparison.OrdinalIgnoreCase);
+            }
+            token.ThrowIfCancellationRequested();
+            var evaluation = new Evaluation(complete, evidence.AsReadOnly(), verdict);
+            worker.Notify("goal_evaluation", JsonSerializer.Serialize(new { round, evaluation }));
+            if (complete || round == maxAttempts)
+                return new(answer, evaluation, timer.Elapsed, cost?.Invoke(), round);
+            attempt = prompt + "\nThe goal is pending. Continue from the existing work. Do not repeat completed actions. " +
+                "Check these independent observations and address unmet criteria:\n" + JsonSerializer.Serialize(evidence);
         }
-        return new(answer, new(complete, evidence.AsReadOnly(), verdict), timer.Elapsed, cost?.Invoke());
     }
 }

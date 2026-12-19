@@ -10,6 +10,7 @@ public sealed class Conversation
 {
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource<string>> waiting = new();
     private readonly SemaphoreSlim interactionLock = new(1);
+    private readonly Func<Conversation> createBranch;
     private readonly object sync = new();
     private readonly List<Event> events = [];
     private readonly List<Channel<Event>> subscribers = [];
@@ -29,6 +30,10 @@ public sealed class Conversation
         IReadOnlyDictionary<string, Skill>? skills = null, Sandbox? sandbox = null,
         IReadOnlyList<ScriptModel>? scriptModels = null)
     {
+        var granted = new Dictionary<string, ReadGrant>(grants, StringComparer.Ordinal);
+        var catalog = skills?.ToDictionary();
+        var configuredModels = scriptModels?.ToArray();
+        createBranch = () => new Conversation(project, models, granted, mode, advisor, catalog, sandbox, configuredModels);
         Project = project;
         Approval = mode;
         Advisor = advisor;
@@ -37,6 +42,22 @@ public sealed class Conversation
             clarify: (text, token) => Ask("question", text, token), sandbox: sandbox, models: scriptModels);
         Agent = new Session(models, Permissions, advisor, skills, activity => Publish(activity, null));
     }
+
+    public Conversation Fork()
+    {
+        lock (sync)
+        {
+            if (current != null || !waiting.IsEmpty) throw new InvalidOperationException("Session is active.");
+            var copy = createBranch();
+            copy.Agent.Restore(Agent.Capture());
+            copy.Mode = Mode;
+            copy.interrupted = interrupted;
+            copy.Notify("fork", Id.ToString());
+            return copy;
+        }
+    }
+
+    internal void Notify(string kind, string detail) => Publish(new(kind, detail), null);
 
     private void Publish(Activity? activity, Interaction? interaction)
     {

@@ -8,6 +8,8 @@ internal static class Turn
         IReadOnlyDictionary<string, Skill> skills, Workspace workspace, IDecisionModel? advisor,
         ModelProfile profile, CancellationToken token)
     {
+        if (options.EvaluationOnly)
+            return new("Review the supplied evidence. Reply with complete or pending.", Tools: new Dictionary<string, string>());
         var tools = workspace.Catalog(options.ReadOnly).ToArray();
         var catalog = workspace.Tools(options.ReadOnly);
         var first = await advisor.Suggest(Decision.Routing, prompt, tools.Concat(catalog.Keys), token);
@@ -44,7 +46,11 @@ internal static class Turn
             selected = chosen == null || chosen == "(none)" ? [] : [chosen];
         }
         foreach (var name in selected ?? [])
-            text += "\n" + await skills[name].Load(token);
+        {
+            if (name == null || !skills.TryGetValue(name, out var skill))
+                throw new ArgumentException("Unknown or disabled skill.");
+            text += "\n" + await skill.Load(token);
+        }
 
         string? effort = null;
         if (profile.SupportsReasoning)
@@ -68,8 +74,14 @@ internal static class Turn
                 ["keep", "compact"], token) == "compact") limit = Math.Max(1, limit / 2);
         if (starts.Length <= limit) return history;
         var cut = starts[^limit];
-        var earlier = history[..cut].OfType<User>().Select(u => u.Text);
-        return [new Instructions("Earlier user requests (historical only): " +
+        var earlier = history[..cut].Index().Select(entry => entry.Item switch
+        {
+            User user => $"[{entry.Index}] User: {user.Text}",
+            Assistant message => $"[{entry.Index}] Assistant: {message.Text[..Math.Min(160, message.Text.Length)]}",
+            Result result => $"[{entry.Index}] Tool: {result.Tool}, success={result.Success}",
+            _ => $"[{entry.Index}] Archived"
+        });
+        return [new Instructions("Historical messages. Use recall with a message index for exact text. " +
             JsonSerializer.Serialize(earlier)), .. history[cut..]];
     }
 }

@@ -13,6 +13,14 @@ internal sealed class CodeMode
     private readonly SemaphoreSlim gate = new(1);
     private readonly ConcurrentDictionary<string, string> outputs = new();
     public string? Output(string key) => outputs.GetValueOrDefault(key);
+    internal Dictionary<string, JsonElement> Snapshot() => new(store, StringComparer.Ordinal);
+    internal Dictionary<string, string> SavedOutputs() => new(outputs, StringComparer.Ordinal);
+    internal void Restore(SessionState snapshot)
+    {
+        Clear();
+        foreach (var pair in snapshot.Store) store[pair.Key] = pair.Value.Clone();
+        foreach (var pair in snapshot.Outputs) outputs[pair.Key] = pair.Value;
+    }
     public void Clear() { store.Clear(); outputs.Clear(); }
 
     private static async IAsyncEnumerable<string> Lines(StreamReader stream,

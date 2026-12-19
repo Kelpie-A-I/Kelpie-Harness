@@ -107,5 +107,55 @@ internal static class Workflows
         await off.RunAsync("test",new(CodeMode:CodeExposure.Off),token).ToArrayAsync(token);
         check(!only.History.OfType<Result>().Single().Success && !off.History.OfType<Result>().Single().Success
             && mutations == 0, "Code Mode exposure is enforced at dispatch");
+        var fork = ui.Fork();
+        await fork.UpdateTodoAsync("""{"action":"add","text":"Branch only"}""",token);
+        check(fork.Agent.History.Count == ui.Agent.History.Count &&
+            fork.Permissions.Todos.Snapshot.Count == 2 && ui.Permissions.Todos.Snapshot.Count == 1,
+            "Forked sessions isolate TODO updates");
+
+        var attempts = 0;
+        var retry = new Conversation("test", new("m", new Dictionary<string,ModelProfile>
+            { ["m"] = new(new Stub([new Delta("first")],[new Delta("revised")]), true) }), grants);
+        var retried = await new Master(new(), advisor).Delegate(retry, "verify",
+            [new("criterion",_ => Task.FromResult(new Evidence(++attempts == 2,"observation")))],
+            new(), token, maxAttempts: 2).Completion;
+        check(retried.Attempts == 2 && retried.Evaluation.Complete && retried.Answer == "revised",
+            "Bounded goal attempts recheck fresh evidence");
+
+        var barrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int executing = 0;
+        async Task<string> Parallel(CancellationToken ct)
+        {
+            if (Interlocked.Increment(ref executing) == 2) barrier.SetResult();
+            await barrier.Task.WaitAsync(TimeSpan.FromSeconds(3),ct);
+            return "ok";
+        }
+        var batch = new Stub([new Request(new("a","read","probe")),new Request(new("b","read","probe"))],
+            [new Delta("done")]);
+        var parallel = new Session(batch,new Workspace(new Dictionary<string,ReadGrant>{["probe"] = new(Parallel,false)}));
+        await parallel.RunAsync("parallel",new(ParallelReads:true),token).ToArrayAsync(token);
+        check(parallel.History.OfType<Result>().ToArray() is [{Id:"a",Success:true},{Id:"b",Success:true}],
+            "Parallel reads overlap and preserve result order");
+
+        var queuedModel = new Stub([new Delta("a")],[new Delta("b")]);
+        var queued = new Session(queuedModel,new Workspace(grants)) { SteeringMode = QueueMode.All, FollowUpMode = QueueMode.All };
+        queued.Steer("s1"); queued.Steer("s2"); queued.FollowUp("f1"); queued.FollowUp("f2");
+        check(queued.PeekQueue().Count == 2 && queued.PeekQueue(true).Count == 2, "Inspect queues without consuming");
+        await queued.SendAsync("start",token).ToArrayAsync(token);
+        check(queuedModel.Inputs.Count == 2 && queued.History.OfType<User>().Select(m=>m.Text)
+            .SequenceEqual(["start","s1","s2","f1","f2"]), "Steering and follow-up delivery modes");
+        var checkpoint = System.Text.Json.JsonSerializer.Serialize(queued.Capture());
+        queued.Reset();
+        queued.Restore(System.Text.Json.JsonSerializer.Deserialize<SessionState>(checkpoint)!);
+        check(queued.History.Count == 7, "Serializable session state restores canonical messages");
+
+        var hooked = new Session(new ModelCatalog("m",new Dictionary<string,ModelProfile>
+        {
+            ["m"] = new(new Stub([new Request(new("s","codemode","return await Tools.Read(\"change\");"))],
+                [new Delta("done")]),true)
+        }),full,hooks:new AgentHooks { BeforeTool = (call,_) => Task.FromResult(call.Resource != "change") });
+        await hooked.SendAsync("nested",token).ToArrayAsync(token);
+        check(!hooked.History.OfType<Result>().Single().Success && mutations == 0,
+            "Host hooks apply to nested operations");
     }
 }
