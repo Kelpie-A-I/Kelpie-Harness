@@ -122,11 +122,12 @@ internal static class SessionApi
         {
             if (!state.TryGet(id, out var session)) return Results.NotFound();
             var options = command.Options ?? new();
-            if (command.Kind != "cancel" && string.IsNullOrWhiteSpace(command.Text)) return Results.BadRequest();
+            if (command.Kind is not ("cancel" or "continue") && string.IsNullOrWhiteSpace(command.Text)) return Results.BadRequest();
             try
             {
                 switch (command.Kind)
                 {
+                    case "continue": return Results.Ok(await session.ContinueAsync(options, token));
                     case "send": return Results.Ok(await session.RunAsync(command.Text, options, token));
                     case "plan": return Results.Ok(await session.PlanAsync(command.Text, options, token));
                     case "cancel": session.Cancel(); break;

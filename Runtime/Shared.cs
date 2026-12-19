@@ -75,7 +75,13 @@ public sealed class Conversation
         waiting.TryGetValue(id, out var task) && task.TrySetResult(answer);
     public void Cancel() { lock (sync) current?.Cancel(); }
 
-    public async Task<string> RunAsync(string prompt, TurnOptions options, CancellationToken token = default)
+    public Task<string> RunAsync(string prompt, TurnOptions options, CancellationToken token = default)
+        => ExecuteAsync(prompt, options, token);
+
+    public Task<string> ContinueAsync(TurnOptions options, CancellationToken token = default)
+        => ExecuteAsync(null, options, token);
+
+    private async Task<string> ExecuteAsync(string? prompt, TurnOptions options, CancellationToken token)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         lock (sync)
@@ -86,7 +92,9 @@ public sealed class Conversation
         try
         {
             var text = new System.Text.StringBuilder();
-            await foreach (var chunk in Agent.RunAsync(prompt, options, stop.Token)) text.Append(chunk);
+            var stream = prompt == null ? Agent.ContinueAsync(options, stop.Token)
+                : Agent.RunAsync(prompt, options, stop.Token);
+            await foreach (var chunk in stream) text.Append(chunk);
             return text.ToString();
         }
         finally { lock (sync) current = null; }

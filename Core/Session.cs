@@ -22,13 +22,22 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
     public IAsyncEnumerable<string> SendAsync(string prompt, CancellationToken token = default)
         => RunAsync(prompt, new(), token);
 
-    public async IAsyncEnumerable<string> RunAsync(string prompt, TurnOptions options,
-        [EnumeratorCancellation] CancellationToken token = default)
+    public IAsyncEnumerable<string> RunAsync(string prompt, TurnOptions options, CancellationToken token = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(prompt);
+        return LoopAsync(prompt, options, token);
+    }
+
+    public IAsyncEnumerable<string> ContinueAsync(TurnOptions options, CancellationToken token = default)
+        => LoopAsync(null, options, token);
+
+    private async IAsyncEnumerable<string> LoopAsync(string? input, TurnOptions options,
+        [EnumeratorCancellation] CancellationToken token = default)
+    {
         if (Interlocked.Exchange(ref running, 1) != 0)
             throw new InvalidOperationException("This session is busy.");
 
+        bool finished = false;
         var pending = new List<Message>();
         void Add(Message message)
         {
@@ -40,13 +49,16 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
         try
         {
             token.ThrowIfCancellationRequested();
+            if (input == null && history.LastOrDefault() is not Result)
+                throw new InvalidOperationException("Continuation requires completed tool results.");
+            var prompt = input ?? history.OfType<User>().Last().Text;
             report?.Invoke(new("agent_start"));
             var (name, profile) = await models.SelectAsync(options.Model, prompt, advisor, token);
             report?.Invoke(new("model", name));
             var context = await Turn.ContextAsync(history, options, advisor, token);
             var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, advisor, profile, token);
             var ids = new HashSet<string>();
-            User? next = new(prompt);
+            User? next = input == null ? null : new(input);
             while (true)
             {
                 token.ThrowIfCancellationRequested();
@@ -102,13 +114,21 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
                 report?.Invoke(new("turn_end", Message: answer));
                 next = null;
                 if (calls.Count > 0 || !steering.IsEmpty) continue;
-                if (!followUps.TryDequeue(out next)) yield break;
+                if (!followUps.TryDequeue(out next))
+                {
+                    finished = true;
+                    yield break;
+                }
             }
         }
         finally
         {
-            Volatile.Write(ref running, 0);
-            report?.Invoke(new("agent_end", token.IsCancellationRequested ? "cancelled" : ""));
+            try
+            {
+                var status = finished ? "complete" : token.IsCancellationRequested ? "cancelled" : "interrupted";
+                report?.Invoke(new("agent_end", status));
+            }
+            finally { Volatile.Write(ref running, 0); }
         }
     }
 }

@@ -105,6 +105,14 @@ internal static class Integration
             check(before == reads && truncated.History.Count == 0, "Incomplete batches are never dispatched");
         }
 
+        var resumable = new Fake([new Request(new("resume", "read", "two"))],
+            [new Delta("partial")], [new Delta("resumed")]);
+        var paused = new Session(resumable, allowed);
+        await foreach (var _ in paused.SendAsync("run", token)) break;
+        var resumed = await paused.ContinueAsync(new(), token).ToArrayAsync(token);
+        check(resumed is ["resumed"] && paused.History.OfType<Result>().Count() == 1 &&
+            paused.History.OfType<User>().Count() == 1, "Continuation uses completed results without resubmission");
+
         var illegal = new Advisor(_ => "external");
         check((await catalog.SelectAsync(null, "test", illegal, token)).Name == "local",
             "Automatic selection rejects an unauthorized model");

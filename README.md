@@ -1,47 +1,77 @@
 # Kelpie Harness
 
-An experimental .NET 10 agent loop. Core has no UI, storage, or provider dependencies.
+Kelpie Harness is the C#/.NET 10 backend for Kelpie Code. It owns the execution
+loop, permissions, model selection and shared session state. Kelpie Code owns
+the product interface. A development console is available for local testing.
 
-## Build and verify
+## Build and run
 
 From the repository root with the .NET 10 SDK installed, run
 
 ```sh
 dotnet build -warnaserror
 dotnet run --project Checks
+export KELPIE_SESSION_TOKEN="$(openssl rand -hex 32)"
+dotnet run --project Host
 ```
 
-The checks use simulated Ollama HTTP responses and require no API key or model.
-They exit with a nonzero status on failure.
+Keep the token private. Give it to the local client through a secure channel.
+The host listens on `http://127.0.0.1:5248`. Only the health check is public in
+API mode. See the [Kelpie Code integration guide](docs/api.md) for installation,
+streaming events, approvals, cancellation and goals.
 
-## Try a local model
+For a local smoke test without a client, set `KELPIE_DEV_CONSOLE=1` before
+starting Host. Open the loopback address and select **Install**. The demo
+workspace contains one note. Without any provider credentials, bindings or
+workspace files, the development console can run without a token. This
+disables the session API. Use a trusted single-user computer.
 
-Start Ollama on 127.0.0.1 port 11434 and use an installed model that supports
-streaming tool calls. For example, with qwen3:8b already installed, run
+## Inference
 
-```sh
-dotnet run --project Demo -- qwen3:8b
-```
+- **Local** uses Qwen3-0.6B-Q8_0. The installer detects a compatible server
+  advertising that exact alias on loopback port 8080. Otherwise it installs
+  the release-pinned llama.cpp build on Linux x64, verifies both downloads,
+  starts a private service and checks a real completion. Initial download
+  is about 634 MiB. Application releases control the runtime version. Install
+  again after restarting to verify cached files and apply updated pins.
+  Set `KELPIE_CACHE` to a private absolute directory to share the cache
+  between the host, demo and comparison programs.
+- **Savant** uses `subq-savant-1.4` on Chat Completions. Select `savant`
+  explicitly or opt it into automatic routing with `KELPIE_AUTO_SAVANT=1`.
+  The supported efforts are low, high and max. The provider controls temperature.
+- **Snap** uses `subq-snap-1.3` on the Decisions API. Enable it per session.
+  Configure `SUBQ_API_KEY` in a secret manager or use separate
+  `SUBQ_SAVANT_API_KEY` and `SUBQ_SNAP_API_KEY` overrides. A credential alone
+  does not enable Snap. Decisions can send prompts, resource names, skill
+  descriptions and evidence to SubQ. Remote chat receives conversation context
+  including tool results. Both can incur charges.
+- **Other providers** can use `KELPIE_CHAT_URL` (full HTTPS Chat Completions URL),
+  `KELPIE_MODEL` and `KELPIE_API_KEY` with explicit model ID `external`.
+  For an existing local Ollama model use `dotnet run --project Demo -- MODEL`.
 
-The model should read a built-in note and answer that the lighthouse opens
-at sunrise. The demo exits with status 1 if no read succeeds. Press Ctrl+C
-to cancel. Ollama is an example adapter and the model name is configurable.
+## Verification
 
-## Execution and trust boundary
+| Command | Scope |
+| --- | --- |
+| `dotnet run --project Checks` | Offline policy, loop, provider contract and runtime regression tests |
+| `dotnet run --project Demo -- --managed` | Real local tool call and streamed answer |
+| `dotnet run --project Compare` | Local task success, time, reads, prompts and API spend for baseline, simulated advice and outage |
+| `dotnet run --project Compare -- --snap` | Adds live Snap calls with the local LLM |
+| `dotnet run --project Checks -- --subq` | Paid, synthetic Savant-only and Savant-with-Snap runs, at most seven requests total |
 
-- Reuse a Session for conversation history. Consume SendAsync to completion
-  to commit a turn. Cancellation or early disposal discards that turn, including
-  text already streamed to the caller. External actions cannot be rolled back.
-- Each model response may end with one tool request. The session permits up
-  to eight calls per turn and rejects duplicate call IDs within that turn.
-- Workspace snapshots explicit resource grants. A model supplies an exact
-  resource key. Only trusted host code supplies read callbacks. The demo
-  exposes one preauthorized in-memory note and accepts no filesystem paths.
-- For grants requiring approval, Ask requires a positive human response.
-  ApproveForMe can skip the question only for explicitly eligible grants with
-  a positive recommendation. Otherwise it asks, denying if no handler exists.
-  FullAccess skips questions within the same grants. All modes reject unknown
-  keys and tools before contacting approval handlers.
-- Providers, callbacks and approval handlers must honor cancellation tokens.
-  The grant list limits tool dispatch only. It provides no OS isolation for
-  untrusted code. Process sandboxing, Code Mode and durable storage are pending.
+Live checks require explicit flags. They use a synthetic note, never configured
+workspace files. Compare reports unknown paid API cost as null. Use provider
+billing to reconcile amounts. Cached prompts and model warm-up affect timing.
+A single run cannot establish relative performance.
+
+## Implementation
+
+- [Architecture and security boundaries](docs/architecture.md)
+- [Session API](docs/api.md)
+- [Example host bindings](bindings.example.json)
+- [Pi license](PI-LICENSE)
+
+This implementation follows the [Pi agent loop](https://github.com/badlogic/pi-mono/blob/main/packages/agent/src/agent-loop.ts)
+in C#. It implements a subset of Pi behavior. The current runtime uses
+in-memory state, sequential batches, a bounded script interpreter and trusted
+host bindings. It is intended for local development.
