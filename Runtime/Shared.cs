@@ -100,6 +100,8 @@ public sealed class Shared
     private readonly ConcurrentDictionary<Guid, Conversation> conversations = new();
     public Conversation Open(Conversation conversation)
         => conversations.GetOrAdd(conversation.Id, conversation);
+    public bool TryGet(Guid id, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Conversation? session)
+        => conversations.TryGetValue(id, out session);
     public Conversation Get(Guid id) => conversations[id];
     public IEnumerable<Conversation> ForProject(string project)
         => conversations.Values.Where(x => x.Project == project);

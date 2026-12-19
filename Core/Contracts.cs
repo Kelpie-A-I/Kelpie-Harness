@@ -1,5 +1,9 @@
 namespace Kelpie;
 
+[System.Text.Json.Serialization.JsonDerivedType(typeof(User), "user")]
+[System.Text.Json.Serialization.JsonDerivedType(typeof(Assistant), "assistant")]
+[System.Text.Json.Serialization.JsonDerivedType(typeof(Result), "result")]
+[System.Text.Json.Serialization.JsonDerivedType(typeof(Instructions), "instructions")]
 public abstract record Message;
 public sealed record User(string Text) : Message;
 public sealed record Assistant(string Text, IReadOnlyList<ReadCall> Calls) : Message;

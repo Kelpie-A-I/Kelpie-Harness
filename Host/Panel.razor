@@ -28,6 +28,11 @@
                 @foreach (var policy in Enum.GetValues<ApprovalMode>()) { <option>@policy</option> }
             </select>
         </label>
+        @if (snapKey != null)
+        {
+            <label><input type="checkbox" disabled="@(session != null)" @bind="snap" />
+                Use Snap for decisions (shares task data and uses credits)</label>
+        }
         <button disabled="@busy" @onclick="Reset">New session</button>
         <small>Automatic uses local inference. Selecting external shares this conversation with that provider.</small>
     </section>
@@ -68,7 +73,8 @@
     string model = "", phase = "", stream = "", reply = "", error = "";
     string? remoteName = Environment.GetEnvironmentVariable("KELPIE_MODEL");
     ModelProfile? remote;
-    bool busy;
+    string? snapKey = Environment.GetEnvironmentVariable("SUBQ_API_KEY");
+    bool busy, snap;
     bool Ready => model == "external" ? remote != null : Catalog.Installed != null;
     ApprovalMode mode = ApprovalMode.Ask;
     Conversation? session;
@@ -111,7 +117,8 @@
         {
             ["note"] = new(_ => Task.FromResult("The lighthouse opens at sunrise."))
         };
-        var conversation = State.Open(new Conversation("local", new("local", profiles), grants, mode));
+        var conversation = State.Open(new Conversation("local", new("local", profiles), grants, mode,
+            snap && snapKey != null ? new Snap(Client, snapKey) : null));
         watch = new();
         _ = Observe(conversation, watch.Token);
         return conversation;

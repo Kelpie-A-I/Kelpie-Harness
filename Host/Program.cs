@@ -23,4 +23,5 @@ app.Use(async (context, next) =>
 app.UseAntiforgery();
 app.MapStaticAssets();
 app.MapRazorComponents<Host.App>().AddInteractiveServerRenderMode();
+app.MapSessions();
 app.Run();
