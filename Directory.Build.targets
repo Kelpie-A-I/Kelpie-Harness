@@ -1,0 +1,22 @@
+<Project>
+  <PropertyGroup>
+    <PiWorker>$(MSBuildThisFileDirectory)Core/CodeMode</PiWorker>
+  </PropertyGroup>
+  <Target Name="RestorePiRuntime" BeforeTargets="BeforeBuild" Condition="'$(MSBuildProjectName)' == 'Core'"
+          Inputs="$(PiWorker)/package-lock.json;$(PiWorker)/package.json"
+          Outputs="$(PiWorker)/node_modules/.kelpie-ready">
+    <Exec WorkingDirectory="$(PiWorker)" Command="npm ci --ignore-scripts --no-audit --no-fund" />
+    <Touch Files="$(PiWorker)/node_modules/.kelpie-ready" AlwaysCreate="true" />
+  </Target>
+  <Target Name="CopyPiRuntime" AfterTargets="Build" Condition="'$(OutputType)' == 'Exe'">
+    <ItemGroup>
+      <WorkerFiles Include="$(PiWorker)/node_modules/**/*" />
+    </ItemGroup>
+    <Copy SourceFiles="$(PiWorker)/worker.mjs" DestinationFolder="$(TargetDir)CodeMode" />
+    <Copy SourceFiles="@(WorkerFiles)" DestinationFiles="@(WorkerFiles->'$(TargetDir)CodeMode/node_modules/%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="PublishPiRuntime" AfterTargets="Publish" Condition="'$(OutputType)' == 'Exe'">
+    <ItemGroup><RuntimeFiles Include="$(TargetDir)CodeMode/**/*" /></ItemGroup>
+    <Copy SourceFiles="@(RuntimeFiles)" DestinationFiles="@(RuntimeFiles->'$(PublishDir)CodeMode/%(RecursiveDir)%(Filename)%(Extension)')" />
+  </Target>
+</Project>

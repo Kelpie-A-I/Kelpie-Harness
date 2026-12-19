@@ -79,6 +79,7 @@ catch (OperationCanceledException)
 }
 
 await Integration.Run(Check);
+await Modes.Run(Check);
 
 sealed class Responses : HttpMessageHandler
 {

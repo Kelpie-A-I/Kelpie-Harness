@@ -21,13 +21,14 @@ public sealed class Conversation
 
     public Conversation(string project, ModelCatalog models, IReadOnlyDictionary<string, ReadGrant> grants,
         ApprovalMode mode = ApprovalMode.Ask, IDecisionModel? advisor = null,
-        IReadOnlyDictionary<string, Skill>? skills = null)
+        IReadOnlyDictionary<string, Skill>? skills = null, Sandbox? sandbox = null,
+        IReadOnlyList<ScriptModel>? scriptModels = null)
     {
         Project = project;
         Advisor = advisor;
         Permissions = new Workspace(grants, mode,
             async (call, token) => await Ask("approval", call.Resource, token) == "approve",
-            clarify: (text, token) => Ask("question", text, token));
+            clarify: (text, token) => Ask("question", text, token), sandbox: sandbox, models: scriptModels);
         Agent = new Session(models, Permissions, advisor, skills, activity => Publish(activity, null));
     }
 
