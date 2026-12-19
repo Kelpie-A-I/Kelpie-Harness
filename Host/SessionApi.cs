@@ -7,6 +7,9 @@ using Kelpie.Runtime;
 
 internal static class SessionApi
 {
+    public sealed record Probe(string Requirement, string Resource, string Expected);
+    public sealed record Goal(string Project, string Objective, Probe[] Checks, TurnOptions? Options = null,
+        ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false);
     public sealed record Start(string Project, ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false);
     public sealed record Command(string Kind, string Text = "", Guid? Interaction = null, TurnOptions? Options = null);
 
@@ -22,6 +25,66 @@ internal static class SessionApi
             if (!CryptographicOperations.FixedTimeEquals(bearer, Encoding.UTF8.GetBytes(provided)))
                 return Results.Unauthorized();
             return await next(context);
+        });
+
+        api.MapGet("/models", (Configuration config, LocalCatalog catalog) =>
+            Results.Ok(new
+            {
+                local = new { name = LocalCatalog.Model, installed = catalog.Installed != null },
+                models = config.Models().Select(x => new { id = x.Key, x.Value.Automatic, x.Value.Efforts }),
+                snap = config.CanUseSnap
+            }));
+
+        api.MapGet("/", (string project, Shared state) =>
+            Results.Ok(state.ForProject(project).Select(session => new { session.Id, session.Project })));
+
+        api.MapGet("/{id:guid}", (Guid id, Shared state) =>
+        {
+            if (!state.TryGet(id, out var session)) return Results.NotFound();
+            return Results.Ok(new { session.Id, session.Project, session.Agent.History });
+        });
+
+        api.MapPost("/goals", (Goal goal, Configuration config, Master master) =>
+        {
+            if (string.IsNullOrWhiteSpace(goal.Project) || string.IsNullOrWhiteSpace(goal.Objective)
+                || goal.Checks is not { Length: > 0 and <= 16 } || !Enum.IsDefined(goal.Approval)
+                || goal.Checks.Any(x => string.IsNullOrWhiteSpace(x.Requirement) ||
+                    string.IsNullOrWhiteSpace(x.Resource) || string.IsNullOrWhiteSpace(x.Expected)))
+                return Results.BadRequest();
+            if (goal.Snap && !config.CanUseSnap) return Results.Conflict();
+            var options = goal.Options ?? new();
+            var profiles = config.Models();
+            if (options.Model is string manual ? !profiles.ContainsKey(manual) :
+                !profiles.Values.Any(profile => profile.Automatic)) return Results.Conflict();
+            var worker = config.Open(goal.Project, goal.Approval, goal.Snap);
+            var allowed = worker.Permissions.Catalog(true).ToHashSet();
+            if (goal.Checks.Any(check => !allowed.Contains(check.Resource))) return Results.BadRequest();
+
+            // Evidence comes from independent read-only probes, never from assistant text.
+            var criteria = goal.Checks.Select(check => new Criterion(check.Requirement, async token =>
+            {
+                var probe = new ReadCall(Guid.NewGuid().ToString(), "read", check.Resource);
+                var result = await worker.Permissions.ExecuteAsync(probe, token, readOnly: true);
+                var passed = result.Success && result.Text.Equals(check.Expected, StringComparison.Ordinal);
+                return new Evidence(passed, result.Text);
+            })).ToArray();
+            var job = master.Delegate(worker, goal.Objective, criteria, options, app.Lifetime.ApplicationStopping);
+            return Results.Accepted($"/sessions/goals/{job.Id}", new { job.Id, Session = worker.Id });
+        });
+
+        api.MapGet("/goals/{id:guid}", (Guid id, Master master) =>
+        {
+            if (master.Find(id) is not { } job) return Results.NotFound();
+            var task = job.Completion;
+            if (task.IsCompletedSuccessfully) return Results.Ok(task.Result);
+            return Results.Ok(new { status = task.IsFaulted ? "failed" : task.IsCanceled ? "cancelled" : "running" });
+        });
+
+        api.MapDelete("/goals/{id:guid}", (Guid id, Master master) =>
+        {
+            if (master.Find(id) is not { } job) return Results.NotFound();
+            job.Cancel();
+            return Results.NoContent();
         });
 
         api.MapPost("/install", async (LocalCatalog catalog, CancellationToken token) =>

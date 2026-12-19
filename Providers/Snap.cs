@@ -25,7 +25,7 @@ public sealed class Snap(HttpClient client, string apiKey, double threshold = 0.
         {
             Content = JsonContent.Create(new
             {
-                model = "subq-snap-1.3", state = choice.Context,
+                model = SubQ.SnapModel, state = choice.Context,
                 questions = new { selection = new { type = "choice", instructions, criteria } }
             })
         };

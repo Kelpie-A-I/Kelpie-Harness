@@ -17,12 +17,14 @@ public sealed class Conversation
     public Guid Id { get; } = Guid.NewGuid();
     public string Project { get; }
     public Workspace Permissions { get; }
+    internal IDecisionModel? Advisor { get; }
 
     public Conversation(string project, ModelCatalog models, IReadOnlyDictionary<string, ReadGrant> grants,
         ApprovalMode mode = ApprovalMode.Ask, IDecisionModel? advisor = null,
         IReadOnlyDictionary<string, Skill>? skills = null)
     {
         Project = project;
+        Advisor = advisor;
         Permissions = new Workspace(grants, mode,
             async (call, token) => await Ask("approval", call.Resource, token) == "approve",
             clarify: (text, token) => Ask("question", text, token));

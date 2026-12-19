@@ -1,5 +1,11 @@
 using Kelpie;
 
+if (args is ["--subq"])
+{
+    Environment.ExitCode = await Live.Run();
+    return;
+}
+
 static void Check(bool condition, string description)
 {
     if (!condition) throw new Exception(description);

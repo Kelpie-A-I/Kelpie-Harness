@@ -2,13 +2,15 @@ using Kelpie.Providers;
 using Kelpie.Runtime;
 
 var builder = WebApplication.CreateBuilder(args);
-if (new[] { "KELPIE_FILES", "SUBQ_API_KEY", "KELPIE_API_KEY" }.Any(name => Environment.GetEnvironmentVariable(name) != null) &&
+var console = Environment.GetEnvironmentVariable("KELPIE_DEV_CONSOLE") == "1";
+if ((!console || new[] { "KELPIE_BINDINGS", "KELPIE_FILES", "SUBQ_API_KEY", "SUBQ_SAVANT_API_KEY", "SUBQ_SNAP_API_KEY", "KELPIE_API_KEY" }.Any(name => Environment.GetEnvironmentVariable(name) != null)) &&
     Environment.GetEnvironmentVariable("KELPIE_SESSION_TOKEN") is not { Length: >= 32 })
-    throw new InvalidOperationException("Configure a session token before exposing files or provider credentials.");
-builder.WebHost.UseStaticWebAssets();
+    throw new InvalidOperationException("Configure a session token of at least 32 characters for the session API.");
+if (console) builder.WebHost.UseStaticWebAssets();
 builder.WebHost.UseUrls("http://127.0.0.1:5248");
-builder.Services.AddRazorComponents().AddInteractiveServerComponents();
+if (console) builder.Services.AddRazorComponents().AddInteractiveServerComponents();
 builder.Services.AddSingleton<Shared>();
+builder.Services.AddSingleton<Master>();
 builder.Services.AddSingleton<Configuration>();
 builder.Services.AddSingleton(_ => new HttpClient { Timeout = TimeSpan.FromMinutes(20) });
 builder.Services.AddSingleton(sp => new LocalCatalog(sp.GetRequiredService<HttpClient>(),
@@ -24,8 +26,12 @@ app.Use(async (context, next) =>
     }
     await next();
 });
-app.UseAntiforgery();
-app.MapStaticAssets();
-app.MapRazorComponents<Host.App>().AddInteractiveServerRenderMode();
+if (console)
+{
+    app.UseAntiforgery();
+    app.MapStaticAssets();
+    app.MapRazorComponents<Host.App>().AddInteractiveServerRenderMode();
+}
+app.MapGet("/health", () => Results.Ok(new { status = "ready" }));
 app.MapSessions();
 app.Run();

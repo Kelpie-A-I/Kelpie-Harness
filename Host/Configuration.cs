@@ -7,7 +7,7 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
     public string? RemoteName { get; } = Environment.GetEnvironmentVariable("KELPIE_MODEL");
     private readonly string? key = Environment.GetEnvironmentVariable("KELPIE_API_KEY");
     private readonly string? url = Environment.GetEnvironmentVariable("KELPIE_CHAT_URL");
-    private readonly string? snapKey = Environment.GetEnvironmentVariable("SUBQ_API_KEY");
+    private readonly string? snapKey = SubQ.SnapKey;
     public bool CanUseSnap => !string.IsNullOrWhiteSpace(snapKey);
     public bool CanUseExternal => !string.IsNullOrWhiteSpace(RemoteName) && !string.IsNullOrWhiteSpace(key)
         && Uri.TryCreate(url, UriKind.Absolute, out var endpoint) && endpoint.Scheme == "https";
@@ -18,6 +18,9 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
         if (catalog.Installed != null) profiles.Add("local", catalog.Installed);
         if (CanUseExternal)
             profiles.Add("external", new(new Chat(client, new Uri(url!), RemoteName!, key)));
+        if (SubQ.SavantKey is string savantKey)
+            profiles.Add("savant", SubQ.Profile(client, savantKey,
+                Environment.GetEnvironmentVariable("KELPIE_AUTO_SAVANT") == "1"));
         return profiles;
     }
 
@@ -39,7 +42,8 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
                 grants.Add("file/" + Path.GetFileName(path), new(_ => Task.FromResult(snapshot)));
             }
         }
-        return new Conversation(project, new ModelCatalog("local", Models()), grants, mode,
-            snap && CanUseSnap ? new Snap(client, snapKey!) : null);
+        var skills = Bindings.Load(grants, client);
+        return new Conversation(project, new ModelCatalog(catalog.Installed != null ? "local" : "savant", Models()), grants, mode,
+            snap && CanUseSnap ? new Snap(client, snapKey!) : null, skills);
     }
 }

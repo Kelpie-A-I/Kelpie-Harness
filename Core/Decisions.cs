@@ -33,7 +33,7 @@ public static class Decisions
 
 public sealed record Skill(string Description, Func<CancellationToken, Task<string>> Load);
 public sealed record ModelProfile(ILanguageModel Provider, bool Automatic = false,
-    bool SupportsReasoning = false);
+    bool SupportsReasoning = false, IReadOnlyList<string>? Efforts = null);
 public sealed record TurnOptions(string? Model = null, string[]? Skills = null,
     string? Reasoning = null, bool ReadOnly = false, int ContextTurns = 12);
 public sealed record Instructions(string Text, string? Effort = null) : Message;

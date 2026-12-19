@@ -27,8 +27,12 @@ internal static class Turn
 
         string? effort = null;
         if (profile.SupportsReasoning)
-            effort = options.Reasoning ?? await advisor.Suggest(Decision.Reasoning, prompt,
-                ["low", "medium", "high"], token);
+        {
+            var supported = profile.Efforts ?? ["low", "medium", "high"];
+            if (options.Reasoning != null && !supported.Contains(options.Reasoning))
+                throw new ArgumentException("Unsupported reasoning effort.");
+            effort = options.Reasoning ?? await advisor.Suggest(Decision.Reasoning, prompt, supported, token);
+        }
         return new(text, effort);
     }
 

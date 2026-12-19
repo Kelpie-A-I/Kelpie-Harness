@@ -30,6 +30,7 @@
             <select @bind="model" disabled="@busy">
                 <option value="">Automatic</option>
                 @if (Catalog.Installed != null) { <option value="local">Local Qwen3</option> }
+                @if (SubQ.SavantKey != null) { <option value="savant">SubQ Savant</option> }
                 @if (Config.CanUseExternal) { <option value="external">External · @Config.RemoteName</option> }
             </select>
         </label>
@@ -44,7 +45,7 @@
                 Use Snap for decisions (shares task data and uses credits)</label>
         }
         <button disabled="@busy" @onclick="Reset">New session</button>
-        <small>Automatic uses local inference. Selecting external shares this conversation with that provider.</small>
+        <small>Remote inference sends conversation history to the selected provider and may incur charges.</small>
     </section>
     <article>
         @foreach (var entry in transcript)
@@ -94,7 +95,8 @@
         secret = "";
         error = unlocked ? "" : "Invalid session token.";
     }
-    bool Ready => model == "external" ? Config.CanUseExternal : Catalog.Installed != null;
+    bool Ready => model == "" ? Config.Models().Values.Any(profile => profile.Automatic)
+        : Config.Models().ContainsKey(model);
     ApprovalMode mode = ApprovalMode.Ask;
     Conversation? session;
     Interaction? pending;
