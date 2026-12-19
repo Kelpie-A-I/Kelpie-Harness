@@ -155,7 +155,52 @@ internal static class Integration
         {
             check(cancelled.Agent.History.Count == 0 && reads == before, "Consumer cancellation interrupts approval");
         }
+        foreach (var surface in Enum.GetValues<Surface>())
+        {
+            var executor = new Executor();
+            int confirmations = 0;
+            var control = new Workspace(new Dictionary<string, ReadGrant>
+            {
+                ["inspect"] = Control.Bind(executor, new(surface, "vm", "observe"), true),
+                ["act"] = Control.Bind(executor, new(surface, "vm", "act"))
+            }, ApprovalMode.FullAccess, (_, _) => { confirmations++; return Task.FromResult(false); });
+            var inspect = await control.ExecuteAsync(new("1", "read", "inspect"), token, true);
+            var change = await control.ExecuteAsync(new("2", "code",
+                """{"Steps":["act"],"Return":[0]}"""), token);
+            check(inspect.Success && !change.Success && confirmations == 1 &&
+                executor.Calls is [{ Operation: "observe", Target: "vm" }] && executor.Calls[0].Surface == surface,
+                $"{surface} uses the bound target and preserves confirmation inside Code Mode");
+        }
+
+        var manualModel = new Fake([new Delta("ok")]);
+        var manualSession = new Session(new("local", new Dictionary<string, ModelProfile>
+        {
+            ["local"] = new(manualModel, true, true)
+        }), allowed, advisor, new Dictionary<string, Skill>
+        {
+            ["test"] = new("automatic", _ => throw new Exception("Loaded unselected skill")),
+            ["manual"] = new("manual", _ => Task.FromResult("selected explicitly"))
+        });
+        await manualSession.RunAsync("manual", new("local", ["manual"], "high"), token).ToArrayAsync(token);
+        check(manualModel.Inputs.Single()[0] is Instructions { Effort: "high" } chosen &&
+            chosen.Text.Contains("selected explicitly"), "Manual skills and reasoning override advice");
+
+        var mcpScript = await scope.ExecuteAsync(new("batch", "code",
+            """{"Steps":["docs"],"Return":[0]}"""), token);
+        check(mcpScript.Success && mcpScript.Text.Contains("found"),
+            "Bound MCP operation is callable inside Code Mode using the same session");
     }
+
+    private sealed class Executor : IControlExecutor
+    {
+        public List<ControlAction> Calls { get; } = [];
+        public Task<string> ExecuteAsync(ControlAction action, CancellationToken token)
+        {
+            Calls.Add(action);
+            return Task.FromResult("observed");
+        }
+    }
+
 
     private sealed class Incomplete : ILanguageModel
     {
@@ -201,7 +246,11 @@ internal static class Integration
                 {
                     "initialize" => """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}""",
                     "notifications/initialized" => "",
-                    "tools/call" when body.Contains("docs") => """{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"found"}]}}""",
+                    "tools/call" when body.Contains("docs") => JsonSerializer.Serialize(new
+                    {
+                        jsonrpc = "2.0", id = json.RootElement.GetProperty("id").GetInt32(),
+                        result = new { content = new[] { new { type = "text", text = "found" } } }
+                    }),
                     _ => throw new InvalidDataException()
                 },
                 "/chat" => """

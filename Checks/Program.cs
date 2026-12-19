@@ -1,5 +1,17 @@
 using Kelpie;
 
+if (args is ["--switch"])
+{
+    await Switch.RunAsync();
+    return;
+}
+
+if (args is ["--backend"])
+{
+    await Backend.RunAsync();
+    return;
+}
+
 if (args is ["--subq"])
 {
     Environment.ExitCode = await Live.Run();

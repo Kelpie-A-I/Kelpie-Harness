@@ -54,10 +54,14 @@ disables the session API. Use a trusted single-user computer.
 | Command | Scope |
 | --- | --- |
 | `dotnet run --project Checks` | Offline policy, loop, provider contract and runtime regression tests |
+| `dotnet run --project Checks -- --backend` | Live local API, approval, history and goal checks against a running clean host with the same session token |
 | `dotnet run --project Demo -- --managed` | Real local tool call and streamed answer |
 | `dotnet run --project Compare` | Local task success, time, reads, prompts and API spend for baseline, simulated advice and outage |
 | `dotnet run --project Compare -- --snap` | Adds live Snap calls with the local LLM |
 | `dotnet run --project Checks -- --subq` | Paid, synthetic Savant-only and Savant-with-Snap runs, at most seven requests total |
+| `dotnet run --project Checks -- --switch` | Local Qwen3 to Savant handoff and live Snap verdict, at most two SubQ requests |
+
+Run the backend check against an isolated host with no external services, files or bindings configured. It installs the local model and uses Full access for synthetic goal probes.
 
 Live checks require explicit flags. They use a synthetic note, never configured
 workspace files. Compare reports unknown paid API cost as null. Use provider
@@ -68,6 +72,7 @@ A single run cannot establish relative performance.
 
 - [Architecture and security boundaries](docs/architecture.md)
 - [Session API](docs/api.md)
+- [Verification notes](docs/verification.md)
 - [Example host bindings](bindings.example.json)
 - [Pi license](PI-LICENSE)
 
