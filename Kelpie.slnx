@@ -6,4 +6,5 @@
   <Project Path="Host/Host.csproj" />
   <Project Path="Providers/Providers.csproj" />
   <Project Path="Runtime/Runtime.csproj" />
+  <Project Path="ScriptWorker/ScriptWorker.csproj" />
 </Solution>

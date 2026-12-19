@@ -41,7 +41,7 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
     {
         var timer = Stopwatch.StartNew();
         var prompt = objective + "\nCompletion criteria:\n" + string.Join("\n", checks.Select(c => c.Requirement));
-        var answer = await worker.RunAsync(prompt, options, token);
+        var answer = await worker.RunAsync(prompt, options with { Mode = ActionMode.Goal }, token);
         var evidence = new List<Evidence>();
         foreach (var check in checks) evidence.Add(await check.Verify(token));
         bool complete = evidence.All(e => e.Passed && !string.IsNullOrWhiteSpace(e.Observation));

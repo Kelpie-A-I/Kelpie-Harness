@@ -19,13 +19,14 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
         readOnly |= Isolation.Scope == SandboxScope.ReadOnly;
         Dictionary<string, string> tools = new()
         {
-            ["read"] = "Read {resource} by exact key or {path,offset?,limit?} in the workspace.",
+            ["read"] = "Read the text of an authorized resource using its exact key.",
             ["todo"] = "Manage session tasks using {action:'list'|'add'|'update',id?,text?,status?}.",
             ["tool_search"] = "Search available operations using {query}."
         };
         if (clarify != null) tools["ask_user"] = "Ask a clarification using {question}.";
         if (Isolation.Root != null)
         {
+            tools["read"] = "Read {resource} by key or {path,offset?,limit?} in the workspace.";
             tools["ls"] = "List directory entries using {path}.";
             tools["grep"] = "Search workspace text using {path,pattern}.";
             tools["find"] = "Find files using {path,pattern} and a glob.";
@@ -50,6 +51,11 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
 
     private readonly FrozenDictionary<string, ReadGrant> resources =
         grants.ToFrozenDictionary(StringComparer.Ordinal);
+
+    internal bool CanRunInParallel(ReadCall call) =>
+        call.Name is "ls" or "grep" or "find" or "tool_search" ||
+        call.Name == "read" && (!resources.TryGetValue(call.Resource, out var grant) ||
+            !grant.Mutates && !grant.RequiresApproval && !grant.MandatoryConfirmation);
 
     public IEnumerable<string> Catalog(bool readOnly) =>
         resources.Where(x => (!readOnly && Isolation.Scope != SandboxScope.ReadOnly) || !x.Value.Mutates).Select(x => x.Key);

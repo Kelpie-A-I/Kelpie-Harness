@@ -9,9 +9,27 @@ internal static class Turn
         ModelProfile profile, CancellationToken token)
     {
         var tools = workspace.Catalog(options.ReadOnly).ToArray();
-        var first = await advisor.Suggest(Decision.Routing, prompt, tools, token);
+        var catalog = workspace.Tools(options.ReadOnly);
+        var first = await advisor.Suggest(Decision.Routing, prompt, tools.Concat(catalog.Keys), token);
+        catalog = catalog.OrderByDescending(x => x.Key == first).ToDictionary();
         var ranked = tools.OrderByDescending(key => key == first);
         string text = "Allowed resource keys in suggested order: " + JsonSerializer.Serialize(ranked);
+        text += "\nWhen asked to read a resource, call read with its exact resource key before answering. Use the returned text as evidence.";
+        text += options.Mode switch
+        {
+            ActionMode.Ask => "\nAnswer the user's question using read-only investigation. Ask for clarification when needed.",
+            ActionMode.Plan => "\nPrepare a concrete implementation plan with steps, dependencies and checks. Do not execute changes.",
+            ActionMode.Goal => "\nWork toward the objective. Track tasks and verify each criterion with evidence.",
+            _ => ""
+        };
+        if (!string.IsNullOrWhiteSpace(options.SystemPrompt)) text = options.SystemPrompt + "\n" + text;
+        if (options.CodeMode == CodeExposure.Only)
+        {
+            text += "\nUse tools inside codemode only. Available tools: " + JsonSerializer.Serialize(catalog);
+            catalog.Clear();
+        }
+        if (options.CodeMode != CodeExposure.Off)
+            catalog["codemode"] = "Run a C# async body. Use await Tools.Read(\"note\"), Tools.Call(name,args), AllTools, SearchTools, Text, Store, Load<T> and return. No host filesystem or network.";
         var selected = options.Skills;
         if (selected == null && skills.Count > 0)
         {
@@ -19,7 +37,10 @@ internal static class Turn
             var chosen = await advisor.Suggest(Decision.Skills,
                 prompt + "\n" + JsonSerializer.Serialize(descriptions), skills.Keys.Append("(none)"), token);
             if (chosen == null)
+            {
+                if (options.CodeMode != CodeExposure.Only) catalog["skill"] = "Load an enabled skill by name.";
                 text += "\nAvailable skills (request by name with skill): " + JsonSerializer.Serialize(descriptions);
+            }
             selected = chosen == null || chosen == "(none)" ? [] : [chosen];
         }
         foreach (var name in selected ?? [])
@@ -33,7 +54,7 @@ internal static class Turn
                 throw new ArgumentException("Unsupported reasoning effort.");
             effort = options.Reasoning ?? await advisor.Suggest(Decision.Reasoning, prompt, supported, token);
         }
-        return new(text, effort);
+        return new(text, effort, catalog);
     }
 
     public static async Task<Message[]> ContextAsync(Message[] history, TurnOptions options,

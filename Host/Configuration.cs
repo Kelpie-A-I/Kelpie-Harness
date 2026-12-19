@@ -24,8 +24,14 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
         return profiles;
     }
 
-    public Conversation Open(string project, ApprovalMode mode, bool snap)
+    public bool Allows(SandboxScope scope) => Enum.IsDefined(scope) &&
+        (scope != SandboxScope.FullAccess || Environment.GetEnvironmentVariable("KELPIE_ALLOW_HOST") == "1");
+
+    public Conversation Open(string project, ApprovalMode mode, bool snap, SandboxScope scope = SandboxScope.Workspace)
     {
+        if (!Allows(scope)) throw new ArgumentException("Sandbox scope not enabled by host.");
+        var sandbox = new Sandbox(scope, Environment.GetEnvironmentVariable("KELPIE_WORKSPACE"),
+            allowHostAccess: scope == SandboxScope.FullAccess);
         var grants = new Dictionary<string, ReadGrant>
         {
             ["note"] = new(_ => Task.FromResult("The lighthouse opens at sunrise."), EligibleForAutomaticApproval: true)
@@ -44,6 +50,6 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
         }
         var skills = Bindings.Load(grants, client);
         return new Conversation(project, new ModelCatalog(catalog.Installed != null ? "local" : "savant", Models()), grants, mode,
-            snap && CanUseSnap ? new Snap(client, snapKey!) : null, skills);
+            snap && CanUseSnap ? new Snap(client, snapKey!) : null, skills, sandbox);
     }
 }

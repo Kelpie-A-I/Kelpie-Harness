@@ -1,22 +1,15 @@
 <Project>
-  <PropertyGroup>
-    <PiWorker>$(MSBuildThisFileDirectory)Core/CodeMode</PiWorker>
-  </PropertyGroup>
-  <Target Name="RestorePiRuntime" BeforeTargets="BeforeBuild" Condition="'$(MSBuildProjectName)' == 'Core'"
-          Inputs="$(PiWorker)/package-lock.json;$(PiWorker)/package.json"
-          Outputs="$(PiWorker)/node_modules/.kelpie-ready">
-    <Exec WorkingDirectory="$(PiWorker)" Command="npm ci --ignore-scripts --no-audit --no-fund" />
-    <Touch Files="$(PiWorker)/node_modules/.kelpie-ready" AlwaysCreate="true" />
-  </Target>
-  <Target Name="CopyPiRuntime" AfterTargets="Build" Condition="'$(OutputType)' == 'Exe'">
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'Core'">
+    <ProjectReference Include="$(MSBuildThisFileDirectory)ScriptWorker/ScriptWorker.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+  <Target Name="CopyScriptWorker" AfterTargets="Build" Condition="'$(OutputType)' == 'Exe' and '$(MSBuildProjectName)' != 'ScriptWorker'">
     <ItemGroup>
-      <WorkerFiles Include="$(PiWorker)/node_modules/**/*" />
+      <WorkerFiles Include="$(MSBuildThisFileDirectory)ScriptWorker/bin/$(Configuration)/net10.0/*.dll;$(MSBuildThisFileDirectory)ScriptWorker/bin/$(Configuration)/net10.0/*.json" />
     </ItemGroup>
-    <Copy SourceFiles="$(PiWorker)/worker.mjs" DestinationFolder="$(TargetDir)CodeMode" />
-    <Copy SourceFiles="@(WorkerFiles)" DestinationFiles="@(WorkerFiles->'$(TargetDir)CodeMode/node_modules/%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(WorkerFiles)" DestinationFolder="$(TargetDir)ScriptWorker" SkipUnchangedFiles="true" />
   </Target>
-  <Target Name="PublishPiRuntime" AfterTargets="Publish" Condition="'$(OutputType)' == 'Exe'">
-    <ItemGroup><RuntimeFiles Include="$(TargetDir)CodeMode/**/*" /></ItemGroup>
-    <Copy SourceFiles="@(RuntimeFiles)" DestinationFiles="@(RuntimeFiles->'$(PublishDir)CodeMode/%(RecursiveDir)%(Filename)%(Extension)')" />
+  <Target Name="PublishScriptWorker" AfterTargets="Publish" Condition="'$(OutputType)' == 'Exe' and '$(MSBuildProjectName)' != 'ScriptWorker'">
+    <ItemGroup><RuntimeFiles Include="$(TargetDir)ScriptWorker/*" /></ItemGroup>
+    <Copy SourceFiles="@(RuntimeFiles)" DestinationFolder="$(PublishDir)ScriptWorker" />
   </Target>
 </Project>

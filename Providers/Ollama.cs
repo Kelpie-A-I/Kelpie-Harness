@@ -13,7 +13,7 @@ public sealed class Ollama(HttpClient client, string model) : ILanguageModel
         {
             role = "assistant", content = answer.Text,
             tool_calls = answer.Calls.Select(call => new { function = new { name = call.Name,
-                arguments = new { resource = call.Resource } } })
+                arguments = Functions.Encode(call) } })
         },
         Assistant answer => new { role = "assistant", content = answer.Text },
         Result result => new { role = "tool", tool_name = result.Tool,
@@ -29,7 +29,7 @@ public sealed class Ollama(HttpClient client, string model) : ILanguageModel
             Content = JsonContent.Create(new
             {
                 model, stream = true, messages = history.Select(Encode),
-                tools = Functions.Definitions
+                tools = Functions.Definitions(history)
             })
         };
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);

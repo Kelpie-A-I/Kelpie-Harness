@@ -17,7 +17,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             tool_calls = answer.Calls.Select(call => new
             {
                 id = call.Id, type = "function",
-                function = new { name = call.Name, arguments = JsonSerializer.Serialize(new { resource = call.Resource }) }
+                function = new { name = call.Name, arguments = JsonSerializer.Serialize(Functions.Encode(call)) }
             })
         },
         Assistant answer => new { role = "assistant", content = answer.Text },
@@ -40,7 +40,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
         var payload = new Dictionary<string, object>
         {
             ["model"] = model, ["stream"] = true, ["messages"] = history.Select(Encode),
-            ["tools"] = Functions.Definitions
+            ["tools"] = Functions.Definitions(history)
         };
         if (endpoint.IsLoopback) payload["temperature"] = 0;
         if (history.OfType<Instructions>().FirstOrDefault()?.Effort is string effort)

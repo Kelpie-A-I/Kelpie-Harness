@@ -9,8 +9,8 @@ internal static class SessionApi
 {
     public sealed record Probe(string Requirement, string Resource, string Expected);
     public sealed record Goal(string Project, string Objective, Probe[] Checks, TurnOptions? Options = null,
-        ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false);
-    public sealed record Start(string Project, ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false);
+        ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace);
+    public sealed record Start(string Project, ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace);
     public sealed record Command(string Kind, string Text = "", Guid? Interaction = null, TurnOptions? Options = null);
 
     public static void MapSessions(this WebApplication app)
@@ -32,6 +32,7 @@ internal static class SessionApi
             {
                 local = new { name = LocalCatalog.Model, installed = catalog.Installed != null },
                 models = config.Models().Select(x => new { id = x.Key, x.Value.Automatic, x.Value.Efforts }),
+                sandboxScopes = Enum.GetValues<SandboxScope>().Where(config.Allows),
                 snap = config.CanUseSnap
             }));
 
@@ -41,13 +42,15 @@ internal static class SessionApi
         api.MapGet("/{id:guid}", (Guid id, Shared state) =>
         {
             if (!state.TryGet(id, out var session)) return Results.NotFound();
-            return Results.Ok(new { session.Id, session.Project, session.Agent.History });
+            return Results.Ok(new { session.Id, session.Project, session.Agent.History, session.Mode,
+                session.Busy, session.Approval, sandbox = session.Permissions.Isolation.Scope,
+                todos = session.Permissions.Todos.Snapshot });
         });
 
         api.MapPost("/goals", (Goal goal, Configuration config, Master master) =>
         {
             if (string.IsNullOrWhiteSpace(goal.Project) || string.IsNullOrWhiteSpace(goal.Objective)
-                || goal.Checks is not { Length: > 0 and <= 16 } || !Enum.IsDefined(goal.Approval)
+                || goal.Checks is not { Length: > 0 and <= 16 } || !Enum.IsDefined(goal.Approval) || !config.Allows(goal.Sandbox)
                 || goal.Checks.Any(x => string.IsNullOrWhiteSpace(x.Requirement) ||
                     string.IsNullOrWhiteSpace(x.Resource) || string.IsNullOrWhiteSpace(x.Expected)))
                 return Results.BadRequest();
@@ -56,7 +59,7 @@ internal static class SessionApi
             var profiles = config.Models();
             if (options.Model is string manual ? !profiles.ContainsKey(manual) :
                 !profiles.Values.Any(profile => profile.Automatic)) return Results.Conflict();
-            var worker = config.Open(goal.Project, goal.Approval, goal.Snap);
+            var worker = config.Open(goal.Project, goal.Approval, goal.Snap, goal.Sandbox);
             var allowed = worker.Permissions.Catalog(true).ToHashSet();
             if (goal.Checks.Any(check => !allowed.Contains(check.Resource))) return Results.BadRequest();
 
@@ -95,12 +98,12 @@ internal static class SessionApi
 
         api.MapPost("/", (Start start, Shared state, Configuration config) =>
         {
-            if (string.IsNullOrWhiteSpace(start.Project) || !Enum.IsDefined(start.Approval))
+            if (string.IsNullOrWhiteSpace(start.Project) || !Enum.IsDefined(start.Approval) || !config.Allows(start.Sandbox))
                 return Results.BadRequest();
             var profiles = config.Models();
             if (profiles.Count == 0) return Results.Conflict("Install or configure a model first.");
             if (start.Snap && !config.CanUseSnap) return Results.Conflict("Snap is unavailable.");
-            var conversation = state.Open(config.Open(start.Project, start.Approval, start.Snap));
+            var conversation = state.Open(config.Open(start.Project, start.Approval, start.Snap, start.Sandbox));
             return Results.Ok(new { conversation.Id, Models = profiles.Keys });
         });
 
@@ -122,11 +125,20 @@ internal static class SessionApi
         {
             if (!state.TryGet(id, out var session)) return Results.NotFound();
             var options = command.Options ?? new();
+            if (options.Mode == ActionMode.Goal) return Results.BadRequest("Use /sessions/goals.");
             if (command.Kind is not ("cancel" or "continue") && string.IsNullOrWhiteSpace(command.Text)) return Results.BadRequest();
             try
             {
                 switch (command.Kind)
                 {
+                    case "ask": return Results.Ok(await session.AskAsync(command.Text, options, token));
+                    case "todo":
+                        var update = await session.UpdateTodoAsync(command.Text, token);
+                        return update.Success ? Results.Ok(session.Permissions.Todos.Snapshot) : Results.BadRequest();
+                    case "mode":
+                        if (!Enum.TryParse<ActionMode>(command.Text, true, out var mode)) return Results.BadRequest();
+                        session.SetMode(mode);
+                        break;
                     case "continue": return Results.Ok(await session.ContinueAsync(options, token));
                     case "send": return Results.Ok(await session.RunAsync(command.Text, options, token));
                     case "plan": return Results.Ok(await session.PlanAsync(command.Text, options, token));

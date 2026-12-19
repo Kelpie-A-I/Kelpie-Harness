@@ -5,7 +5,7 @@ using System.Text;
 namespace Kelpie;
 
 public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionModel? advisor = null,
-    IReadOnlyDictionary<string, Skill>? enabled = null, Action<Activity>? report = null)
+    IReadOnlyDictionary<string, Skill>? enabled = null, Action<Activity>? report = null, AgentHooks? hooks = null)
 {
     public Session(ILanguageModel model, Workspace workspace)
         : this(new ModelCatalog("default", new Dictionary<string, ModelProfile>
@@ -14,7 +14,66 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
     private readonly Dictionary<string, Skill> skills = new(enabled ?? new Dictionary<string, Skill>());
     private readonly ConcurrentQueue<User> steering = new(), followUps = new();
     private Message[] history = [];
-    private int running;
+    private readonly object lifecycle = new();
+    private TaskCompletionSource? idle;
+    private CancellationTokenSource? active;
+    public QueueMode SteeringMode { get; set; } = QueueMode.OneAtATime;
+    public QueueMode FollowUpMode { get; set; } = QueueMode.OneAtATime;
+    public bool Running { get { lock (lifecycle) return active != null; } }
+    public Task WaitForIdleAsync() { lock (lifecycle) return idle?.Task ?? Task.CompletedTask; }
+    public void Abort() { lock (lifecycle) active?.Cancel(); }
+    public void ClearSteeringQueue() => steering.Clear();
+    public void ClearFollowUpQueue() => followUps.Clear();
+    public IReadOnlyList<User> PeekQueue(bool followUp = false)
+    {
+        var queue = followUp ? followUps : steering;
+        return (followUp ? FollowUpMode : SteeringMode) == QueueMode.All ? queue.ToArray() : queue.Take(1).ToArray();
+    }
+
+    public void Reset()
+    {
+        lock (lifecycle)
+        {
+            if (active != null) throw new InvalidOperationException("This session is busy.");
+            Volatile.Write(ref history, []);
+            steering.Clear();
+            followUps.Clear();
+            workspace.Reset();
+        }
+    }
+
+    private async Task<Result> Dispatch(ReadCall call, TurnOptions options, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        report?.Invoke(new("tool_execution_start", Call: call));
+        Result result;
+        try
+        {
+            var blocked = options.CodeMode switch
+            {
+                CodeExposure.Only => call.Name != "codemode",
+                CodeExposure.Off => call.Name is "codemode" or "code",
+                _ => false
+            };
+            if (blocked || hooks?.BeforeTool != null && !await hooks.BeforeTool(call, token))
+                result = new(call.Id, false, "Tool disabled by session policy.");
+            else if (call.Name == "skill" && options.Skills == null &&
+                skills.TryGetValue(call.Resource, out var skill))
+                result = new(call.Id, true, await skill.Load(token));
+            else
+                result = await workspace.ExecuteAsync(call, token, options.ReadOnly, advisor, report);
+            if (hooks?.AfterTool != null && result.Success)
+                result = await hooks.AfterTool(call, result, token);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && !token.IsCancellationRequested)
+        {
+            result = new(call.Id, false, "Tool failed: " + ex.GetType().Name);
+        }
+        result = result with { Id = call.Id, Tool = call.Name };
+        report?.Invoke(new("tool_execution_end", Message: result, Call: call));
+        return result;
+    }
+
     public IReadOnlyList<Message> History => Array.AsReadOnly(Volatile.Read(ref history));
     public void Steer(string text) => steering.Enqueue(new(text));
     public void FollowUp(string text) => followUps.Enqueue(new(text));
@@ -34,8 +93,19 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
     private async IAsyncEnumerable<string> LoopAsync(string? input, TurnOptions options,
         [EnumeratorCancellation] CancellationToken token = default)
     {
-        if (Interlocked.Exchange(ref running, 1) != 0)
-            throw new InvalidOperationException("This session is busy.");
+        if (!Enum.IsDefined(options.Mode) || !Enum.IsDefined(options.CodeMode) ||
+            options.MaxCalls is < 1 or > 1024 || options.MaxTurns is < 1 or > 1024)
+            throw new ArgumentException("Invalid mode or budget.");
+        options = options with { ReadOnly = options.ReadOnly || options.Mode is ActionMode.Ask or ActionMode.Plan
+            || workspace.Isolation.Scope == SandboxScope.ReadOnly };
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        lock (lifecycle)
+        {
+            if (active != null) throw new InvalidOperationException("This session is busy.");
+            active = stop;
+            idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+        token = stop.Token;
 
         bool finished = false;
         var pending = new List<Message>();
@@ -57,20 +127,37 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
             report?.Invoke(new("model", name));
             var context = await Turn.ContextAsync(history, options, advisor, token);
             var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, advisor, profile, token);
+            report?.Invoke(new("mode", options.Mode.ToString()));
+            var iterations = 0;
             var ids = new HashSet<string>();
             User? next = input == null ? null : new(input);
             while (true)
             {
                 token.ThrowIfCancellationRequested();
+                if (++iterations > options.MaxTurns) throw new InvalidDataException("Turn limit exceeded.");
                 report?.Invoke(new("turn_start"));
-                if (next != null) Add(next);
-                while (steering.TryDequeue(out var update)) Add(update);
+                if (next != null)
+                {
+                    Add(next);
+                    if (iterations > 1 && FollowUpMode == QueueMode.All)
+                        while (followUps.TryDequeue(out var follow)) Add(follow);
+                }
+                while (steering.TryDequeue(out var update))
+                {
+                    Add(update);
+                    if (SteeringMode == QueueMode.OneAtATime) break;
+                }
 
                 var text = new StringBuilder();
                 List<ReadCall> calls = [];
                 report?.Invoke(new("message_start", Message: new Assistant("", [])));
-                await foreach (var item in profile.Provider.StreamAsync(
-                    [guidance, .. context, .. pending], token))
+                var todos = workspace.Todos.Snapshot;
+                var instructions = todos.Count == 0 ? guidance : guidance with
+                    { Text = guidance.Text + "\nSession tasks: " + System.Text.Json.JsonSerializer.Serialize(todos) };
+                IReadOnlyList<Message> requestContext = [instructions, .. context, .. pending];
+                if (hooks?.PrepareRequest != null)
+                    requestContext = await hooks.PrepareRequest(requestContext, token);
+                await foreach (var item in profile.Provider.StreamAsync(requestContext, token))
                 {
                     token.ThrowIfCancellationRequested();
                     switch (item)
@@ -82,7 +169,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
                             break;
                         case Request request when request.Call != null:
                             if (string.IsNullOrWhiteSpace(request.Call.Id) ||
-                                !ids.Add(request.Call.Id) || ids.Count > 32)
+                                !ids.Add(request.Call.Id) || ids.Count > options.MaxCalls)
                                 throw new InvalidDataException("Invalid call ID or tool limit exceeded.");
                             calls.Add(request.Call);
                             break;
@@ -95,27 +182,25 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
                 var answer = new Assistant(text.ToString(), calls.AsReadOnly());
                 pending.Add(answer);
                 report?.Invoke(new("message_end", Message: answer));
-                foreach (var call in calls)
+                if (options.ParallelReads && calls.Count > 1 && calls.All(workspace.CanRunInParallel))
                 {
-                    token.ThrowIfCancellationRequested();
-                    report?.Invoke(new("tool_execution_start", Call: call));
-                    var result = call.Name == "skill" && options.Skills == null &&
-                        skills.TryGetValue(call.Resource, out var skill)
-                        ? new Result(call.Id, true, await skill.Load(token))
-                        : await workspace.ExecuteAsync(call, token, options.ReadOnly, advisor, report);
-                    result = result with { Tool = call.Name };
-                    report?.Invoke(new("tool_execution_end", Message: result, Call: call));
-                    Add(result);
+                    var results = await Task.WhenAll(calls.Select(call => Dispatch(call, options, token)));
+                    foreach (var result in results) Add(result);
                 }
+                else foreach (var call in calls) Add(await Dispatch(call, options, token));
                 token.ThrowIfCancellationRequested();
                 Volatile.Write(ref history, (Message[])[.. history, .. pending]);
                 context = [.. context, .. pending];
                 pending.Clear();
                 report?.Invoke(new("turn_end", Message: answer));
+                var decision = hooks?.FinishTurn == null ? TurnDecision.Default :
+                    await hooks.FinishTurn(History, token);
+                if (decision == TurnDecision.End) { finished = true; yield break; }
                 next = null;
                 if (calls.Count > 0 || !steering.IsEmpty) continue;
                 if (!followUps.TryDequeue(out next))
                 {
+                    if (decision == TurnDecision.Continue) continue;
                     finished = true;
                     yield break;
                 }
@@ -128,7 +213,14 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
                 var status = finished ? "complete" : token.IsCancellationRequested ? "cancelled" : "interrupted";
                 report?.Invoke(new("agent_end", status));
             }
-            finally { Volatile.Write(ref running, 0); }
+            finally
+            {
+                lock (lifecycle)
+                {
+                    active = null;
+                    idle!.TrySetResult();
+                }
+            }
         }
     }
 }

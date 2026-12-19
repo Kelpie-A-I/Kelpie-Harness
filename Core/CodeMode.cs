@@ -15,6 +15,23 @@ internal sealed class CodeMode
     public string? Output(string key) => outputs.GetValueOrDefault(key);
     public void Clear() { store.Clear(); outputs.Clear(); }
 
+    private static async IAsyncEnumerable<string> Lines(StreamReader stream,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken token)
+    {
+        var line = new System.Text.StringBuilder();
+        char[] buffer = new char[8192];
+        int count;
+        while ((count = await stream.ReadAsync(buffer.AsMemory(), token)) > 0)
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                if (buffer[i] == '\n') { yield return line.ToString(); line.Clear(); }
+                else if (line.Length >= 20 * 1024 * 1024) throw new IOException("Frame too large.");
+                else line.Append(buffer[i]);
+            }
+        }
+    }
+
     public async Task<Result> Run(ReadCall call, Dictionary<string, string> catalog,
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
         CancellationToken token)
@@ -28,7 +45,7 @@ internal sealed class CodeMode
         {
             return new(call.Id, false, "Script deadline exceeded.");
         }
-        catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception or JsonException)
+        catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception or JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
         {
             return new(call.Id, false, "Code Mode worker unavailable or invalid response.");
         }
@@ -39,17 +56,56 @@ internal sealed class CodeMode
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
         CancellationToken token)
     {
-        var script = Path.Combine(AppContext.BaseDirectory, "CodeMode", "worker.mjs");
-        var start = new ProcessStartInfo("node")
+        if (!OperatingSystem.IsLinux() || !File.Exists("/usr/bin/bwrap") || !File.Exists("/usr/bin/prlimit"))
+            return new(call.Id, false, "A Linux sandbox with bubblewrap and prlimit is required.");
+        string source = call.Resource;
+        int timeout = 60000, limit = 40000;
+        if (source.StartsWith("// @options:", StringComparison.Ordinal))
+        {
+            int end = source.IndexOf('\n');
+            if (end < 0) return new(call.Id, false, "Missing script.");
+            using var options = JsonDocument.Parse(source[12..end]);
+            foreach (var field in options.RootElement.EnumerateObject())
+            {
+                if (!field.Value.TryGetInt32(out var number) || number < 1)
+                    return new(call.Id, false, "Invalid script option.");
+                switch (field.Name)
+                {
+                    case "max_output_tokens": limit = Math.Min(number, 65536) * 4; break;
+                    case "timeout_ms": timeout = Math.Min(number, 120000); break;
+                    default: return new(call.Id, false, "Unknown script option.");
+                }
+            }
+            source = source[(end + 1)..];
+        }
+        var runtime = new DirectoryInfo(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory());
+        var dotnet = runtime.Parent!.Parent!.Parent!.FullName;
+        var workerDir = Path.Combine(AppContext.BaseDirectory, "ScriptWorker");
+        var start = new ProcessStartInfo("/usr/bin/prlimit")
         {
             RedirectStandardInput = true, RedirectStandardOutput = true, UseShellExecute = false,
-            ArgumentList = { "--max-old-space-size=256", script },
-            WorkingDirectory = AppContext.BaseDirectory
+            ArgumentList =
+            {
+                "--cpu=120", "--nofile=1024", "--fsize=1073741824", "--as=8589934592", "--core=0",
+                "--", "/usr/bin/bwrap", "--unshare-all", "--new-session", "--die-with-parent",
+                "--cap-drop", "ALL", "--ro-bind", "/usr/lib", "/usr/lib", "--symlink", "usr/lib", "/lib",
+                "--ro-bind-try", "/usr/lib64", "/usr/lib64", "--symlink", "usr/lib64", "/lib64",
+                "--ro-bind", Path.Combine(dotnet, "dotnet"), "/dotnet/dotnet",
+                "--ro-bind", Path.Combine(dotnet, "host"), "/dotnet/host",
+                "--ro-bind", runtime.FullName, "/dotnet/shared/Microsoft.NETCore.App/" + runtime.Name,
+                "--ro-bind", workerDir, "/worker", "--proc", "/proc", "--dev", "/dev",
+                "--size", "16777216", "--tmpfs", "/tmp", "--chdir", "/tmp", "--remount-ro", "/",
+                "--", "/dotnet/dotnet", "/worker/ScriptWorker.dll"
+            }
         };
         start.Environment.Clear();
+        start.Environment["DOTNET_GCHeapHardLimit"] = "20000000";
+        start.Environment["DOTNET_EnableDiagnostics"] = "0";
+        start.Environment["DOTNET_PROCESSOR_COUNT"] = "2";
+        start.Environment["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = "1";
         using var worker = Process.Start(start) ?? throw new IOException();
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
-        stop.CancelAfter(TimeSpan.FromSeconds(125));
+        stop.CancelAfter(TimeSpan.FromMilliseconds(timeout));
         var ct = stop.Token;
         using var writer = new SemaphoreSlim(1);
         using var modelSlots = new SemaphoreSlim(4);
@@ -99,17 +155,18 @@ internal sealed class CodeMode
         {
             var input = new
             {
-                source = call.Resource, store,
+                source, store,
                 catalog = catalog.Select(x => new { name = x.Key, description = x.Value }),
                 models = models.Select(x => new { type = x.Type, provider = x.Provider, id = x.Id, name = x.Id })
             };
             await worker.StandardInput.WriteLineAsync(JsonSerializer.Serialize(input).AsMemory(), ct);
-            while (await worker.StandardOutput.ReadLineAsync(ct) is string line)
+            await foreach (var line in Lines(worker.StandardOutput, ct))
             {
                 using var json = JsonDocument.Parse(line);
                 var message = json.RootElement;
                 if (message.TryGetProperty("id", out _))
                 {
+                    if (jobs.Count >= 128) throw new IOException("Nested call limit exceeded.");
                     jobs.Add(Respond(message.Clone()));
                     continue;
                 }
@@ -117,11 +174,13 @@ internal sealed class CodeMode
                 var output = message.GetProperty("output").GetString() ?? "";
                 if (success)
                 {
-                    var writes = message.GetProperty("writes");
-                    foreach (var item in writes.GetProperty("delete").EnumerateArray()) store.Remove(item.GetString()!);
-                    foreach (var item in writes.GetProperty("set").EnumerateObject()) store[item.Name] = item.Value.Clone();
+                    var values = message.GetProperty("store");
+                    if (values.GetRawText().Length > 1048576 ||
+                        values.EnumerateObject().Any(x => x.Value.GetRawText().Length > 262144))
+                        return new(call.Id, false, "Script store limit exceeded.");
+                    store.Clear();
+                    foreach (var entry in values.EnumerateObject()) store[entry.Name] = entry.Value.Clone();
                 }
-                var limit = message.TryGetProperty("limit", out var length) ? length.GetInt32() : 40000;
                 if (output.Length > limit)
                 {
                     string key = "output/" + Guid.NewGuid().ToString("N");

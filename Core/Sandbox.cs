@@ -77,18 +77,11 @@ public sealed class Sandbox
             "find" => ["/usr/bin/find", path, "-name", text, "-print"],
             "grep" => ["/usr/bin/grep", "-rnE", "--", text, path],
             "write" => ["/bin/bash", "-c", "set -e; mkdir -p -- \"$(dirname -- \"$1\")\"; cat > \"$1\"", "write", path],
-            "edit" => ["/usr/bin/python3", "-I", "-S", "-c", """
-                import pathlib,sys
-                p=pathlib.Path(sys.argv[1])
-                data=p.read_bytes()
-                old=sys.argv[2].encode()
-                if data.count(old)!=1: sys.exit('Expected exactly one match.')
-                p.write_bytes(data.replace(old,sys.argv[3].encode(),1))
-                """, path, text, replacement],
+            "edit" => ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--edit", path],
             "bash" => ["/bin/bash", "--noprofile", "--norc", "-c", text],
             _ => throw new IOException()
         };
-        bool confined = Scope != SandboxScope.FullAccess;
+        bool confined = Scope != SandboxScope.FullAccess || name != "bash";
         var start = new ProcessStartInfo(confined ? "/usr/bin/bwrap" : command[0])
         {
             RedirectStandardInput = true, RedirectStandardOutput = true,
@@ -105,7 +98,7 @@ public sealed class Sandbox
                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
                 "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
                 "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-                Changes(name) && Scope == SandboxScope.Workspace ? "--bind" : "--ro-bind",
+                Changes(name) && Scope != SandboxScope.ReadOnly ? "--bind" : "--ro-bind",
                 Root!, "/workspace", "--chdir", "/workspace");
             foreach (string item in new[] { ".git", ".env", ".ssh", ".kelpie" })
             {
@@ -113,6 +106,16 @@ public sealed class Sandbox
                 if (new FileInfo(target).LinkTarget != null) throw new IOException("Protected link.");
                 if (Directory.Exists(target)) Add("--tmpfs", "/workspace/" + item, "--remount-ro", "/workspace/" + item);
                 else if (File.Exists(target)) Add("--ro-bind", "/dev/null", "/workspace/" + item);
+            }
+            if (name == "edit")
+            {
+                var runtime = new DirectoryInfo(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory());
+                var dotnet = runtime.Parent!.Parent!.Parent!.FullName;
+                Add("--ro-bind", Path.Combine(dotnet, "dotnet"), "/dotnet/dotnet",
+                    "--ro-bind", Path.Combine(dotnet, "host"), "/dotnet/host",
+                    "--ro-bind", runtime.FullName, "/dotnet/shared/Microsoft.NETCore.App/" + runtime.Name,
+                    "--ro-bind", Path.Combine(AppContext.BaseDirectory, "ScriptWorker"), "/worker");
+                start.Environment["DOTNET_EnableDiagnostics"] = "0";
             }
             Add("--");
             Add(command);
@@ -140,6 +143,8 @@ public sealed class Sandbox
         var stderr = Drain(process.StandardError);
         try
         {
+            if (name == "edit") await process.StandardInput.WriteAsync(
+                JsonSerializer.Serialize(new[] { text, replacement }).AsMemory(), deadline.Token);
             if (name == "write") await process.StandardInput.WriteAsync(text.AsMemory(), deadline.Token);
             process.StandardInput.Close();
             await process.WaitForExitAsync(deadline.Token);

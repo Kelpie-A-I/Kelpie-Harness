@@ -14,18 +14,18 @@ internal static class Modes
             ["private"] = new(_ => throw new Exception("Unauthorized execution"))
         };
         var space = new Workspace(grants);
-        Task<Result> Js(string source) => space.ExecuteAsync(new("js", "codemode", source), token);
-        var result = await Js("""
-            const values = await Promise.all(['one','two'].map(resource => tools.read({resource})));
-            store('last', values[1]); return values.filter(x=>x.startsWith('s'));
+        Task<Result> Script(string source) => space.ExecuteAsync(new("js", "codemode", source), token);
+        var result = await Script("""
+            var values = await Task.WhenAll(Tools.Read("one"), Tools.Read("two"));
+            Store("last", values[1]); return values.Where(x=>x.StartsWith("s"));
             """);
-        check(result.Success && result.Text == "[\"second\"]", "QuickJS parallel calls and filtered output: " + result.Text);
-        check(!(await Js("store('last', 42); await tools.read({resource:'private'})")).Success &&
-            (await Js("return load('last')")).Text == "second", "Denied nested call rolls back script state");
-        check((await Js("return [typeof process,typeof fetch,typeof require]")).Text ==
-            """["undefined","undefined","undefined"]""", "QuickJS lacks ambient host access");
-        check(!(await Js("// @options: {\"timeout_ms\": 50}\nwhile(true) {}")).Success, "Script deadline");
-        check((await Js("return (await searchTools('read'))[0].name")).Text == "read", "Script tool discovery");
+        check(result.Success && result.Text == "[\"second\"]", "Roslyn parallel calls and filtered output: " + result.Text);
+        check(!(await Script("Store(\"last\", 42); await Tools.Read(\"private\");")).Success &&
+            (await Script("return Load<string>(\"last\");")).Text == "second", "Denied nested call rolls back script state");
+        check((await Script("return Environment.GetEnvironmentVariable(\"SUBQ_API_KEY\") == null && !System.IO.File.Exists(\"/etc/passwd\");")).Text ==
+            "true", "Roslyn lacks ambient host access");
+        check(!(await Script("// @options: {\"timeout_ms\": 50}\nwhile(true) {}")).Success, "Script deadline");
+        check((await Script("return SearchTools(\"read\").First().GetProperty(\"name\").GetString();")).Text == "read", "Script tool discovery");
         if (!OperatingSystem.IsLinux()) return;
         var root = Directory.CreateTempSubdirectory("kelpie-check-");
         try
@@ -43,9 +43,9 @@ internal static class Modes
                 !(await Call("bash", "echo hello", true)).Success, "Scope blocks protected paths and read-only shell");
             var shell = await Call("bash", "test ! -s .env && test ! -e /workspace/../etc/passwd && echo confined");
             check(shell.Success && shell.Text.Contains("confined"), "Shell sees only the sandbox");
-            check((await Call("codemode", "return await tools.read({path:'src/test.txt'})")).Text == "two",
+            check((await Call("codemode", "return await Tools.Read(\"src/test.txt\");")).Text == "two",
                 "Script file reads use the workspace");
-            check(!(await Call("codemode", "await tools.write({path:'x',content:'bad'})", true)).Success,
+            check(!(await Call("codemode", "await Tools.Write(\"x\",\"bad\");", true)).Success,
                 "Script writes unavailable during read-only runs");
         }
         finally { root.Delete(true); }

@@ -3,12 +3,13 @@ using System.Threading.Channels;
 
 namespace Kelpie.Runtime;
 
-public sealed record Interaction(Guid Id, string Kind, string Text);
+public sealed record Interaction(Guid Id, string Kind, string Text, string? Tool = null);
 public sealed record Event(long Sequence, Activity? Activity, Interaction? Interaction);
 
 public sealed class Conversation
 {
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource<string>> waiting = new();
+    private readonly SemaphoreSlim interactionLock = new(1);
     private readonly object sync = new();
     private readonly List<Event> events = [];
     private readonly List<Channel<Event>> subscribers = [];
@@ -17,6 +18,10 @@ public sealed class Conversation
     public Guid Id { get; } = Guid.NewGuid();
     public string Project { get; }
     public Workspace Permissions { get; }
+    public ApprovalMode Approval { get; }
+    public ActionMode Mode { get; private set; }
+    public bool Busy { get { lock (sync) return current != null; } }
+    private TurnOptions? interrupted;
     internal IDecisionModel? Advisor { get; }
 
     public Conversation(string project, ModelCatalog models, IReadOnlyDictionary<string, ReadGrant> grants,
@@ -25,9 +30,10 @@ public sealed class Conversation
         IReadOnlyList<ScriptModel>? scriptModels = null)
     {
         Project = project;
+        Approval = mode;
         Advisor = advisor;
         Permissions = new Workspace(grants, mode,
-            async (call, token) => await Ask("approval", call.Resource, token) == "approve",
+            async (call, token) => await Ask("approval", call.Resource, token, call.Name) == "approve",
             clarify: (text, token) => Ask("question", text, token), sandbox: sandbox, models: scriptModels);
         Agent = new Session(models, Permissions, advisor, skills, activity => Publish(activity, null));
     }
@@ -58,19 +64,38 @@ public sealed class Conversation
         finally { lock (sync) subscribers.Remove(channel); }
     }
 
-    private async Task<string> Ask(string kind, string text, CancellationToken token)
+    private async Task<string> Ask(string kind, string text, CancellationToken token, string? tool = null)
     {
+        await interactionLock.WaitAsync(token);
         var id = Guid.NewGuid();
         var completion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         waiting[id] = completion;
-        Publish(null, new(id, kind, text));
+        Publish(null, new(id, kind, text, tool));
         try { return await completion.Task.WaitAsync(token); }
         finally
         {
             waiting.TryRemove(id, out _);
+            interactionLock.Release();
             Publish(new("interaction_closed", id.ToString()), null);
         }
     }
+
+    public void SetMode(ActionMode mode)
+    {
+        lock (sync)
+        {
+            if (current != null || Mode == ActionMode.Plan && mode == ActionMode.Ask)
+                throw new InvalidOperationException("Finish the current plan before switching to Ask.");
+            if (mode is not (ActionMode.Build or ActionMode.Plan or ActionMode.Ask))
+                throw new ArgumentException("Use the goal endpoint to start a goal.");
+            Mode = mode;
+            Publish(new("mode", mode.ToString()), null);
+        }
+    }
+
+    public Task<Result> UpdateTodoAsync(string json, CancellationToken token) =>
+        Permissions.ExecuteAsync(new(Guid.NewGuid().ToString("N"), "todo", json), token,
+            report: activity => Publish(activity, null));
 
     public bool Reply(Guid id, string answer) =>
         waiting.TryGetValue(id, out var task) && task.TrySetResult(answer);
@@ -88,6 +113,11 @@ public sealed class Conversation
         lock (sync)
         {
             if (current != null) throw new InvalidOperationException("Conversation is busy.");
+            if (prompt == null && interrupted != null)
+                options = interrupted with { Model = options.Model ?? interrupted.Model };
+            if (Mode is ActionMode.Ask or ActionMode.Plan)
+                options = options with { Mode = Mode, ReadOnly = true };
+            interrupted = options;
             current = stop;
         }
         try
@@ -101,9 +131,12 @@ public sealed class Conversation
         finally { lock (sync) current = null; }
     }
 
+    public Task<string> AskAsync(string task, TurnOptions options, CancellationToken token = default)
+        => RunAsync(task, options with { ReadOnly = true, Mode = ActionMode.Ask }, token);
+
     public Task<string> PlanAsync(string task, TurnOptions options, CancellationToken token = default)
         => RunAsync("Prepare an implementation plan. Do not change anything.\n" + task,
-            options with { ReadOnly = true }, token);
+            options with { ReadOnly = true, Mode = ActionMode.Plan }, token);
 }
 
 public sealed class Shared

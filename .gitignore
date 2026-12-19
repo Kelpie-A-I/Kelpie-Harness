@@ -56,4 +56,3 @@ CodeCoverage/
 TestResult.xml
 nunit-*.xml
 .kelpie/
-node_modules/

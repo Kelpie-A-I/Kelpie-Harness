@@ -45,6 +45,7 @@ internal static class Backend
             while (await reader.ReadLineAsync(token) is string line)
             {
                 var item = JsonSerializer.Deserialize<Event>(line)!;
+                if (item.Activity?.Call is { } call) Console.WriteLine($"Tool event {item.Activity.Kind} {call.Name}");
                 if (item.Interaction is { } interaction)
                 {
                     if (interaction.Kind != "approval" || interaction.Text != "note" || approved)
@@ -63,7 +64,7 @@ internal static class Backend
         var history = await client.GetStringAsync(id, token);
         if (!approved || !answer.Contains("sunrise", StringComparison.OrdinalIgnoreCase) ||
             !history.Contains("sunrise", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Missing approved tool result.");
+            throw new InvalidOperationException($"Missing approved tool result. Approved {approved}, answer length {answer.Length}.");
         Console.WriteLine("PASS Authenticated session, streamed approval and history");
 
         foreach (var expected in new[] { false, true })
