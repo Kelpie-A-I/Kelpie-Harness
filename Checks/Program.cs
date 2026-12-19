@@ -60,6 +60,8 @@ catch (OperationCanceledException)
     Check(interrupted.History.Count == 0, "Cancellation interrupts reads and discards partial turns");
 }
 
+await Integration.Run(Check);
+
 sealed class Responses : HttpMessageHandler
 {
     private int round;

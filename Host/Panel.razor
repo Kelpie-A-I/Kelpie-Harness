@@ -1,0 +1,169 @@
+@using Kelpie
+@using Kelpie.Providers
+@using Kelpie.Runtime
+@using Microsoft.AspNetCore.Components.Web
+@implements IDisposable
+@inject HttpClient Client
+@inject LocalCatalog Catalog
+@inject Shared State
+
+<main>
+    <h1>Kelpie Harness</h1>
+    <small>Local workspace · Session console</small>
+    <section>
+        <strong>@LocalCatalog.Model</strong>
+        <button disabled="@(busy || Catalog.Installed != null)" @onclick="Install">Install</button>
+        <small>@status</small>
+    </section>
+    <section>
+        <label>Model
+            <select @bind="model" disabled="@busy">
+                <option value="">Automatic</option>
+                @if (Catalog.Installed != null) { <option value="local">Local Qwen3</option> }
+                @if (remote != null) { <option value="external">External · @remoteName</option> }
+            </select>
+        </label>
+        <label>Approval
+            <select @bind="mode" disabled="@(session != null)">
+                @foreach (var policy in Enum.GetValues<ApprovalMode>()) { <option>@policy</option> }
+            </select>
+        </label>
+        <button disabled="@busy" @onclick="Reset">New session</button>
+        <small>Automatic uses local inference. Selecting external shares this conversation with that provider.</small>
+    </section>
+    <article>
+        @foreach (var entry in transcript)
+        {
+            <strong>@entry.Role</strong><p>@entry.Text</p>
+        }
+        @if (busy) { <small>@phase</small><p>@stream</p> }
+        @if (pending is { } interaction)
+        {
+            <aside>
+                @if (interaction.Kind == "approval")
+                {
+                    <p>Allow access to @interaction.Text?</p>
+                    <button @onclick='() => Reply("approve")'>Approve once</button>
+                    <button @onclick='() => Reply("deny")'>Deny</button>
+                }
+                else
+                {
+                    <p>@interaction.Text</p><input @bind="reply" />
+                    <button @onclick="() => Reply(reply)">Answer</button>
+                }
+            </aside>
+        }
+        <textarea rows="3" aria-label="Message" @bind="prompt"></textarea>
+        <section>
+            <button disabled="@(busy || !Ready)" @onclick="() => Send(false)">Send</button>
+            <button disabled="@(busy || !Ready)" @onclick="() => Send(true)">Plan</button>
+            <button disabled="@(!busy)" @onclick="() => operation?.Cancel()">Cancel</button>
+        </section>
+        <small>@error</small>
+    </article>
+</main>
+
+@code {
+    string status = "Linux x64 · 634 MiB", prompt = "Read the resource note. When does the lighthouse open?";
+    string model = "", phase = "", stream = "", reply = "", error = "";
+    string? remoteName = Environment.GetEnvironmentVariable("KELPIE_MODEL");
+    ModelProfile? remote;
+    bool busy;
+    bool Ready => model == "external" ? remote != null : Catalog.Installed != null;
+    ApprovalMode mode = ApprovalMode.Ask;
+    Conversation? session;
+    Interaction? pending;
+    CancellationTokenSource? operation, watch;
+    List<(string Role, string Text)> transcript = [];
+
+    protected override void OnInitialized()
+    {
+        if (Environment.GetEnvironmentVariable("KELPIE_API_KEY") is string key && remoteName != null &&
+            Environment.GetEnvironmentVariable("KELPIE_CHAT_URL") is string url)
+            remote = new(new Chat(Client, new Uri(url), remoteName, key));
+        if (Catalog.Installed != null) status = "Ready";
+    }
+
+    async Task Run(Func<CancellationToken, Task> action)
+    {
+        busy = true;
+        error = phase = stream = "";
+        using var stop = operation = new();
+        try { await action(stop.Token); }
+        catch (OperationCanceledException) { error = "Cancelled"; }
+        catch (Exception ex) { error = $"Operation failed ({ex.GetType().Name})."; }
+        finally { busy = false; pending = null; operation = null; }
+    }
+
+    Task Install() => Run(async token =>
+    {
+        await Catalog.InstallAsync(text => _ = InvokeAsync(() => { status = text; StateHasChanged(); }), token);
+        status = "Ready";
+        Reset();
+    });
+
+    Conversation Open()
+    {
+        var profiles = new Dictionary<string, ModelProfile>();
+        if (Catalog.Installed != null) profiles.Add("local", Catalog.Installed);
+        if (remote != null) profiles.Add("external", remote);
+        var grants = new Dictionary<string, ReadGrant>
+        {
+            ["note"] = new(_ => Task.FromResult("The lighthouse opens at sunrise."))
+        };
+        var conversation = State.Open(new Conversation("local", new("local", profiles), grants, mode));
+        watch = new();
+        _ = Observe(conversation, watch.Token);
+        return conversation;
+    }
+
+    async Task Observe(Conversation source, CancellationToken token)
+    {
+        try
+        {
+            await foreach (var item in source.Watch(0, token))
+                await InvokeAsync(() =>
+                {
+                    if (token.IsCancellationRequested) return;
+                    if (item.Interaction != null) pending = item.Interaction;
+                    if (item.Activity is { } activity)
+                    {
+                        if (activity.Kind == "message_update") stream += activity.Detail;
+                        else if (activity.Kind == "interaction_closed") pending = null;
+                        else phase = activity.Kind + " " + activity.Detail;
+                    }
+                    StateHasChanged();
+                });
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+    Task Send(bool plan) => Run(async token =>
+    {
+        session ??= Open();
+        var text = prompt;
+        transcript.Add(("You", text));
+        prompt = "";
+        var options = new TurnOptions(model == "" ? null : model);
+        var answer = plan ? await session.PlanAsync(text, options, token) : await session.RunAsync(text, options, token);
+        transcript.Add(("Kelpie", answer));
+    });
+
+    void Reply(string text)
+    {
+        if (pending != null) session?.Reply(pending.Id, text);
+        pending = null;
+        reply = "";
+    }
+
+    void Reset()
+    {
+        watch?.Cancel();
+        watch?.Dispose();
+        watch = null;
+        session = null;
+        transcript.Clear();
+    }
+
+    public void Dispose() { operation?.Cancel(); Reset(); }
+}

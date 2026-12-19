@@ -1,0 +1,143 @@
+using Kelpie;
+using Kelpie.Providers;
+using Kelpie.Runtime;
+using System.Runtime.CompilerServices;
+using System.Text.Json;
+
+internal static class Integration
+{
+    public static async Task Run(Action<bool, string> check)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = limit.Token;
+        var reads = 0;
+        var grants = new Dictionary<string, ReadGrant>
+        {
+            ["one"] = new(_ => Task.FromResult((++reads).ToString()), true, true),
+            ["two"] = new(_ => Task.FromResult("two"), false),
+            ["edit"] = new(_ => throw new Exception("Unexpected edit"), Mutates: true)
+        };
+        var script = new ReadCall("c", "code", """{"Steps":["one","two"],"Return":[1]}""");
+        var denied = new Workspace(grants);
+        check(!(await denied.ExecuteAsync(script, token)).Success && reads == 0, "Script requires approval");
+        var allowed = new Workspace(grants, ApprovalMode.FullAccess);
+        check((await allowed.ExecuteAsync(script, token)).Text == """["two"]""" && reads == 1,
+            "Code Mode returns only selected output");
+        check(!(await allowed.ExecuteAsync(script with { Resource = """{"Steps":["one","edit"],"Return":[0]}""" },
+            token, true)).Success && reads == 1, "Plan blocks mutations before running any script step");
+
+        var events = new List<Activity>();
+        var local = new Fake([new Request(new("a", "read", "one")), new Request(new("b", "read", "two"))],
+            [new Delta("done")], [new Delta("later")], [new Delta("fallback")]);
+        var remote = new Fake([new Delta("remote")]);
+        var catalog = new ModelCatalog("local", new Dictionary<string, ModelProfile>
+        {
+            ["local"] = new(local, true, true), ["external"] = new(remote)
+        });
+        var broken = new Advisor(_ => throw new HttpRequestException());
+        var session = new Session(catalog, allowed, broken, report: events.Add);
+        session.FollowUp("after");
+        await session.SendAsync("start", token).ToArrayAsync(token);
+        check(local.Inputs[1].TakeLast(2).All(m => m is Result) && local.Inputs[2].Last() is User("after")
+            && events.Count(a => a.Kind == "turn_end") == 3 && events.Last().Kind == "agent_end",
+            "Pi batch results precede follow-ups and all turns emit events");
+        await session.RunAsync("switch", new("external"), token).ToArrayAsync(token);
+        check(remote.Inputs.Single().OfType<Result>().Count() == 2 && reads == 2,
+            "Manual switch retains normalized results without replaying actions");
+        await session.SendAsync("auto", token).ToArrayAsync(token);
+        check(local.Inputs.Count == 4, "Unavailable advisor falls back to the project model");
+
+        var advisor = new Advisor(c => c.Point switch
+        {
+            Decision.Approval => "approve", Decision.Reasoning => "low", Decision.Skills => "test",
+            Decision.Routing => "two", Decision.Goal => "complete", _ => c.Options[0]
+        });
+        var selected = new Fake([new Request(new("x", "read", "one"))], [new Delta("complete")]);
+        var auto = new ModelCatalog("local", new Dictionary<string, ModelProfile> { ["local"] = new(selected, true, true) });
+        var worker = new Conversation("test", auto, grants, ApprovalMode.ApproveForMe, advisor,
+            new Dictionary<string, Skill> { ["test"] = new("verification", _ => Task.FromResult("verify output")) });
+        var master = new Master(new Shared(), advisor);
+        var job = master.Delegate(worker, "check", [new("tests must pass", _ => Task.FromResult(new Evidence(false, "failed")))],
+            new(), token);
+        var outcome = await job.Completion;
+        check(!outcome.Evaluation.Complete && reads == 3 && selected.Inputs[0][0] is Instructions { Effort: "low" } guide
+            && guide.Text.Contains("verify output") && guide.Text.Contains("[\"two\""),
+            "Goal rejects missing proof despite successful routing, skills and eligible approval");
+
+        var interactive = new Fake([new Request(new("q", "ask", "Which?")), new Request(new("r", "read", "one"))],
+            [new Delta("ok")]);
+        var ui = new Conversation("test", new("m", new Dictionary<string, ModelProfile> { ["m"] = new(interactive, true) }), grants);
+        var execution = ui.RunAsync("go", new(), token);
+        List<string> kinds = [];
+        await foreach (var item in ui.Watch(0, token))
+        {
+            if (item.Interaction is { } interaction)
+            {
+                kinds.Add(interaction.Kind);
+                ui.Reply(interaction.Id, interaction.Kind == "approval" ? "approve" : "blue");
+                if (kinds.Count == 2) break;
+            }
+        }
+        check(await execution == "ok" && kinds.SequenceEqual(["question", "approval"]) && reads == 4,
+            "A consumer observes and answers questions separately from approvals");
+
+        using var http = new HttpClient(new Transport());
+        var snap = new Snap(http, "fixture");
+        check(await snap.Suggest(Decision.Goal, "test", ["pending", "complete"], token) == "complete",
+            "Snap maps typed choice responses to allowed options");
+        var mcp = new Mcp(http, new Uri("https://fixture.invalid/mcp"));
+        var scope = new Workspace(new Dictionary<string, ReadGrant>
+            { ["docs"] = mcp.Bind("lookup", new { folder = "docs" }, true) }, ApprovalMode.FullAccess);
+        var result = await scope.ExecuteAsync(new("id", "read", "docs"), token);
+        check(result.Success && result.Text.Contains("found"), "Scoped MCP initialization and tool call");
+        var chat = new Chat(http, new Uri("https://fixture.invalid/chat"), "fixture", "key");
+        var batch = await chat.StreamAsync([new User("read")], token).ToArrayAsync(token);
+        check(batch is [Request { Call.Resource: "one" }], "Chat provider assembles fragmented arguments");
+    }
+
+    private sealed class Fake(params ModelEvent[][] replies) : ILanguageModel
+    {
+        public List<IReadOnlyList<Message>> Inputs { get; } = [];
+        public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
+            [EnumeratorCancellation] CancellationToken token)
+        {
+            Inputs.Add(history);
+            await Task.Yield();
+            foreach (var item in replies[Inputs.Count - 1]) yield return item;
+        }
+    }
+
+    private sealed class Advisor(Func<Choice, string> respond) : IDecisionModel
+    {
+        public Task<string?> ChooseAsync(Choice choice, CancellationToken token) =>
+            Task.FromResult<string?>(respond(choice));
+    }
+
+    private sealed class Transport : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            var body = await request.Content!.ReadAsStringAsync(token);
+            using var json = JsonDocument.Parse(body);
+            string result = request.RequestUri!.AbsolutePath switch
+            {
+                "/v1/systemone" when body.Contains("criteria") && request.Headers.Authorization?.Parameter == "fixture" =>
+                    """{"answers":{"selection":{"choice":"option_1","confidence":0.98}}}""",
+                "/mcp" => json.RootElement.GetProperty("method").GetString() switch
+                {
+                    "initialize" => """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}""",
+                    "notifications/initialized" => "",
+                    "tools/call" when body.Contains("docs") => """{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"found"}]}}""",
+                    _ => throw new InvalidDataException()
+                },
+                "/chat" => """
+                    data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{\"resource\":"}}]}}]}
+                    data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"one\"}"}}]},"finish_reason":"tool_calls"}]}
+                    data: [DONE]
+                    """,
+                _ => throw new InvalidDataException()
+            };
+            return new() { Content = new StringContent(result) };
+        }
+    }
+}

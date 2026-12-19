@@ -5,5 +5,5 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
-  <ItemGroup><ProjectReference Include="../Core/Core.csproj" /><ProjectReference Include="..\Providers\Providers.csproj" /></ItemGroup>
+  <ItemGroup><ProjectReference Include="../Core/Core.csproj" /><ProjectReference Include="..\Providers\Providers.csproj" /><ProjectReference Include="..\Runtime\Runtime.csproj" /></ItemGroup>
 </Project>
