@@ -1,6 +1,11 @@
 using Kelpie.Providers;
 using Kelpie.Runtime;
 
+if (args.Length > 0 && args[0].StartsWith("--chatgpt-", StringComparison.Ordinal))
+{
+    Environment.ExitCode = await PlanCommand.RunAsync(args);
+    return;
+}
 if (args is ["--import-checkpoints", var source])
 {
     var destination = Environment.GetEnvironmentVariable("KELPIE_CHECKPOINTS")

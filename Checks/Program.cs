@@ -99,6 +99,7 @@ await SubagentChecks.Run(Check);
 await Workflows.Recovery(Check);
 await Profiles.Run(Check);
 await Subscriptions.Run(Check);
+await PlanChecks.Run(Check);
 await Reconnection.Run(Check);
 await Endurance.Run(Check, 48);
 Check(WslRunner.DrivePath(@"C:\test path\example") == "/mnt/c/test path/example", "WSL preserves drive path boundaries");

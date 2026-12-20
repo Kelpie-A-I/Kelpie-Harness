@@ -4,7 +4,7 @@ namespace Kelpie.Providers;
 
 public sealed record RemoteProfile(string Provider, string Model, string? KeyVariable = null, bool Automatic = false,
     string[]? Efforts = null, bool? SupportsImages = null, int? ContextLimit = null,
-    string? Endpoint = null, bool? IncludeUsage = null)
+    string? Endpoint = null, bool? IncludeUsage = null, string? Account = null)
 {
     public static void Register(Dictionary<string, ModelProfile> profiles, HttpClient client, string file,
         Func<string, string?> credential)
@@ -22,15 +22,28 @@ public sealed record RemoteProfile(string Provider, string Model, string? KeyVar
                     !variable.All(c => char.IsAsciiLetterOrDigit(c) || c == '_')))
                 throw new InvalidDataException("Reserved model key or invalid credential variable.");
             var endpoint = ProviderCatalog.Endpoint(definition.Provider, definition.Endpoint, variable != null);
-            if (variable == null && !endpoint.IsLoopback)
+            bool plan = definition.Provider == "chatgpt";
+            if (plan && (variable != null || string.IsNullOrEmpty(definition.Account)) || !plan && definition.Account != null)
+                throw new InvalidDataException("Use Account only for ChatGPT plan profiles, without a key variable.");
+            if (!plan && variable == null && !endpoint.IsLoopback)
                 throw new InvalidDataException("Remote profiles require a credential variable.");
             var key = variable == null ? null : credential(variable);
             if (variable != null && string.IsNullOrWhiteSpace(key)) continue;
-            ILanguageModel provider = definition.Provider == "ollama"
-                ? new Ollama(client, definition.Model, endpoint, key)
-                : new Chat(client, endpoint, definition.Model, key,
+            ChatGptAccount? account = null;
+            if (plan)
+            {
+                account = ChatGptAccount.Open(client, definition.Account!);
+                if (!account.Connected) continue;
+            }
+            ILanguageModel provider = definition.Provider switch
+            {
+                "chatgpt" => new Responses(client, endpoint, definition.Model, account!.AccessAsync, plan: true),
+                "openai-responses" => new Responses(client, endpoint, definition.Model, _ => Task.FromResult(key!)),
+                "ollama" => new Ollama(client, definition.Model, endpoint, key),
+                _ => new Chat(client, endpoint, definition.Model, key,
                     includeUsage: definition.IncludeUsage ?? definition.Provider != "custom",
-                    commandCode: definition.Provider == "command-code");
+                    commandCode: definition.Provider == "command-code")
+            };
             var efforts = definition.Efforts;
             if (definition.ContextLimit is < 256 || efforts is { Length: > 16 } ||
                 efforts?.Any(string.IsNullOrWhiteSpace) == true || efforts?.Distinct().Count() != efforts?.Length)
