@@ -88,13 +88,13 @@ internal static class Turn
     }
 
     public static async Task<Message[]> ContextAsync(Message[] history, TurnOptions options,
-        IDecisionModel? advisor, CancellationToken token)
+        IDecisionModel? advisor, CancellationToken token, string cacheAdvice = "")
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(options.ContextTurns, 1);
         var starts = history.Index().Where(x => x.Item is User).Select(x => x.Index).ToArray();
         if (starts.Length < 2) return history;
         int limit = options.ContextTurns;
-        if (await advisor.Suggest(Decision.Context, $"{starts.Length} turns, limit {limit}",
+        if (await advisor.Suggest(Decision.Context, $"{starts.Length} turns, limit {limit}{cacheAdvice}",
                 ["keep", "compact"], token) == "compact") limit = Math.Max(1, limit / 2);
         if (starts.Length <= limit) return history;
         var cut = starts[^limit];

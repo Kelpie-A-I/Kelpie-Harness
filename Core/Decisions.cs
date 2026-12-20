@@ -47,6 +47,7 @@ public sealed record ModelProfile(ILanguageModel Provider, bool Automatic = fals
     bool SupportsReasoning = false, IReadOnlyList<string>? Efforts = null,
     IReadOnlyDictionary<string, int>? ThinkingBudgets = null)
 {
+    public CachePolicy Cache { get; init; } = new();
     public bool? SupportsImages { get; init; }
     public int? ContextLimit { get; init; }
 }
@@ -75,6 +76,8 @@ public sealed record Activity(string Kind, string Detail = "", Message? Message 
 public sealed class ModelCatalog(string projectDefault, IReadOnlyDictionary<string, ModelProfile> models)
 {
     private readonly Dictionary<string, ModelProfile> entries = new(models, StringComparer.Ordinal);
+
+    internal string Advice(PromptCacheManager manager) => manager.SelectionAdvice(entries);
 
     internal bool Contains(string name) => entries.ContainsKey(name);
 

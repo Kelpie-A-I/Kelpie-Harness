@@ -4,6 +4,13 @@ using Kelpie.Runtime;
 
 public sealed class Configuration(HttpClient client, LocalCatalog catalog)
 {
+    internal Dictionary<string, TokenPrice> Prices { get; } =
+        System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, TokenPrice>>(
+            Environment.GetEnvironmentVariable("KELPIE_TOKEN_PRICES") ?? "{}") ?? [];
+
+    private CacheRates? Rates(string alias) => Prices.TryGetValue(alias, out var price)
+        ? new(price.Input, price.Cached, price.CacheWrite) : null;
+
     public string? RemoteName { get; } = Environment.GetEnvironmentVariable("KELPIE_MODEL");
     private readonly string? key = Environment.GetEnvironmentVariable("KELPIE_API_KEY");
     private readonly string? url = Environment.GetEnvironmentVariable("KELPIE_CHAT_URL");
@@ -25,8 +32,10 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
         if (SubQ.SavantKey is string savantKey)
             profiles.Add("savant", SubQ.Profile(client, savantKey,
                 Environment.GetEnvironmentVariable("KELPIE_AUTO_SAVANT") == "1"));
+        foreach (var (alias, profile) in profiles.ToArray())
+            profiles[alias] = profile with { Cache = profile.Cache with { Rates = Rates(alias) } };
         if (Environment.GetEnvironmentVariable("KELPIE_PROFILES") is string file)
-            RemoteProfile.Register(profiles, client, file, Environment.GetEnvironmentVariable);
+            RemoteProfile.Register(profiles, client, file, Environment.GetEnvironmentVariable, Rates);
         return profiles;
     }
 

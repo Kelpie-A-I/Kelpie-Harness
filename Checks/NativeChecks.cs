@@ -49,7 +49,7 @@ internal sealed class NativeChecks(bool gemini) : HttpMessageHandler
             Dictionary<string, ModelProfile> profiles = [];
             try
             {
-                File.WriteAllText(file, JsonSerializer.Serialize(new { native = new RemoteProfile(provider, "fixture", "TEST_API_KEY", PromptCache: provider == "gemini" ? null : true) }));
+                File.WriteAllText(file, JsonSerializer.Serialize(new { native = new RemoteProfile(provider, "fixture", "TEST_API_KEY", PromptCache: provider == "gemini" ? null : true, CacheMinimumTokens: provider == "gemini" ? null : 1) }));
                 RemoteProfile.Register(profiles, client, file, _ => "test");
             }
             finally { File.Delete(file); }

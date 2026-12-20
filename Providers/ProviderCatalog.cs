@@ -26,6 +26,26 @@ public static class ProviderCatalog
 
     public static string[] Names => [.. ChatEndpoints.Keys, "custom", "ollama"];
 
+    // Resolve from the trusted protocol configuration. Never probe an unknown gateway
+    // with customer prompts or assume an intermediary accepts upstream-only fields.
+    public static CachePolicy CacheFor(string provider, bool? enabled = null, int? minimum = null, CacheRates? rates = null)
+    {
+        if (!Names.Contains(provider) ||
+            enabled != null && provider is not ("openai" or "custom" or "anthropic-messages" or "openai-responses"))
+            throw new InvalidDataException("Unsupported prompt cache configuration.");
+        var strategy = provider switch
+        {
+            "openai" or "openai-responses" when enabled != false => CacheStrategy.SessionKey,
+            "custom" when enabled == true => CacheStrategy.SessionKey,
+            "anthropic-messages" when enabled == true => CacheStrategy.Ephemeral,
+            "command-code" => CacheStrategy.ConversationHeader,
+            _ => CacheStrategy.ProviderManaged
+        };
+        if (minimum != null && (strategy != CacheStrategy.Ephemeral || minimum is < 1 or > 10000000))
+            throw new InvalidDataException("CacheMinimumTokens requires enabled ephemeral caching and a positive threshold.");
+        return new(strategy, minimum ?? 1024, rates);
+    }
+
     internal static Uri Endpoint(string provider, string? custom, bool authenticated)
     {
         if (provider is not ("custom" or "ollama"))

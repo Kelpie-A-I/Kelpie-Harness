@@ -5,7 +5,7 @@ using System.Text.Json;
 
 namespace Kelpie.Providers;
 
-internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, string key, bool gemini, bool promptCache) : ILanguageModel
+internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, string key, bool gemini, CachePolicy cache) : ILanguageModel
 {
     private readonly Uri target = !gemini ? endpoint :
         model.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') && model.Any(char.IsAsciiLetterOrDigit)
@@ -77,7 +77,6 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
         var payload = new Dictionary<string, object> { [gemini ? "contents" : "messages"] = turns };
         if (!gemini)
         {
-            if (promptCache) payload["cache_control"] = new { type = "ephemeral" };
             payload["model"] = model;
             payload["stream"] = true;
             payload["max_tokens"] = 4096;
@@ -88,8 +87,27 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
         var tools = Functions.Definitions(history).Select(Tool).ToArray();
         if (tools.Length != 0)
             payload["tools"] = gemini ? new[] { new { functionDeclarations = tools } } : tools;
+        if (!gemini && cache.Strategy == CacheStrategy.Ephemeral)
+        {
+            // Reserve a reusable tools + system boundary for stable large instructions.
+            // The provider's automatic breakpoint follows the advancing conversation.
+            var marker = new { type = "ephemeral" };
+            long prefix = (Encoding.UTF8.GetByteCount(system) + (long)JsonSerializer.SerializeToUtf8Bytes(tools).Length) / 4;
+            if (system.Length > 0 && cache.UseBreakpoint(prefix))
+                payload["system"] = new[] { new { type = "text", text = system, cache_control = marker } };
+            if (cache.UseBreakpoint(prefix + EstimateTurns(history))) payload["cache_control"] = marker;
+        }
         return payload;
     }
+
+    private static long EstimateTurns(IReadOnlyList<Message> history) =>
+        history.Sum(m => m switch
+        {
+            User u => Encoding.UTF8.GetByteCount(u.PromptText) / 4L,
+            Assistant a => Encoding.UTF8.GetByteCount(a.Text) / 4L + a.Calls.Sum(c => Encoding.UTF8.GetByteCount(c.Resource) / 4L),
+            Result r => Encoding.UTF8.GetByteCount(r.Text) / 4L,
+            _ => 0L
+        });
 
     private static long Count(JsonElement obj, string field) =>
         obj.TryGetProperty(field, out var count) ? count.GetInt64() : 0;

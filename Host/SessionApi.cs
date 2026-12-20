@@ -34,8 +34,7 @@ internal static class SessionApi
             checkpointVersion = 2, modes = Enum.GetNames<ActionMode>(), scopes = Enum.GetNames<SandboxScope>()
         }));
 
-        var prices = JsonSerializer.Deserialize<Dictionary<string, TokenPrice>>(
-            Environment.GetEnvironmentVariable("KELPIE_TOKEN_PRICES") ?? "{}") ?? [];
+        var prices = app.Services.GetRequiredService<Configuration>().Prices;
         foreach (var price in prices.Values) price.Estimate(new Usage(0, 0));
         api.MapGet("/usage", (string project, Guid? session, Shared state) =>
             Results.Ok(state.Spending(project, prices, session)));
@@ -47,7 +46,7 @@ internal static class SessionApi
             Results.Ok(new
             {
                 local = new { name = LocalCatalog.Model, installed = catalog.Installed != null },
-                models = config.Models().Select(x => new { id = x.Key, x.Value.Automatic, x.Value.Efforts, x.Value.SupportsReasoning, x.Value.ThinkingBudgets, x.Value.SupportsImages, x.Value.ContextLimit }),
+                models = config.Models().Select(x => new { id = x.Key, x.Value.Automatic, x.Value.Efforts, x.Value.SupportsReasoning, x.Value.ThinkingBudgets, x.Value.SupportsImages, x.Value.ContextLimit, cacheStrategy = x.Value.Cache.Strategy }),
                 sandboxScopes = Enum.GetValues<SandboxScope>().Where(config.Allows),
                 providers = ProviderCatalog.Names,
                 decisions = new[] { "snap", "jev", "command-code-jev", "opencode-go-jev" }.Where(x => config.Supports(false, x)),
@@ -60,7 +59,7 @@ internal static class SessionApi
         api.MapGet("/{id:guid}", (Guid id, Shared state) =>
         {
             if (!state.TryGet(id, out var session)) return Results.NotFound();
-            return Results.Ok(new { session.Id, session.Project, session.Agent.History, session.Mode, session.LastGoal, session.ReviewRequired,
+            return Results.Ok(new { session.Id, session.Project, session.Agent.History, session.Agent.CacheMetrics, session.Mode, session.LastGoal, session.ReviewRequired,
                 session.Busy, session.PendingInteractions, session.Approval, sandbox = session.Permissions.Isolation.Scope,
                 session.ParentId, session.Agent.ActiveSubagents, session.Agent.RetainedSubagents, session.Agent.TokensSpent, archiveId = session.Agent.ArchiveId, todos = session.Permissions.Todos.Snapshot });
         });

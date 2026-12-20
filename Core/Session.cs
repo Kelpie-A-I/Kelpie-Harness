@@ -16,7 +16,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     private Compaction compaction = new(archive);
     public Guid ArchiveId => compaction.Id;
     private Message[] history = [];
-    private readonly Dictionary<string, string> cacheIds = new(StringComparer.Ordinal);
+    private readonly PromptCacheManager cache = new();
+    public Dictionary<string, CacheObservation> CacheMetrics => cache.Metrics();
     private readonly object lifecycle = new();
     private TaskCompletionSource? idle;
     private RunBudget? inheritedBudget;
@@ -78,7 +79,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
 
     private SessionState Snapshot() =>
         new(history.ToArray(), workspace.Todos.Snapshot.ToArray(), workspace.Scripts.Snapshot(),
-                workspace.Scripts.SavedOutputs(), steering.ToArray(), followUps.ToArray(), SteeringMode, FollowUpMode, Retained()) { CacheIds = new(cacheIds) };
+                workspace.Scripts.SavedOutputs(), steering.ToArray(), followUps.ToArray(), SteeringMode, FollowUpMode, Retained()) { CacheIds = cache.Capture() };
 
     public event Action<SessionState>? TurnCommitted;
     public event Action<SessionState>? ToolBatchStarting;
@@ -91,8 +92,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             Reset();
             if (snapshot.Delegates != null)
                 foreach (var child in snapshot.Delegates.TakeLast(8)) Remember(child with { State = child.State with { Delegates = null } });
-            foreach (var (model, id) in snapshot.CacheIds ?? [])
-                if (Guid.TryParseExact(id, "N", out _)) cacheIds[model] = id;
+            cache.Restore(snapshot.CacheIds);
             workspace.Scripts.Restore(snapshot);
             workspace.Todos.Replace(snapshot.Todos);
             foreach (var user in snapshot.Steering) steering.Enqueue(user);
@@ -114,7 +114,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             lock (retained) retained.Clear();
             steering.Clear();
             followUps.Clear();
-            cacheIds.Clear();
+            cache.Restore(null);
             compaction = new(archive);
             workspace.Reset();
         }
@@ -183,7 +183,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     public IAsyncEnumerable<string> ContinueAsync(TurnOptions options, CancellationToken token = default)
         => LoopAsync(null, options, token);
 
-    private async IAsyncEnumerable<ModelEvent> StreamWithRecovery(ILanguageModel provider,
+    private async IAsyncEnumerable<ModelEvent> StreamWithRecovery(string name, ModelProfile profile, bool compacted,
         IReadOnlyList<Message> input, string objective, [EnumeratorCancellation] CancellationToken token)
     {
         long previous = long.MaxValue;
@@ -197,22 +197,30 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 if (size >= previous) throw new ContextOverflowException("No smaller safe request available.");
                 await EmitAsync(new("context_retry", size.ToString()));
             }
-            bool started = false;
-            await using var stream = provider.StreamAsync(request, token).GetAsyncEnumerator(token);
-            while (true)
+            var observation = cache.Begin(name, profile.Cache, request, attempt > 0, compacted);
+            Usage? measured = null;
+            bool completed = false;
+            try
             {
-                bool more;
-                try { more = await stream.MoveNextAsync(); }
-                catch (ContextOverflowException) when (attempt == 0 && !started && !token.IsCancellationRequested)
+                bool started = false;
+                await using var stream = profile.Provider.StreamAsync(request, token).GetAsyncEnumerator(token);
+                while (true)
                 {
-                    previous = Compaction.Estimate(request);
-                    input = ContextWindow.Reduce(input, objective);
-                    break;
+                    bool more;
+                    try { more = await stream.MoveNextAsync(); }
+                    catch (ContextOverflowException) when (attempt == 0 && !started && !token.IsCancellationRequested)
+                    {
+                        previous = Compaction.Estimate(request);
+                        input = ContextWindow.Reduce(input, objective);
+                        break;
+                    }
+                    if (!more) { completed = true; yield break; }
+                    if (stream.Current is Usage usage) measured = usage;
+                    if (stream.Current is Delta or Request) started = true;
+                    yield return stream.Current;
                 }
-                if (!more) yield break;
-                if (stream.Current is Delta or Request) started = true;
-                yield return stream.Current;
             }
+            finally { cache.Finish(observation, measured, completed); }
         }
     }
 
@@ -267,7 +275,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 throw new InvalidOperationException("Continuation requires completed tool results.");
             var prompt = input ?? history.OfType<User>().Last().Text;
             await EmitAsync(new("agent_start"));
-            var (name, profile) = await models.SelectAsync(options.Model, prompt, advisor, token);
+            var (name, profile) = await models.SelectAsync(options.Model, prompt + (options.Model == null && advisor != null ? models.Advice(cache) : ""), advisor, token);
             if (profile.SupportsImages == false && (options.Images is { Length: > 0 } ||
                 history.OfType<User>().Any(x => x.Images is { Count: > 0 })))
                 throw new ArgumentException("This model cannot process image history.");
@@ -283,15 +291,13 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             options = options with { Model = name };
             await EmitAsync(new("model", name));
             bool compact = (options.ExtractContext || options.SummarizeOverflow) && !options.EvaluationOnly;
-            var context = compact ? history : await Turn.ContextAsync(history, options, advisor, token);
+            var context = compact ? history : await Turn.ContextAsync(history, options, advisor, token, cache.Advice(name, profile.Cache.Rates));
             var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, advisor, profile, token);
             var agents = options.RetainSubagents && options.MaxSubagents > 0
                 ? Retained()?.Where(x => x.WorktreeId == null).Select(x => new { x.Id, x.Role, x.Model }).ToArray()
                 : null;
             await EmitAsync(new("mode", options.Mode.ToString()));
-            if (!cacheIds.TryGetValue(name, out var cacheId))
-                cacheIds[name] = cacheId = Guid.NewGuid().ToString("N");
-            guidance = guidance with { CacheId = cacheId };
+            guidance = guidance with { CacheId = cache.Identity(name) };
             var iterations = 0;
             // Recall is already authorized at dispatch. Keep its schema stable when the window slides.
             if (!options.EvaluationOnly && guidance.Tools != null &&
@@ -348,7 +354,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     if (index >= 0 && requestContext[index] is User user)
                         requestContext[index] = user with { TurnData = System.Text.Json.JsonSerializer.Serialize(hints) };
                 }
-                await foreach (var item in StreamWithRecovery(profile.Provider, requestContext, prompt, token))
+                await foreach (var item in StreamWithRecovery(name, profile, !ReferenceEquals(context, history), requestContext, prompt, token))
                 {
                     token.ThrowIfCancellationRequested();
                     switch (item)

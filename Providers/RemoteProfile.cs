@@ -4,10 +4,10 @@ namespace Kelpie.Providers;
 
 public sealed record RemoteProfile(string Provider, string Model, string? KeyVariable = null, bool Automatic = false,
     string[]? Efforts = null, bool? SupportsImages = null, int? ContextLimit = null,
-    string? Endpoint = null, bool? IncludeUsage = null, string? Account = null, bool? PromptCache = null)
+    string? Endpoint = null, bool? IncludeUsage = null, string? Account = null, bool? PromptCache = null, int? CacheMinimumTokens = null)
 {
     public static void Register(Dictionary<string, ModelProfile> profiles, HttpClient client, string file,
-        Func<string, string?> credential)
+        Func<string, string?> credential, Func<string, CacheRates?>? prices = null)
     {
         var definitions = JsonSerializer.Deserialize<Dictionary<string, RemoteProfile>>(File.ReadAllText(file),
             new JsonSerializerOptions { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow })
@@ -27,6 +27,7 @@ public sealed record RemoteProfile(string Provider, string Model, string? KeyVar
                 throw new InvalidDataException("Use Account only for ChatGPT plan profiles, without a key variable.");
             if (!plan && variable == null && !endpoint.IsLoopback)
                 throw new InvalidDataException("Remote profiles require a credential variable.");
+            var cache = ProviderCatalog.CacheFor(definition.Provider, definition.PromptCache, definition.CacheMinimumTokens, prices?.Invoke(name));
             var key = variable == null ? null : credential(variable);
             if (variable != null && string.IsNullOrWhiteSpace(key)) continue;
             ChatGptAccount? account = null;
@@ -37,18 +38,16 @@ public sealed record RemoteProfile(string Provider, string Model, string? KeyVar
                 account = ChatGptAccount.Open(client, definition.Account!);
                 if (!account.Connected) continue;
             }
-            if (definition.PromptCache != null && definition.Provider is not ("openai" or "custom" or "anthropic-messages"))
-                throw new InvalidDataException("Explicit cache configuration is unavailable on this route.");
             ILanguageModel provider = definition.Provider switch
             {
-                "anthropic-messages" or "gemini" => new NativeChat(client, endpoint, definition.Model, key!, definition.Provider == "gemini", definition.PromptCache == true),
+                "anthropic-messages" or "gemini" => new NativeChat(client, endpoint, definition.Model, key!, definition.Provider == "gemini", cache),
                 "chatgpt" => new Responses(client, endpoint, definition.Model, account!.AccessAsync, plan: true),
-                "openai-responses" => new Responses(client, endpoint, definition.Model, _ => Task.FromResult(key!)),
+                "openai-responses" => new Responses(client, endpoint, definition.Model, _ => Task.FromResult(key!), useCacheId: cache.Strategy == CacheStrategy.SessionKey),
                 "ollama" => new Ollama(client, definition.Model, endpoint, key),
                 _ => new Chat(client, endpoint, definition.Model, key,
-                    useCacheId: definition.PromptCache ?? definition.Provider == "openai",
+                    useCacheId: cache.Strategy == CacheStrategy.SessionKey,
                     includeUsage: definition.IncludeUsage ?? definition.Provider != "custom",
-                    commandCode: definition.Provider == "command-code")
+                    commandCode: cache.Strategy == CacheStrategy.ConversationHeader)
             };
             var efforts = definition.Efforts;
             if (provider is NativeChat && efforts is { Length: > 0 })
@@ -58,6 +57,7 @@ public sealed record RemoteProfile(string Provider, string Model, string? KeyVar
                 throw new InvalidDataException("Invalid model capabilities.");
             profiles.Add(name, new(provider, definition.Automatic, efforts is { Length: > 0 }, efforts)
             {
+                Cache = cache,
                 SupportsImages = definition.SupportsImages,
                 ContextLimit = definition.ContextLimit
             });

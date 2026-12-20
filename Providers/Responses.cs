@@ -6,7 +6,7 @@ namespace Kelpie.Providers;
 
 // Stateless Responses requests keep the canonical conversation in the harness.
 public sealed class Responses(HttpClient client, Uri endpoint, string model,
-    Func<CancellationToken, Task<string>> access, bool plan = false) : ILanguageModel
+    Func<CancellationToken, Task<string>> access, bool plan = false, bool useCacheId = true) : ILanguageModel
 {
     private static object[] Input(IReadOnlyList<Message> history, bool plan)
     {
@@ -58,7 +58,7 @@ public sealed class Responses(HttpClient client, Uri endpoint, string model,
             ["model"] = model, ["store"] = false, ["stream"] = true, ["input"] = Input(history, plan),
             ["instructions"] = string.Join("\n", history.OfType<Instructions>().Select(x => x.Text))
         };
-        if (!plan && history.OfType<Instructions>().FirstOrDefault()?.CacheId is string id)
+        if (!plan && useCacheId && history.OfType<Instructions>().FirstOrDefault()?.CacheId is string id)
             payload["prompt_cache_key"] = id;
         if (tools.Length > 0)
             payload["tools"] = plan ? new[] { new { type = "namespace", name = "kelpie",
