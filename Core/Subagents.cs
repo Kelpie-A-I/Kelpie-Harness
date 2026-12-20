@@ -10,6 +10,20 @@ public sealed partial class Session
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> children = new();
     private readonly SemaphoreSlim readers = new(3);
     private readonly SemaphoreSlim serial = new(1);
+    private readonly List<DelegateState> retained = [];
+    public IReadOnlyList<Guid> RetainedSubagents { get { lock (retained) return retained.Select(x => x.Id).ToArray(); } }
+    private DelegateState[]? Retained() { lock (retained) return retained.Count == 0 ? null : retained.ToArray(); }
+
+    private void Remember(DelegateState child)
+    {
+        lock (retained)
+        {
+            retained.RemoveAll(x => x.Id == child.Id);
+            retained.Add(child);
+            if (retained.Count > 8) retained.RemoveAt(0);
+        }
+    }
+
     private Session? coordinator;
     private sealed record Completed(string Role, string Model, SessionState State, bool ReadOnly, Sandbox? Tree, Guid? TreeId);
     private readonly ConcurrentDictionary<Guid, Completed> reports = new();
@@ -40,9 +54,17 @@ public sealed partial class Session
         if (fields.Distinct().Count() != fields.Length || fields.Any(x => x is not ("task" or "role" or "model" or "resume")))
             return Fail("Unknown or duplicate delegation field.");
         Completed? resume = null;
-        if (root.TryGetProperty("resume", out var previous) &&
-            (!Guid.TryParse(previous.GetString(), out var priorId) || !reports.TryGetValue(priorId, out resume)))
-            return Fail("Unknown completed subagent.");
+        if (root.TryGetProperty("resume", out var previous))
+        {
+            if (!Guid.TryParse(previous.GetString(), out var priorId)) return Fail("Invalid delegate ID.");
+            if (!reports.TryGetValue(priorId, out resume))
+            {
+                var saved = options.RetainSubagents ? Retained()?.FirstOrDefault(x => x.Id == priorId) : null;
+                if (saved == null) return Fail("Unknown completed subagent.");
+                if (saved.WorktreeId != null) return Fail("Review the isolated worktree before starting another worker.");
+                resume = new(saved.Role, saved.Model, saved.State, true, null, null);
+            }
+        }
         var allowed = options.SubagentModels is { Length: > 0 } list ? list : [options.Model!];
         var selected = root.TryGetProperty("model", out var requested) ? requested.GetString() : resume?.Model ?? allowed[0];
         if (selected == null || !allowed.Contains(selected)) return Fail("Subagent model unavailable.");
@@ -98,7 +120,7 @@ public sealed partial class Session
             bool retried = false;
             var childOptions = options with
             {
-                IsDelegate = true, Model = selected, Reasoning = selected == options.Model ? options.Reasoning : null,
+                IsDelegate = true, RetainSubagents = false, Model = selected, Reasoning = selected == options.Model ? options.Reasoning : null,
                 Images = null, ReadOnly = readOnly, AllowSubagentWrites = false,
                 MaxSubagents = options.SubagentDepth > 1 ? options.MaxSubagents : 0,
                 SubagentDepth = Math.Max(1, options.SubagentDepth - 1),
@@ -117,6 +139,8 @@ public sealed partial class Session
             var child = new Session(models, workspace.ForSubagent(tree), advisor, skills, hooks: hooks, archive: archive)
                 { inheritedBudget = budget, team = team, identity = id.ToString(), coordinator = owner };
             if (resume != null) child.Restore(resume.State);
+            if (options.RetainSubagents)
+                child.TurnCommitted += state => Remember(new(id, role, selected, state, treeId));
             await EmitAsync(new("subagent_model", selected, SubagentId: id));
             using var events = child.Subscribe(activity =>
             {

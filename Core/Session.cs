@@ -78,7 +78,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
 
     private SessionState Snapshot() =>
         new(history.ToArray(), workspace.Todos.Snapshot.ToArray(), workspace.Scripts.Snapshot(),
-                workspace.Scripts.SavedOutputs(), steering.ToArray(), followUps.ToArray(), SteeringMode, FollowUpMode);
+                workspace.Scripts.SavedOutputs(), steering.ToArray(), followUps.ToArray(), SteeringMode, FollowUpMode, Retained());
 
     public event Action<SessionState>? TurnCommitted;
     public event Action<SessionState>? ToolBatchStarting;
@@ -89,6 +89,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         {
             if (active != null) throw new InvalidOperationException("Cannot replace an active run.");
             Reset();
+            if (snapshot.Delegates != null)
+                foreach (var child in snapshot.Delegates.TakeLast(8)) Remember(child with { State = child.State with { Delegates = null } });
             workspace.Scripts.Restore(snapshot);
             workspace.Todos.Replace(snapshot.Todos);
             foreach (var user in snapshot.Steering) steering.Enqueue(user);
@@ -107,6 +109,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         {
             if (active != null) throw new InvalidOperationException("This session is busy.");
             Volatile.Write(ref history, []);
+            lock (retained) retained.Clear();
             steering.Clear();
             followUps.Clear();
             cacheIds.Clear();
@@ -269,6 +272,10 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             bool compact = (options.ExtractContext || options.SummarizeOverflow) && !options.EvaluationOnly;
             var context = compact ? history : await Turn.ContextAsync(history, options, advisor, token);
             var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, advisor, profile, token);
+            if (options.RetainSubagents && options.MaxSubagents > 0 && Retained() is { } saved)
+                guidance = guidance with { Text = guidance.Text +
+                    "\nSaved agents available for read-only resume: " +
+                    System.Text.Json.JsonSerializer.Serialize(saved.Where(x => x.WorktreeId == null).Select(x => new { x.Id, x.Role, x.Model })) };
             await EmitAsync(new("mode", options.Mode.ToString()));
             if (!cacheIds.TryGetValue(name, out var cacheId))
                 cacheIds[name] = cacheId = Guid.NewGuid().ToString("N");

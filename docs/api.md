@@ -509,3 +509,12 @@ Review prior side effects first. Live job handles expire on restart.
 A child that receives the same failure three consecutive times for the
 same tool and input ends with status `stalled`. Successful operations reset
 the counter. The coordinator receives a failed result and may revise its plan.
+
+Set `retainSubagents` to true to include up to eight direct delegate histories
+in the coordinator snapshot. Use the same flag on the next run to enable
+read-only resumption by ID. The host reports `retainedSubagents` alongside
+active IDs. Child state is durable at a coordinator checkpoint. It excludes
+live processes, message queues and pending interactions. A restored child
+keeps its model and role and must satisfy the new request's allowlist.
+Isolated worktrees require separate review and are never reattached by ID.
+Forking a conversation does not transfer retained delegates.
