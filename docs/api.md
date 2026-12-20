@@ -430,3 +430,24 @@ with `KELPIE_TOKEN_PRICES`, for example
 to the regular input rate. Missing prices produce null estimates.
 These estimates cover reported chat and summary usage only. Decision calls,
 unreported streams and external tool costs require separate reconciliation.
+
+### Named chat profiles
+
+Point `KELPIE_PROFILES` to a trusted JSON file. Each key becomes a model
+alias for manual selection, including delegation. For example, replace
+the model placeholders with identifiers available to your accounts.
+
+```json
+{
+  "writer": {"Provider":"openai","Model":"<model>","KeyVariable":"OPENAI_API_KEY"},
+  "reviewer": {"Provider":"anthropic","Model":"<model>","KeyVariable":"ANTHROPIC_API_KEY"},
+  "researcher": {"Provider":"google","Model":"<model>","KeyVariable":"GOOGLE_API_KEY"}
+}
+```
+
+The host uses each provider's HTTPS Chat Completions compatibility endpoint.
+Choose models supporting streaming and function calling. Provider-specific
+native features are outside this adapter. Keep the file outside the workspace
+and never put API keys in it. A missing environment credential omits the
+profile. Set `"Automatic":true` only for providers authorized to receive
+session data automatically. Changes take effect for new sessions.

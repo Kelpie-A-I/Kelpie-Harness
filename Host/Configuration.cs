@@ -23,6 +23,8 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
         if (SubQ.SavantKey is string savantKey)
             profiles.Add("savant", SubQ.Profile(client, savantKey,
                 Environment.GetEnvironmentVariable("KELPIE_AUTO_SAVANT") == "1"));
+        if (Environment.GetEnvironmentVariable("KELPIE_PROFILES") is string file)
+            RemoteProfile.Register(profiles, client, file, Environment.GetEnvironmentVariable);
         return profiles;
     }
 
@@ -64,7 +66,9 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
         var archive = Environment.GetEnvironmentVariable("KELPIE_ARCHIVE") is string pathRoot
             ? new ToolArchive(pathRoot, sandbox.Root) : null;
         var skills = Bindings.Load(grants, client);
-        return new Conversation(project, new ModelCatalog(catalog.Installed != null ? "local" : "savant", Models()), grants, mode,
+        var profiles = Models();
+        var fallback = profiles.FirstOrDefault(p => p.Value.Automatic).Key ?? "savant";
+        return new Conversation(project, new ModelCatalog(fallback, profiles), grants, mode,
             advisor, skills, sandbox, archive: archive);
     }
 }

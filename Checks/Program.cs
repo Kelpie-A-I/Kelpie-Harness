@@ -87,6 +87,7 @@ await Integration.Run(Check);
 await WindowChecks.Run(Check);
 await SubagentChecks.Run(Check);
 await Workflows.Recovery(Check);
+await Profiles.Run(Check);
 var transient = new RateLimited();
 using var retryClient = new HttpClient(transient) { BaseAddress = new Uri("https://fixture.invalid/") };
 var recovered = await new Ollama(retryClient, "fixture").StreamAsync([new User("test")], default).ToArrayAsync();
