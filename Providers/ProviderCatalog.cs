@@ -4,6 +4,8 @@ public static class ProviderCatalog
 {
     private static readonly Dictionary<string, string> ChatEndpoints = new(StringComparer.Ordinal)
     {
+        ["anthropic-messages"] = "https://api.anthropic.com/v1/messages",
+        ["gemini"] = "https://generativelanguage.googleapis.com/v1beta/models/",
         ["openai-responses"] = "https://api.openai.com/v1/responses",
         ["chatgpt"] = "https://api.openai.com/v1/responses",
         ["openai"] = "https://api.openai.com/v1/chat/completions",

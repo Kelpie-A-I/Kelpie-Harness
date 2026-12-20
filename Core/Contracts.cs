@@ -35,7 +35,10 @@ public sealed record User(string Text) : Message
 public sealed record Assistant(string Text, IReadOnlyList<ReadCall> Calls) : Message;
 public sealed record Result(string Id, bool Success, string Text, string Tool = "read") : Message;
 
-public sealed record ReadCall(string Id, string Name, string Resource);
+public sealed record ReadCall(string Id, string Name, string Resource)
+{
+    public string? ThoughtSignature { get; init; }
+}
 public abstract record ModelEvent;
 public sealed record Usage(long InputTokens, long OutputTokens, long CachedTokens = 0) : ModelEvent;
 public sealed record Delta(string Text) : ModelEvent;

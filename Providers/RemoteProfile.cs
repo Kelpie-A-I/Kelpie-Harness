@@ -32,11 +32,14 @@ public sealed record RemoteProfile(string Provider, string Model, string? KeyVar
             ChatGptAccount? account = null;
             if (plan)
             {
+                if (Environment.GetEnvironmentVariable("KELPIE_CHATGPT_STORE") == null &&
+                    Environment.GetEnvironmentVariable("KELPIE_CHATGPT_KEY") == null) continue;
                 account = ChatGptAccount.Open(client, definition.Account!);
                 if (!account.Connected) continue;
             }
             ILanguageModel provider = definition.Provider switch
             {
+                "anthropic-messages" or "gemini" => new NativeChat(client, endpoint, definition.Model, key!, definition.Provider == "gemini"),
                 "chatgpt" => new Responses(client, endpoint, definition.Model, account!.AccessAsync, plan: true),
                 "openai-responses" => new Responses(client, endpoint, definition.Model, _ => Task.FromResult(key!)),
                 "ollama" => new Ollama(client, definition.Model, endpoint, key),
@@ -45,6 +48,8 @@ public sealed record RemoteProfile(string Provider, string Model, string? KeyVar
                     commandCode: definition.Provider == "command-code")
             };
             var efforts = definition.Efforts;
+            if (provider is NativeChat && efforts is { Length: > 0 })
+                throw new InvalidDataException("Native Messages and Gemini profiles do not accept effort overrides.");
             if (definition.ContextLimit is < 256 || efforts is { Length: > 16 } ||
                 efforts?.Any(string.IsNullOrWhiteSpace) == true || efforts?.Distinct().Count() != efforts?.Length)
                 throw new InvalidDataException("Invalid model capabilities.");
