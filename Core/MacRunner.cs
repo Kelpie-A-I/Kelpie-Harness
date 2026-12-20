@@ -35,7 +35,9 @@ internal static class MacRunner
             (allow signal (target self))
             (allow file-read-metadata)
             (allow file-read* file-map-executable
-                (subpath "/System/Library") (subpath "/usr/lib")
+                (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share")
+                (subpath "/private/var/db/dyld") (subpath "/private/var/db/timezone")
+                (literal "/dev/dtracehelper") (literal "/dev/zero")
                 (subpath "/usr/bin") (subpath "/bin")
                 (literal "/dev/random") (literal "/dev/urandom")
                 (literal "/private/etc/localtime"))
