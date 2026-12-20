@@ -49,7 +49,8 @@ public sealed record TurnOptions(string? Model = null, string[]? Skills = null,
     int MaxCalls = 64, int MaxTurns = 64, bool ParallelReads = false, string? SystemPrompt = null,
     bool EvaluationOnly = false, string[]? Images = null, bool ExtractContext = false,
     int ContextTokenBudget = 24000, bool SummarizeOverflow = false,
-    int? KeepRecentTokens = null, int ReserveTokens = 0, int MaxSubagents = 0, bool AllowSubagentWrites = false);
+    int? KeepRecentTokens = null, int ReserveTokens = 0, int MaxSubagents = 0, bool AllowSubagentWrites = false,
+    string[]? SubagentModels = null, long? SharedTokenBudget = null);
 public sealed record Instructions(string Text, string? Effort = null,
     IReadOnlyDictionary<string, string>? Tools = null,
     int? ThinkingTokens = null, string? CacheId = null) : Message;
@@ -59,6 +60,8 @@ public sealed record Activity(string Kind, string Detail = "", Message? Message 
 public sealed class ModelCatalog(string projectDefault, IReadOnlyDictionary<string, ModelProfile> models)
 {
     private readonly Dictionary<string, ModelProfile> entries = new(models, StringComparer.Ordinal);
+
+    internal bool Contains(string name) => entries.ContainsKey(name);
 
     public async Task<(string Name, ModelProfile Profile)> SelectAsync(string? manual, string prompt,
         IDecisionModel? advisor, CancellationToken token)

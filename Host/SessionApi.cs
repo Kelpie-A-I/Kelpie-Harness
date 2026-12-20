@@ -45,7 +45,7 @@ internal static class SessionApi
             if (!state.TryGet(id, out var session)) return Results.NotFound();
             return Results.Ok(new { session.Id, session.Project, session.Agent.History, session.Mode,
                 session.Busy, session.Approval, sandbox = session.Permissions.Isolation.Scope,
-                session.ParentId, session.Agent.ActiveSubagents, archiveId = session.Agent.ArchiveId, todos = session.Permissions.Todos.Snapshot });
+                session.ParentId, session.Agent.ActiveSubagents, session.Agent.TokensSpent, archiveId = session.Agent.ArchiveId, todos = session.Permissions.Todos.Snapshot });
         });
 
         api.MapPost("/{id:guid}/subagents/{child:guid}/cancel", (Guid id, Guid child, Shared state) =>

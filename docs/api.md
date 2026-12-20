@@ -346,3 +346,21 @@ are available, the child receives one follow-up asking it to inspect a
 source. This uses the existing turn budget. The report includes up to 16
 observed source tool names. A successful tool call alone cannot establish
 whether a claim is correct or whether the right source was used.
+
+### Model and token policy
+
+Set `options.subagentModels` to an ordered list of configured model keys.
+The first is the default. The coordinator may request another listed key
+with `model`. An empty or omitted list pins children to the coordinator.
+Changing models clears the inherited reasoning setting. Watch
+`subagent_model` for the selected key.
+
+A positive `options.sharedTokenBudget` covers one run, including child
+streams and model summaries. Each continuation or goal attempt starts a
+new budget. Decision model calls are separate. Monitor `tokensSpent` on
+the session or the final `tokens_spent` event. The harness reserves
+estimated input and streaming output across concurrent requests, then
+reconciles successful streams against reported input plus output usage.
+Estimates remain for interrupted streams or missing usage. Exhaustion
+blocks further inference. Providers may bill in-flight work beyond the
+limit, and conservative estimates can interrupt a run early.

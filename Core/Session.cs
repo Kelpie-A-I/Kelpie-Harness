@@ -19,6 +19,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     private readonly Dictionary<string, string> cacheIds = new(StringComparer.Ordinal);
     private readonly object lifecycle = new();
     private TaskCompletionSource? idle;
+    private RunBudget? inheritedBudget;
+    private RunBudget? budget;
+    public long? TokensSpent => budget?.Spent;
     private CancellationTokenSource? active;
     private readonly object subscriptions = new();
     private readonly List<Subscription> listeners = [];
@@ -209,11 +212,16 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             throw new ArgumentException("Invalid mode or budget.");
         options = options with { ReadOnly = options.ReadOnly || options.Mode is ActionMode.Ask or ActionMode.Plan
             || workspace.Isolation.Scope == SandboxScope.ReadOnly };
+        options = options with { SubagentModels = options.SubagentModels?.ToArray() };
+        if (options.SharedTokenBudget is <= 0 || options.SubagentModels?.Any(m =>
+            string.IsNullOrWhiteSpace(m) || !models.Contains(m)) == true)
+            throw new ArgumentException("Invalid token budget or subagent model.");
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         lock (lifecycle)
         {
             if (active != null) throw new InvalidOperationException("This session is busy.");
             delegated = 0;
+            budget = inheritedBudget ?? (options.SharedTokenBudget is long limit ? new(limit) : null);
             active = stop;
             idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
         }
@@ -236,6 +244,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             var prompt = input ?? history.OfType<User>().Last().Text;
             await EmitAsync(new("agent_start"));
             var (name, profile) = await models.SelectAsync(options.Model, prompt, advisor, token);
+            if (budget != null) profile = profile with { Provider = budget.Track(profile.Provider) };
             options = options with { Model = name };
             await EmitAsync(new("model", name));
             bool compact = (options.ExtractContext || options.SummarizeOverflow) && !options.EvaluationOnly;
@@ -357,6 +366,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         {
             try
             {
+                if (budget != null) await EmitAsync(new("tokens_spent", budget.Spent.ToString()));
                 var status = finished ? "complete" : token.IsCancellationRequested ? "cancelled" : "interrupted";
                 await EmitAsync(new("agent_end", status));
             }

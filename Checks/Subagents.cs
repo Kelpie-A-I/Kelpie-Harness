@@ -40,6 +40,27 @@ internal static class SubagentChecks
             return [new Delta("report " + task)];
         });
         var space = new Workspace(new Dictionary<string, ReadGrant>());
+        var router = new Scenario((h, _) => Task.FromResult<ModelEvent[]>(h.Last() is Result
+            ? [new Delta("done"), new Usage(100, 20)]
+            : [new Request(new("bad", "subagent", """{"task":"test","model":"main"}""")),
+               Delegate("good","review"), new Usage(100, 10)]));
+        var specialist = new Scenario((_, _) => Task.FromResult<ModelEvent[]>([new Delta("specialist"), new Usage(200, 30)]));
+        var routed = new Session(new ModelCatalog("main", new Dictionary<string, ModelProfile>
+            { ["main"] = new(router, true), ["small"] = new(specialist) }), space);
+        var policy = new TurnOptions(MaxSubagents: 1, SubagentModels: ["small"], SharedTokenBudget: 10000);
+        await routed.RunAsync("route", policy, token).ToArrayAsync(token);
+        check(routed.TokensSpent == 460 && routed.History.OfType<Result>().ToArray() is
+            [{ Success: false }, { Success: true } good] && good.Text.Contains("specialist"),
+            "Child model policy rejects overrides and reconciles usage across both providers");
+        try
+        {
+            await routed.RunAsync("again", policy with { SharedTokenBudget = 1 }, token).ToArrayAsync(token);
+            check(false, "Expected budget rejection");
+        }
+        catch (InvalidOperationException e) when (e.Message.Contains("budget exhausted"))
+        {
+            check(routed.TokensSpent == 0 && !routed.Running, "A fresh budget blocks oversized input before inference");
+        }
         var parent = new Session(model, space);
         List<Activity> log = [];
         using var subscription = parent.Subscribe(a => { log.Add(a); return ValueTask.CompletedTask; });
