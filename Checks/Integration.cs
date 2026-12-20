@@ -81,7 +81,8 @@ internal static class Integration
         check(await execution == "ok" && kinds.SequenceEqual(["question", "approval"]) && reads == 4,
             "A consumer observes and answers questions separately from approvals");
 
-        using var http = new HttpClient(new Transport());
+        var transport = new Transport();
+        using var http = new HttpClient(transport);
         http.BaseAddress = new Uri("https://fixture.invalid/");
         string[] images = ["data:image/png;base64,iVBORw=="];
         var picture = new User("describe") { Images = images };
@@ -189,21 +190,30 @@ internal static class Integration
         check(compactSession.History.Count == 6 && compact.Inputs.Last().OfType<Assistant>().Count() == 1,
             "Context advice preserves complete canonical history");
 
-        var original = "obsolete".PadRight(1000, 'x') + "retain this evidence";
-        var extracting = new Fake([new Delta(original)], [new Delta("recent")],
-            [new Request(new("recover", "recall", "1"))], [new Delta("done")]);
+        var original = "obsolete".PadRight(2500, 'x') + "retain this evidence";
+        var extracting = new Fake([new Request(new("recover", "recall", "2"))], [new Delta("done")]);
         var extraction = new Session(new("m", new Dictionary<string, ModelProfile> { ["m"] = new(extracting, true) }),
             allowed, snap);
-        foreach (var text in new[] { "protect this constraint", "second", "find evidence" })
-            await extraction.RunAsync(text, new(ContextTurns: 1, ExtractContext: true), token).ToArrayAsync(token);
-        var archive = extracting.Inputs[2].OfType<Assistant>().First().Text;
-        check(archive.Contains("retain this evidence") && !archive.Contains("obsolete") &&
-            archive.Contains("protect this constraint") && extracting.Inputs[2].OfType<Assistant>().Last().Text == "recent",
-            "Snap selects original spans in one batch and preserves constraints and recent turns");
-        check(extracting.Inputs[3].OfType<Result>().Single().Text.Contains(original) &&
-            extraction.History[1] is Assistant prior && prior.Text == original,
-            "Recall recovers the exact archived message after extraction");
-        var uncertain = await snap.SelectAsync("uncertain", [new(1, 0, "assistant", "old")], token);
+        Message[] transcript = [new User("protect this constraint"),
+            new Assistant("original prose", [new("a","read","one"),new("b","read","two"),new("c","read","three"),new("d","read","four")]),
+            new Result("a",true,original), new Result("b",true,original), new Result("c",true,original), new Result("d",true,"small"),
+            new User("next"), new Assistant("answer", []), new User("next"), new Assistant("answer", []),
+            new User("recent"), new Assistant("recent", [])];
+        extraction.Restore(extraction.Capture() with { Messages = transcript });
+        await extraction.RunAsync("find evidence", new(ExtractContext:true, ContextTokenBudget:512), token).ToArrayAsync(token);
+        var view = extracting.Inputs[0];
+        var kept = view.OfType<Result>().ToArray();
+        check(view.OfType<Assistant>().First().Calls.Select(c => c.Id).SequenceEqual(["b","c","d"]) &&
+            kept.Select(r => r.Id).SequenceEqual(["b","c","d"]) && kept[0].Text.Contains("Recall 3") &&
+            kept[0].Text.EndsWith("retain this evidence") && kept[1].Text == original && kept[2].Text == "small",
+            "Pair decisions archive, truncate and retain matched operations in order");
+        check(view.OfType<User>().First().Text == "protect this constraint" &&
+            view.OfType<Assistant>().First().Text == "original prose" &&
+            extracting.Inputs[1].OfType<Result>().Last().Text.Contains(original) &&
+            extraction.History[2] is Result prior && prior.Text == original,
+            "Conversation prose and canonical recall survive pair compaction");
+        check(transport.Batches == 1, "Continued tool execution reuses decisions for the same objective");
+        var uncertain = await snap.SelectAsync("uncertain", [new(1, "read", "one", true, 2000, "old")], token);
         check(uncertain.Single() == null, "Ambiguous extraction scores abstain");
 
         var judge = new Fake([new Delta("ready")], [new Delta("complete")]);
@@ -304,11 +314,13 @@ internal static class Integration
     private sealed class Transport : HttpMessageHandler
     {
         private string? cacheId;
+        public int Batches;
         private int requests;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             var body = await request.Content!.ReadAsStringAsync(token);
             using var json = JsonDocument.Parse(body);
+            if (body.Contains("call_0") && body.Contains("result_0")) Batches++;
             if (request.RequestUri!.AbsolutePath == "/metered")
             {
                 var root = json.RootElement;
@@ -337,11 +349,11 @@ internal static class Integration
                 "/v1/systemone" when request.RequestUri.Host == "api.typesafe.ai" &&
                     request.Headers.Authorization?.Parameter == "jev-fixture" && body.Contains("jev-latest") =>
                     """{"answers":{"selection":{"type":"choice","choice":"option_1","confidence":0.97}}}""",
-                "/v1/systemone" when body.Contains("block_1") && body.Contains("find evidence") &&
-                    body.Contains("retain this evidence") && body.Contains("obsolete") && body.Contains("noul") =>
-                    """{"answers":{"block_0":{"noul":0.01},"block_1":{"noul":0.99}}}""",
-                "/v1/systemone" when body.Contains("block_0") && body.Contains("uncertain") =>
-                    """{"answers":{"block_0":{"noul":0.51}}}""",
+                "/v1/systemone" when body.Contains("call_2") && body.Contains("find evidence") &&
+                    body.Contains("retain this evidence") && body.Contains("obsolete") && !body.Contains("call_3") =>
+                    """{"answers":{"call_0":{"noul":0.01},"result_0":{"noul":0.01},"call_1":{"noul":0.99},"result_1":{"noul":0.01},"call_2":{"noul":0.01},"result_2":{"noul":0.99}}}""",
+                "/v1/systemone" when body.Contains("call_0") && body.Contains("uncertain") =>
+                    """{"answers":{"call_0":{"noul":0.51},"result_0":{"noul":0.01}}}""",
                 "/v1/systemone" when body.Contains("criteria") && request.Headers.Authorization?.Parameter == "fixture" =>
                     """{"answers":{"selection":{"choice":"option_1","confidence":0.98}}}""",
                 "/mcp" or "/mcp-events" => json.RootElement.GetProperty("method").GetString() switch

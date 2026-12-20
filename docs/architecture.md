@@ -56,7 +56,7 @@ always requires a person. Plan removes mutating operations even in Full access.
 | Point | Applied choice | Fallback |
 | --- | --- | --- |
 | Model | Select from automatic profiles | Project default |
-| Context | Select archived spans when enabled or compact older turns earlier | Configured turn window |
+| Context | Score tool calls and results or compact older turns earlier | Configured turn window |
 | Routing | Rank a permitted key first | Full scoped catalog |
 | Reasoning | Select supported effort | Provider default |
 | Skills | Load selected enabled content | LLM receives descriptions and can request a skill |
@@ -67,7 +67,7 @@ Advice is optional, bounded by a ten-second timeout and constrained to
 the supplied options. Snap confidence below 0.8 triggers fallback. Manual
 models, skills and supported reasoning settings take priority. Questions
 and error recovery are outside the advisor. Context compaction preserves user requests, indexed excerpts and tool outcomes.
-The recall operation retrieves an exact earlier message from canonical history. The window counts user turns rather than tokens. A very long prompt
+The recall operation retrieves an exact earlier message from canonical history. The default window counts user turns. Optional pair compaction uses an estimated token budget. A very long prompt
 or tool result may still exceed a model's input limit.
 
 ## Runtime

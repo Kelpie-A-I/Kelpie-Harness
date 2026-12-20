@@ -165,30 +165,36 @@ The provider decodes the image. Chat uses image_url parts and Ollama receives
 raw base64. Images remain in user messages, including events and snapshots.
 A later model switch can send retained images to the new provider.
 
-### Extractive context selection
+### Tool context compaction
 
-Enable Snap on the session and opt in for each request that can share archived
-assistant text and tool outputs with SubQ. This includes potentially sensitive
-file contents even when the primary language model is local.
+Enable a decision provider on the session and opt in per request. The provider
+receives the objective, tool names, input excerpts and output previews. These
+may include private data even when generation runs locally.
 
 ```json
-{"kind":"send","text":"Which test is failing?","options":{"extractContext":true,"contextTurns":4}}
+{"kind":"send","text":"Find the failing test","options":{"extractContext":true,"contextTokenBudget":24000}}
 ```
 
-The most recent four completed user turns stay intact. Older user text and
-tool status remain indexed. The selector receives the current objective and
-up to 64 older text blocks of at most 1,000 UTF-16 code units each, starting
-with the most recent archived message. A single batch of yes/no questions
-selects verbatim spans. The default keep threshold is 0.8. The harness includes
-at most 8,000 code units of selected text, excluding labels and user requests.
-This is a selection budget, not a model token limit. Images are excluded from
-the selection request. Original messages remain available through normal
-session history and the recall tool where enabled.
+Before each inference the harness estimates committed history size using
+serialized UTF-8 bytes divided by four plus message overhead. The budget
+triggers compaction and does not guarantee a hard limit. New input, system
+instructions, image token costs and tool schemas can change actual usage.
+Without extraction the original turn-window policy applies.
 
-When no usable scores arrive within ten seconds the usual indexed preview
-is used. An objective over 16,000 code units also uses the preview.
-The selector runs at request start when the configured turn window is exceeded.
-Disabling extraction retains the original turn-count decision.
+The first message, last six messages, incomplete batches, user text, assistant
+prose and results shorter than 1,500 characters are protected. Each eligible
+operation gets two yes/no questions, about the call and its full output.
+Batches contain up to 16 operations with 240-character input and 600-character
+output previews plus ellipses. Retaining output implies retaining the call.
+A call alone gets a preview with a recall index. Dropped pairs leave an index.
+Missing providers, timeouts and uncertain answers use reversible previews.
+Decisions are cached within the session for the same objective until a change,
+reset or restore. Recall reads canonical history by message index.
+
+Set `summarizeOverflow` to true only to authorize extra inference with the
+selected language model when older assistant prose alone exceeds the budget.
+Only older standalone assistant text sent to that model can be replaced.
+User messages and recent turns remain intact. Canonical history is unchanged.
 
 ### Decision providers
 

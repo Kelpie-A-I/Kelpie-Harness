@@ -13,6 +13,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
 
     private readonly Dictionary<string, Skill> skills = new(enabled ?? new Dictionary<string, Skill>());
     private readonly ConcurrentQueue<User> steering = new(), followUps = new();
+    private Compaction compaction = new();
     private Message[] history = [];
     private readonly Dictionary<string, string> cacheIds = new(StringComparer.Ordinal);
     private readonly object lifecycle = new();
@@ -99,6 +100,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
             steering.Clear();
             followUps.Clear();
             cacheIds.Clear();
+            compaction = new();
             workspace.Reset();
         }
     }
@@ -167,7 +169,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
         [EnumeratorCancellation] CancellationToken token = default)
     {
         User? next = input == null ? null : new(input) { Images = options.Images };
-        if (!Enum.IsDefined(options.Mode) || !Enum.IsDefined(options.CodeMode) ||
+        if (options.ContextTokenBudget < 256 || !Enum.IsDefined(options.Mode) || !Enum.IsDefined(options.CodeMode) ||
             options.MaxCalls is < 1 or > 1024 || options.MaxTurns is < 1 or > 1024)
             throw new ArgumentException("Invalid mode or budget.");
         options = options with { ReadOnly = options.ReadOnly || options.Mode is ActionMode.Ask or ActionMode.Plan
@@ -199,20 +201,21 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
             await EmitAsync(new("agent_start"));
             var (name, profile) = await models.SelectAsync(options.Model, prompt, advisor, token);
             await EmitAsync(new("model", name));
-            var context = await Turn.ContextAsync(history, prompt, options, advisor, token);
+            bool extract = options.ExtractContext && !options.EvaluationOnly;
+            var context = extract ? history : await Turn.ContextAsync(history, options, advisor, token);
             var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, advisor, profile, token);
             await EmitAsync(new("mode", options.Mode.ToString()));
             if (!cacheIds.TryGetValue(name, out var cacheId))
                 cacheIds[name] = cacheId = Guid.NewGuid().ToString("N");
             guidance = guidance with { CacheId = cacheId };
             var iterations = 0;
-            if (!options.EvaluationOnly && context.Length > 0 && context[0] is Instructions && guidance.Tools != null &&
+            if (!options.EvaluationOnly && (extract || context.FirstOrDefault() is Instructions) && guidance.Tools != null &&
                 options.CodeMode != CodeExposure.Only)
             {
                 var withRecall = new Dictionary<string, string>(guidance.Tools)
                     { ["recall"] = "Read an earlier message by zero-based resource index." };
                 guidance = guidance with { Tools = withRecall };
-                await EmitAsync(new("context_compacted", history.Length.ToString()));
+                if (!extract) await EmitAsync(new("context_compacted", history.Length.ToString()));
             }
             var ids = new HashSet<string>();
 
@@ -233,6 +236,14 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
                     if (SteeringMode == QueueMode.OneAtATime) break;
                 }
 
+                if (extract)
+                {
+                    prompt = pending.OfType<User>().LastOrDefault()?.Text ?? prompt;
+                    context = await compaction.ProjectAsync(history, prompt, options, advisor as IContextSelector,
+                        profile.Provider, token);
+                    if (!ReferenceEquals(context, history))
+                        await EmitAsync(new("context_compacted", history.Length.ToString()));
+                }
                 var text = new StringBuilder();
                 List<ReadCall> calls = [];
                 await EmitAsync(new("message_start", Message: new Assistant("", [])));
