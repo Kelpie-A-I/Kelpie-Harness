@@ -39,3 +39,14 @@ jobs:
       - name: Exercise desktop isolation
         if: runner.os != 'Linux'
         run: dotnet run --no-build -c Release --project Checks -- --native
+      - name: Check Windows virtualization and WSL availability
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_Processor | Select-Object VirtualizationFirmwareEnabled,VMMonitorModeExtensions
+          Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform | Select-Object State
+          if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
+            wsl.exe --list --verbose
+            if ($LASTEXITCODE -ne 0) { Write-Host "No usable distribution reported" }
+          }
+          exit 0

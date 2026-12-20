@@ -51,6 +51,20 @@ internal static class Native
                 Console.WriteLine("Windows PowerShell sample: " + legacyResult[..Math.Min(legacyResult.Length, 800)]);
                 check(WindowsShell.Probe(legacy) != null && legacyResult.Contains("updated") && !File.Exists(Path.Combine(root, "copy")) &&
                     File.ReadAllText(Path.Combine(root, "test")) == "updated", "Windows PowerShell supports isolated snapshots");
+                var host = new Workspace(new Dictionary<string, ReadGrant>(), ApprovalMode.FullAccess,
+                    sandbox: new Sandbox(SandboxScope.FullAccess, root, allowHostAccess: true));
+                var git = await host.ExecuteAsync(new("git", "shell", "printf host > host-test && cat host-test"), deadline.Token);
+                check(git.Success && git.Text.Contains("host") && File.ReadAllText(Path.Combine(root, "host-test")) == "host",
+                    "Authorized FullAccess runs Git Bash in the host workspace");
+                var modules = await legacy.Run(root, """
+                    $ErrorActionPreference='Stop'
+                    try {
+                        $a = [Reflection.Assembly]::Load('Microsoft.PowerShell.Commands.Management, Version=3.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35')
+                        Import-Module -Assembly $a
+                        if (Test-Path test) { [Console]::WriteLine((Get-Content test)) }
+                    } catch { [Console]::WriteLine($_.Exception.Message) }
+                    """, 30, deadline.Token);
+                Console.WriteLine("Legacy management assembly: " + modules[..Math.Min(400, modules.Length)]);
                 var cmd = WindowsShell.CommandPrompt.Value;
                 check(cmd != null, "Windows Command Prompt supports isolated fallback");
                 var commandResult = await cmd!.Run(root, "if not exist .env (type test & echo changed > test)", 30, deadline.Token);
