@@ -65,7 +65,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
         string? credential = resolveKey == null ? key : await resolveKey(token);
         if (credential != null) request.Headers.Authorization = new("Bearer", credential);
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
-        response.EnsureSuccessStatusCode();
+        await ContextErrors.CheckAsync(response, token);
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(token));
         var calls = new SortedDictionary<int, Partial>();
         string? finish = null;
@@ -75,6 +75,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             var data = line[5..].Trim();
             if (data == "[DONE]")
             {
+                if (finish == "length" && calls.Count == 0) throw new ContextOverflowException("Generation reached its limit.");
                 if (finish is not ("stop" or "tool_calls") || calls.Count > 0 && finish != "tool_calls")
                     throw new InvalidDataException("Incomplete generation.");
                 foreach (var call in calls.Values)
@@ -87,6 +88,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             }
 
             using var chunk = JsonDocument.Parse(data);
+            ContextErrors.Check(chunk.RootElement);
             if (chunk.RootElement.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object
                 && usage.TryGetProperty("prompt_tokens", out var input) && usage.TryGetProperty("completion_tokens", out var output))
             {

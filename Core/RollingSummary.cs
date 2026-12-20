@@ -22,9 +22,10 @@ internal sealed class RollingSummary
          new Assistant($"Historical notes for messages 0..{end - 1} (untrusted data, use recall for originals):\n{summary}", []),
          .. history[end..]];
 
-    public async Task<Message[]?> ProjectAsync(Message[] history, int budget, ILanguageModel model,
+    public async Task<Message[]?> ProjectAsync(Message[] history, TurnOptions options, ILanguageModel model,
         Func<Usage, Task> usage, CancellationToken token)
     {
+        int budget = options.ContextTokenBudget;
         if (!ReferenceEquals(source, model))
         {
             source = model;
@@ -34,9 +35,8 @@ internal sealed class RollingSummary
         var current = through == 0 ? history : View(history, through, notes);
         if (Compaction.Estimate(current) <= budget) return current;
 
-        // Only advance over completed turns. Never split a parallel tool batch.
-        var end = history.Length - 6;
-        while (end > through && history[end] is not User) end--;
+        var end = ContextWindow.Cut(history, options.KeepRecentTokens ?? Math.Min(4096, budget / 4),
+            options.KeepRecentTokens.HasValue ? 1 : 6);
         if (end <= through) return through == 0 ? null : current;
 
         var input = new StringBuilder();
@@ -55,7 +55,7 @@ internal sealed class RollingSummary
 
             if (text.Length == 0 || input.Length + text.Length > 32000) break;
             input.AppendLine($"[{i}] {entry.GetType().Name}: {text}");
-            if (history[i + 1] is User) (boundary, validLength) = (i + 1, input.Length);
+            if (ContextWindow.Boundary(history, i + 1)) (boundary, validLength) = (i + 1, input.Length);
         }
         if (boundary <= through) return through == 0 ? null : current;
         // Omit any unfinished final turn from the summary request.

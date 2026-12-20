@@ -160,6 +160,7 @@ internal static class SessionApi
                 return Results.NoContent();
             }
             catch (InvalidOperationException) { return Results.Conflict(); }
+            catch (ContextOverflowException) { return Results.UnprocessableEntity("Context window exceeded."); }
             catch (OperationCanceledException) { return Results.StatusCode(499); }
             catch (ArgumentException) { return Results.BadRequest(); }
         });

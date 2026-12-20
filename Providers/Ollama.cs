@@ -37,13 +37,14 @@ public sealed class Ollama(HttpClient client, string model) : ILanguageModel
             })
         };
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
-        response.EnsureSuccessStatusCode();
+        await ContextErrors.CheckAsync(response, token);
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(token));
         List<ReadCall> batch = [];
         while (await reader.ReadLineAsync(token) is { } line)
         {
             using var document = JsonDocument.Parse(line);
             var root = document.RootElement;
+            ContextErrors.Check(root);
             var message = root.GetProperty("message");
             if (message.GetProperty("content").GetString() is { Length: > 0 } text)
                 yield return new Delta(text);
@@ -60,7 +61,10 @@ public sealed class Ollama(HttpClient client, string model) : ILanguageModel
             if (root.GetProperty("done").GetBoolean())
             {
                 if (root.TryGetProperty("done_reason", out var reason) && reason.GetString() == "length")
+                {
+                    if (batch.Count == 0) throw new ContextOverflowException("Generation reached its limit.");
                     throw new InvalidDataException("Truncated response.");
+                }
                 if (root.TryGetProperty("prompt_eval_count", out var input) &&
                     root.TryGetProperty("eval_count", out var output))
                     yield return new Usage(input.GetInt64(), output.GetInt64());

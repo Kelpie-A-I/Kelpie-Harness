@@ -28,7 +28,7 @@ internal sealed class Compaction(ToolArchive? archive)
     {
         if (!options.ExtractContext)
         {
-            var standard = await rolling.ProjectAsync(history, options.ContextTokenBudget, model, usage, token);
+            var standard = await rolling.ProjectAsync(history, options, model, usage, token);
             if (standard != null) return standard;
             selector = null;
             options = options with { SummarizeOverflow = false };
@@ -39,7 +39,8 @@ internal sealed class Compaction(ToolArchive? archive)
             digests.Clear();
             lastObjective = objective;
         }
-        int cut = history.Length - 6;
+        int cut = options.KeepRecentTokens is int recent
+            ? ContextWindow.Cut(history, recent, 1) : history.Length - 6;
         if (cut <= 1 || Estimate(history) <= options.ContextTokenBudget) return history;
 
         // Match only complete, contiguous batches. IDs may recur across turns.

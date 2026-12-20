@@ -245,3 +245,21 @@ Read `archiveId` from the authenticated session detail response. A trusted
 The live recall tool uses canonical history and accepts no paths or archive
 IDs. Reset, restore and fork start new archive IDs. The archive survives
 session resets and process restarts but does not restore a full session.
+
+### Window tuning and recovery
+
+Set `contextTokenBudget` to the desired working window and `reserveTokens`
+to leave room for generation. The reserve defaults to zero. The remaining
+budget must be at least 256 tokens. In summary and tool modes the harness
+also deducts estimated guidance and pending input. Set `keepRecentTokens`
+to target a recent suffix by estimated size. It must be positive and below
+the unreserved budget. A safe boundary can occur before a user message or
+between a completed tool batch and the next assistant step. The default
+summary target is one quarter of available space up to 4,096 tokens, with
+a six-message minimum. Tool selection defaults to six protected messages.
+
+On a recognized context error before any text or tool request is emitted,
+the harness can retry inference once with shorter assistant and tool text.
+The prepared request must shrink. The harness preserves canonical messages,
+user instructions and call arguments. It emits `context_retry` with the new
+estimate. Further overflow returns HTTP 422. A retry can incur provider charges.

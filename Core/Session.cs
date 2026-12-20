@@ -162,11 +162,46 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
     public IAsyncEnumerable<string> ContinueAsync(TurnOptions options, CancellationToken token = default)
         => LoopAsync(null, options, token);
 
+    private async IAsyncEnumerable<ModelEvent> StreamWithRecovery(ILanguageModel provider,
+        IReadOnlyList<Message> input, string objective, [EnumeratorCancellation] CancellationToken token)
+    {
+        long previous = long.MaxValue;
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            token.ThrowIfCancellationRequested();
+            var request = hooks?.PrepareRequest == null ? input : await hooks.PrepareRequest(input, token);
+            if (attempt > 0)
+            {
+                var size = Compaction.Estimate(request);
+                if (size >= previous) throw new ContextOverflowException("No smaller safe request available.");
+                await EmitAsync(new("context_retry", size.ToString()));
+            }
+            bool started = false;
+            await using var stream = provider.StreamAsync(request, token).GetAsyncEnumerator(token);
+            while (true)
+            {
+                bool more;
+                try { more = await stream.MoveNextAsync(); }
+                catch (ContextOverflowException) when (attempt == 0 && !started && !token.IsCancellationRequested)
+                {
+                    previous = Compaction.Estimate(request);
+                    input = ContextWindow.Reduce(input, objective);
+                    break;
+                }
+                if (!more) yield break;
+                if (stream.Current is Delta or Request) started = true;
+                yield return stream.Current;
+            }
+        }
+    }
+
     private async IAsyncEnumerable<string> LoopAsync(string? input, TurnOptions options,
         [EnumeratorCancellation] CancellationToken token = default)
     {
         User? next = input == null ? null : new(input) { Images = options.Images };
-        if (options.ContextTokenBudget < 256 || !Enum.IsDefined(options.Mode) || !Enum.IsDefined(options.CodeMode) ||
+        if (options.ReserveTokens < 0 || options.ContextTokenBudget < 256 ||
+            options.ReserveTokens > options.ContextTokenBudget - 256 ||
+            options.KeepRecentTokens is < 1 || options.KeepRecentTokens >= options.ContextTokenBudget - options.ReserveTokens || !Enum.IsDefined(options.Mode) || !Enum.IsDefined(options.CodeMode) ||
             options.MaxCalls is < 1 or > 1024 || options.MaxTurns is < 1 or > 1024)
             throw new ArgumentException("Invalid mode or budget.");
         options = options with { ReadOnly = options.ReadOnly || options.Mode is ActionMode.Ask or ActionMode.Plan
@@ -236,7 +271,9 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
                 if (compact)
                 {
                     prompt = pending.OfType<User>().LastOrDefault()?.Text ?? prompt;
-                    context = await compaction.ProjectAsync(history, prompt, options, advisor as IContextSelector,
+                    var overhead = Compaction.Estimate(pending) + Compaction.Estimate([guidance]);
+                    var available = (int)Math.Max(256L, options.ContextTokenBudget - options.ReserveTokens - overhead);
+                    context = await compaction.ProjectAsync(history, prompt, options with { ContextTokenBudget = available }, advisor as IContextSelector,
                         profile.Provider, u => EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(u))), token);
                     if (!ReferenceEquals(context, history))
                         await EmitAsync(new("context_compacted", history.Length.ToString()));
@@ -248,9 +285,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
                 var instructions = todos.Count == 0 ? guidance : guidance with
                     { Text = guidance.Text + "\nSession tasks: " + System.Text.Json.JsonSerializer.Serialize(todos) };
                 IReadOnlyList<Message> requestContext = [instructions, .. context, .. pending];
-                if (hooks?.PrepareRequest != null)
-                    requestContext = await hooks.PrepareRequest(requestContext, token);
-                await foreach (var item in profile.Provider.StreamAsync(requestContext, token))
+                await foreach (var item in StreamWithRecovery(profile.Provider, requestContext, prompt, token))
                 {
                     token.ThrowIfCancellationRequested();
                     switch (item)

@@ -48,7 +48,8 @@ public sealed record TurnOptions(string? Model = null, string[]? Skills = null,
     ActionMode Mode = ActionMode.Build, CodeExposure CodeMode = CodeExposure.On,
     int MaxCalls = 64, int MaxTurns = 64, bool ParallelReads = false, string? SystemPrompt = null,
     bool EvaluationOnly = false, string[]? Images = null, bool ExtractContext = false,
-    int ContextTokenBudget = 24000, bool SummarizeOverflow = false);
+    int ContextTokenBudget = 24000, bool SummarizeOverflow = false,
+    int? KeepRecentTokens = null, int ReserveTokens = 0);
 public sealed record Instructions(string Text, string? Effort = null,
     IReadOnlyDictionary<string, string>? Tools = null,
     int? ThinkingTokens = null, string? CacheId = null) : Message;
