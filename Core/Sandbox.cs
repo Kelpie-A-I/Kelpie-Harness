@@ -82,10 +82,10 @@ public sealed class Sandbox
         }
         string[] command = name switch
         {
-            "read" => ["/usr/bin/sed", "-n", $"{offset},{(long)offset + count - 1}p", "--", path],
-            "ls" => ["/usr/bin/ls", "-A", "--", path],
+            "read" => ["/usr/bin/sed", "-n", $"{offset},{(long)offset + count - 1}p", path],
+            "ls" => ["/usr/bin/ls", "-A", path],
             "find" => ["/usr/bin/find", path, "-name", text, "-print"],
-            "grep" => ["/usr/bin/grep", "-rnE", "--", text, path],
+            "grep" => ["/usr/bin/grep", "-rnE", "-e", text, path],
             "write" => ["/bin/bash", "-c", "set -e; mkdir -p -- \"$(dirname -- \"$1\")\"; cat > \"$1\"", "write", path],
             "edit" => ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--edit", path],
             "bash" => ["/bin/bash", "--noprofile", "--norc", "-c", text],
