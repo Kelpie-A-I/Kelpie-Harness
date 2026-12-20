@@ -164,3 +164,28 @@ and select a vision-capable model. The harness checks the envelope and base64.
 The provider decodes the image. Chat uses image_url parts and Ollama receives
 raw base64. Images remain in user messages, including events and snapshots.
 A later model switch can send retained images to the new provider.
+
+### Extractive context selection
+
+Enable Snap on the session and opt in for each request that can share archived
+assistant text and tool outputs with SubQ. This includes potentially sensitive
+file contents even when the primary language model is local.
+
+```json
+{"kind":"send","text":"Which test is failing?","options":{"extractContext":true,"contextTurns":4}}
+```
+
+The most recent four completed user turns stay intact. Older user text and
+tool status remain indexed. The selector receives the current objective and
+up to 64 older text blocks of at most 1,000 UTF-16 code units each, starting
+with the most recent archived message. A single batch of yes/no questions
+selects verbatim spans. The default keep threshold is 0.8. The harness includes
+at most 8,000 code units of selected text, excluding labels and user requests.
+This is a selection budget, not a model token limit. Images are excluded from
+the selection request. Original messages remain available through normal
+session history and the recall tool where enabled.
+
+When no usable scores arrive within ten seconds the usual indexed preview
+is used. An objective over 16,000 code units also uses the preview.
+The selector runs at request start when the configured turn window is exceeded.
+Disabling extraction retains the original turn-count decision.

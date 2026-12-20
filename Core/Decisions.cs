@@ -8,6 +8,13 @@ public interface IDecisionModel
     Task<string?> ChooseAsync(Choice choice, CancellationToken token);
 }
 
+public sealed record ContextBlock(int Index, int Offset, string Source, string Text);
+
+public interface IContextSelector
+{
+    Task<bool?[]> SelectAsync(string objective, IReadOnlyList<ContextBlock> blocks, CancellationToken token);
+}
+
 public static class Decisions
 {
     public static async Task<string?> Suggest(this IDecisionModel? advisor, Decision point,
@@ -39,7 +46,7 @@ public sealed record TurnOptions(string? Model = null, string[]? Skills = null,
     string? Reasoning = null, bool ReadOnly = false, int ContextTurns = 12,
     ActionMode Mode = ActionMode.Build, CodeExposure CodeMode = CodeExposure.On,
     int MaxCalls = 64, int MaxTurns = 64, bool ParallelReads = false, string? SystemPrompt = null,
-    bool EvaluationOnly = false, string[]? Images = null);
+    bool EvaluationOnly = false, string[]? Images = null, bool ExtractContext = false);
 public sealed record Instructions(string Text, string? Effort = null,
     IReadOnlyDictionary<string, string>? Tools = null,
     int? ThinkingTokens = null, string? CacheId = null) : Message;

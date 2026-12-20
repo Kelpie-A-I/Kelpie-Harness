@@ -199,7 +199,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
             await EmitAsync(new("agent_start"));
             var (name, profile) = await models.SelectAsync(options.Model, prompt, advisor, token);
             await EmitAsync(new("model", name));
-            var context = await Turn.ContextAsync(history, options, advisor, token);
+            var context = await Turn.ContextAsync(history, prompt, options, advisor, token);
             var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, advisor, profile, token);
             await EmitAsync(new("mode", options.Mode.ToString()));
             if (!cacheIds.TryGetValue(name, out var cacheId))

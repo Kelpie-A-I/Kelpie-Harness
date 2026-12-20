@@ -56,7 +56,7 @@ always requires a person. Plan removes mutating operations even in Full access.
 | Point | Applied choice | Fallback |
 | --- | --- | --- |
 | Model | Select from automatic profiles | Project default |
-| Context | Compact older turns earlier | Configured turn window |
+| Context | Select archived spans when enabled or compact older turns earlier | Configured turn window |
 | Routing | Rank a permitted key first | Full scoped catalog |
 | Reasoning | Select supported effort | Provider default |
 | Skills | Load selected enabled content | LLM receives descriptions and can request a skill |

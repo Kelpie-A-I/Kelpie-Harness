@@ -186,6 +186,23 @@ internal static class Integration
         check(compactSession.History.Count == 6 && compact.Inputs.Last().OfType<Assistant>().Count() == 1,
             "Context advice preserves complete canonical history");
 
+        var original = "obsolete".PadRight(1000, 'x') + "retain this evidence";
+        var extracting = new Fake([new Delta(original)], [new Delta("recent")],
+            [new Request(new("recover", "recall", "1"))], [new Delta("done")]);
+        var extraction = new Session(new("m", new Dictionary<string, ModelProfile> { ["m"] = new(extracting, true) }),
+            allowed, snap);
+        foreach (var text in new[] { "protect this constraint", "second", "find evidence" })
+            await extraction.RunAsync(text, new(ContextTurns: 1, ExtractContext: true), token).ToArrayAsync(token);
+        var archive = extracting.Inputs[2].OfType<Assistant>().First().Text;
+        check(archive.Contains("retain this evidence") && !archive.Contains("obsolete") &&
+            archive.Contains("protect this constraint") && extracting.Inputs[2].OfType<Assistant>().Last().Text == "recent",
+            "Snap selects original spans in one batch and preserves constraints and recent turns");
+        check(extracting.Inputs[3].OfType<Result>().Single().Text.Contains(original) &&
+            extraction.History[1] is Assistant prior && prior.Text == original,
+            "Recall recovers the exact archived message after extraction");
+        var uncertain = await snap.SelectAsync("uncertain", [new(1, 0, "assistant", "old")], token);
+        check(uncertain.Single() == null, "Ambiguous extraction scores abstain");
+
         var judge = new Fake([new Delta("ready")], [new Delta("complete")]);
         var checkedWorker = new Conversation("test", new("m", new Dictionary<string, ModelProfile>
             { ["m"] = new(judge, true) }), grants);
@@ -314,6 +331,11 @@ internal static class Integration
                     """,
                 "/api/chat" when json.RootElement.GetProperty("messages")[0].GetProperty("images")[0]
                     .GetString() == "iVBORw==" => """{"message":{"content":"ok"},"done":true}""",
+                "/v1/systemone" when body.Contains("block_1") && body.Contains("find evidence") &&
+                    body.Contains("retain this evidence") && body.Contains("obsolete") && body.Contains("noul") =>
+                    """{"answers":{"block_0":{"noul":0.01},"block_1":{"noul":0.99}}}""",
+                "/v1/systemone" when body.Contains("block_0") && body.Contains("uncertain") =>
+                    """{"answers":{"block_0":{"noul":0.51}}}""",
                 "/v1/systemone" when body.Contains("criteria") && request.Headers.Authorization?.Parameter == "fixture" =>
                     """{"answers":{"selection":{"choice":"option_1","confidence":0.98}}}""",
                 "/mcp" or "/mcp-events" => json.RootElement.GetProperty("method").GetString() switch
