@@ -1,8 +1,13 @@
 using Kelpie;
-
-if (args is ["--decisions"])
+if (args is ["--cache-suite" or "--cache-local" or "--cache-sliding"])
 {
-    Environment.ExitCode = await DecisionBenchmark.Run();
+    Environment.ExitCode = await CacheSuite.Run(args[0] == "--cache-local", args[0] == "--cache-sliding");
+    return;
+}
+
+if (args is ["--decisions" or "--decision-suite"])
+{
+    Environment.ExitCode = await DecisionBenchmark.Run(args[0] == "--decision-suite");
     return;
 }
 if (args is ["--measure-context" or "--measure-recall" or "--measure-summary"])
@@ -24,7 +29,12 @@ if (args is ["--backend"])
 
 if (args is ["--subq" or "--subq-agents"])
 {
-    Environment.ExitCode = await Live.Run(args[0] == "--subq-agents");
+    try { Environment.ExitCode = await Live.Run(args[0] == "--subq-agents"); }
+    catch (OperationCanceledException)
+    {
+        Console.Error.WriteLine("Live SubQ check canceled or timed out. No automatic replay.");
+        Environment.ExitCode = 1;
+    }
     return;
 }
 
@@ -34,6 +44,9 @@ static void Check(bool condition, string description)
     Console.WriteLine($"PASS {description}");
 }
 
+if (args is ["--wsl-policy"]) { await WslPolicy.Run(Check); return; }
+if (args is ["--soak"]) { await Endurance.Soak(Check); return; }
+if (args is ["--endurance"]) { await Endurance.Run(Check, 1000); return; }
 if (args is ["--native"]) { await Native.Run(Check); return; }
 
 var call = new ReadCall("1", "read", "note");
@@ -95,6 +108,35 @@ await WindowChecks.Run(Check);
 await SubagentChecks.Run(Check);
 await Workflows.Recovery(Check);
 await Profiles.Run(Check);
+await Subscriptions.Run(Check);
+await NativeChecks.Run(Check);
+await CacheChecks.Run(Check);
+await CachePolicyChecks.Run(Check);
+await PlanChecks.Run(Check);
+await Reconnection.Run(Check);
+await Endurance.Run(Check, 48);
+Check(WslRunner.DrivePath(@"C:\test path\example") == "/mnt/c/test path/example", "WSL preserves drive path boundaries");
+foreach (string path in new[] { @"\\server\root", @"D:\..\other", @"C:\folder:stream" })
+{
+    try { WslRunner.DrivePath(path); Check(false, "Invalid WSL path"); }
+    catch (IOException) { Check(true, "WSL rejects ambiguous mount paths"); }
+}
+if (OperatingSystem.IsWindows())
+{
+    string? previous = Environment.GetEnvironmentVariable("KELPIE_WSL_DISTRO");
+    try
+    {
+        Environment.SetEnvironmentVariable("KELPIE_WSL_DISTRO", "Kelpie-Test");
+        var launch = new System.Diagnostics.ProcessStartInfo();
+        WslRunner.Configure(launch, null, 30);
+        Check(launch.ArgumentList.Contains("--unshare-all") && !launch.ArgumentList.Contains("--bind") &&
+            launch.ArgumentList.Last() == "/worker/ScriptWorker.dll", "WSL script worker has no workspace mount");
+        WslRunner.Configure(launch, AppContext.BaseDirectory, 30, "/bin/bash", "-c", "echo \"two words\"");
+        Check(launch.ArgumentList.Last() == "echo \"two words\"" && launch.ArgumentList.Contains("--bind") &&
+            launch.Environment.Count == 1, "WSL shell arguments and host environment remain isolated");
+    }
+    finally { Environment.SetEnvironmentVariable("KELPIE_WSL_DISTRO", previous); }
+}
 var transient = new RateLimited();
 using var retryClient = new HttpClient(transient) { BaseAddress = new Uri("https://fixture.invalid/") };
 var recovered = await new Ollama(retryClient, "fixture").StreamAsync([new User("test")], default).ToArrayAsync();

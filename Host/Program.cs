@@ -1,21 +1,39 @@
 using Kelpie.Providers;
 using Kelpie.Runtime;
 
+if (args.Length > 0 && args[0].StartsWith("--chatgpt-", StringComparison.Ordinal))
+{
+    Environment.ExitCode = await PlanCommand.RunAsync(args);
+    return;
+}
+if (args is ["--import-checkpoints", var source])
+{
+    var destination = Environment.GetEnvironmentVariable("KELPIE_CHECKPOINTS")
+        ?? throw new InvalidOperationException("Set KELPIE_CHECKPOINTS to a new private destination.");
+    var workspace = Environment.GetEnvironmentVariable("KELPIE_WORKSPACE");
+    var store = CheckpointStore.ForHost(destination, workspace);
+    Console.WriteLine($"Imported {store.ImportLegacy(source, workspace)} sessions for review.");
+    return;
+}
+
 var builder = WebApplication.CreateBuilder(args);
 var console = Environment.GetEnvironmentVariable("KELPIE_DEV_CONSOLE") == "1";
-if ((!console || new[] { "KELPIE_PROFILES", "KELPIE_CHECKPOINTS", "KELPIE_ARCHIVE", "KELPIE_WORKSPACE", "KELPIE_ALLOW_HOST", "KELPIE_BINDINGS", "KELPIE_FILES", "TYPESAFE_API_KEY", "SUBQ_API_KEY", "SUBQ_SAVANT_API_KEY", "SUBQ_SNAP_API_KEY", "KELPIE_API_KEY" }.Any(name => Environment.GetEnvironmentVariable(name) != null)) &&
+if ((!console || new[] { "CMD_API_KEY", "OPENCODE_API_KEY", "KELPIE_PROFILES", "KELPIE_CHECKPOINTS", "KELPIE_ARCHIVE", "KELPIE_WORKSPACE", "KELPIE_ALLOW_HOST", "KELPIE_BINDINGS", "KELPIE_FILES", "TYPESAFE_API_KEY", "SUBQ_API_KEY", "SUBQ_SAVANT_API_KEY", "SUBQ_SNAP_API_KEY", "KELPIE_API_KEY" }.Any(name => Environment.GetEnvironmentVariable(name) != null)) &&
     Environment.GetEnvironmentVariable("KELPIE_SESSION_TOKEN") is not { Length: >= 32 })
     throw new InvalidOperationException("Configure a session token of at least 32 characters for the session API.");
 if (console) builder.WebHost.UseStaticWebAssets();
 builder.WebHost.UseUrls("http://127.0.0.1:5248");
 if (console) builder.Services.AddRazorComponents().AddInteractiveServerComponents();
 if (Environment.GetEnvironmentVariable("KELPIE_CHECKPOINTS") is string checkpoints)
-    builder.Services.AddSingleton(new CheckpointStore(checkpoints, Environment.GetEnvironmentVariable("KELPIE_WORKSPACE")));
+    builder.Services.AddSingleton(CheckpointStore.ForHost(checkpoints, Environment.GetEnvironmentVariable("KELPIE_WORKSPACE")));
 builder.Services.AddSingleton<Shared>();
 builder.Services.AddSingleton<Master>();
 builder.Services.AddSingleton<Configuration>();
-builder.Services.AddSingleton(_ => new HttpClient { Timeout = TimeSpan.FromMinutes(20) });
-builder.Services.AddSingleton(sp => new LocalCatalog(sp.GetRequiredService<HttpClient>(),
+builder.Services.AddSingleton(_ => new HttpClient(new HttpClientHandler
+    { AllowAutoRedirect = false, UseCookies = false }) { Timeout = TimeSpan.FromMinutes(20) });
+builder.Services.AddKeyedSingleton<HttpClient>("downloads", (_, _) =>
+    new HttpClient(new HttpClientHandler { UseCookies = false }) { Timeout = TimeSpan.FromMinutes(20) });
+builder.Services.AddSingleton(sp => new LocalCatalog(sp.GetRequiredKeyedService<HttpClient>("downloads"),
     Path.GetFullPath(Environment.GetEnvironmentVariable("KELPIE_CACHE") ?? ".kelpie")));
 builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter()));

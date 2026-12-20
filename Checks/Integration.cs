@@ -61,7 +61,7 @@ internal static class Integration
             new(), token);
         var outcome = await job.Completion;
         check(!outcome.Evaluation.Complete && reads == 3 && selected.Inputs[0][0] is Instructions { Effort: "low" } guide
-            && guide.Text.Contains("verify output") && guide.Text.Contains("[\"two\""),
+            && guide.Text.Contains("verify output") && selected.Inputs[0].OfType<User>().Last().PromptText.Contains("\"suggestedRoute\":\"two\""),
             "Goal rejects missing proof despite successful routing, skills and eligible approval");
 
         var interactive = new Fake([new Request(new("q", "ask", "Which?")), new Request(new("r", "read", "one"))],

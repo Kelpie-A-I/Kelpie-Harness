@@ -10,7 +10,7 @@ namespace Kelpie;
 internal static class WindowsFiles
 {
     internal static bool Enabled => OperatingSystem.IsWindows() &&
-        Environment.GetEnvironmentVariable("KELPIE_RUNNER") == "native";
+        Environment.GetEnvironmentVariable("KELPIE_RUNNER") is "native" or "wsl";
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFileW(string path, uint access, uint sharing, nint security,

@@ -8,7 +8,7 @@ internal static class Functions
     {
         var tools = history.OfType<Instructions>().FirstOrDefault()?.Tools ??
             new Dictionary<string, string> { ["read"] = "Read a resource by exact key." };
-        return tools.Select(pair =>
+        return tools.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair =>
         {
             var fields = pair.Key switch
             {

@@ -74,6 +74,43 @@ internal static class Workflows
             var recoveredGoal = new Shared(new CheckpointStore(path)).Recover(goalWorker.Id, Fresh("goals"));
             check(recoveredGoal.LastGoal is { Status: "complete", Outcome.Evaluation.Complete: true } saved &&
                 saved.Id == job.Id, "Goal evidence and final verdict survive restart");
+            byte[] key = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+            var migrated = new CheckpointStore(Path.Combine(path, "migrated"), key: key);
+            check(migrated.ImportLegacy(path) == 2 && new Shared(migrated).Recover(original.Id, Fresh("one"))
+                is { ReviewRequired: true, Agent.History.Count: > 0 }, "Legacy migration seals sessions and requires operator review");
+            var secure = new Shared(new CheckpointStore(path, key: key));
+            var protectedSession = secure.Open(Fresh("confidential-project"));
+            var protectedPath = Path.Combine(path, protectedSession.Id.ToString("N") + ".json");
+            check(!File.ReadAllText(protectedPath).Contains("confidential-project"),
+                "The sealed checkpoint does not expose the project name");
+            try
+            {
+                new Shared(new CheckpointStore(path, key: new byte[32])).Recover(protectedSession.Id, Fresh("confidential-project"));
+                check(false, "Wrong key accepted");
+            }
+            catch (InvalidDataException) { check(true, "Incorrect checkpoint keys fail closed"); }
+            File.WriteAllText(protectedPath, "truncated");
+            var repaired = new Shared(new CheckpointStore(path, key: key))
+                .Recover(protectedSession.Id, Fresh("confidential-project"));
+            check(repaired.ReviewRequired, "Corrupt snapshots recover from sealed replicas with review required");
+            try
+            {
+                await repaired.RunAsync("should block", new());
+                check(false, "Unreviewed recovery executed");
+            }
+            catch (InvalidOperationException) { check(true, "Unreviewed recovery blocks new inference"); }
+            repaired.AcknowledgeRecovery();
+            check(!new Shared(new CheckpointStore(path, key: key)).Recover(repaired.Id, Fresh("confidential-project")).ReviewRequired,
+                "Explicit review persists after another restart");
+            var interruptedModel = new Stub([new Request(new("1", "read", "action"))]);
+            var interrupted = secure.Open(new Conversation("pending", new("test", new Dictionary<string, ModelProfile>
+                { ["test"] = new(interruptedModel, true) }), new Dictionary<string, ReadGrant>
+                { ["action"] = new(_ => throw new OperationCanceledException(), RequiresApproval: false, Mutates: true) }));
+            try { await interrupted.RunAsync("act", new()); }
+            catch (OperationCanceledException) { }
+            check(new Shared(new CheckpointStore(path, key: key)).Recover(interrupted.Id, Fresh("pending")).ReviewRequired,
+                "An interrupted tool batch cannot replay unattended after restart");
+
         }
         finally { if (Directory.Exists(path)) Directory.Delete(path, true); }
     }

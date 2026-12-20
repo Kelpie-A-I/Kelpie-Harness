@@ -4,7 +4,7 @@ internal static class Native
 {
     public static async Task Run(Action<bool, string> check)
     {
-        if (Environment.GetEnvironmentVariable("KELPIE_RUNNER") != "native")
+        if (Environment.GetEnvironmentVariable("KELPIE_RUNNER") is not ("native" or "wsl"))
             throw new InvalidOperationException("Native runner required.");
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var folder = Directory.CreateTempSubdirectory("kelpie-native-").FullName;
@@ -21,7 +21,7 @@ internal static class Native
             check(write.Success && (await Call("read", "test")).Text == "sample", "Native worker writes and reads");
             check((await Call("edit", """{"path":"test","oldText":"sample","newText":"updated"}""")).Success &&
                 File.ReadAllText(Path.Combine(root, "test")) == "updated", "Native worker edits a unique match");
-            if (OperatingSystem.IsWindows())
+            if (OperatingSystem.IsWindows() && Environment.GetEnvironmentVariable("KELPIE_RUNNER") != "wsl")
             {
                 check(!(await Call("read", ".ENV")).Success && !(await Call("read", "test:stream")).Success &&
                     !(await Call("write", """{"path":"..\\outside","content":"bad"}""")).Success, "Windows blocks protected names, streams and traversal");

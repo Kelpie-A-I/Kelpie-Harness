@@ -45,7 +45,12 @@ public static class Decisions
 public sealed record Skill(string Description, Func<CancellationToken, Task<string>> Load);
 public sealed record ModelProfile(ILanguageModel Provider, bool Automatic = false,
     bool SupportsReasoning = false, IReadOnlyList<string>? Efforts = null,
-    IReadOnlyDictionary<string, int>? ThinkingBudgets = null);
+    IReadOnlyDictionary<string, int>? ThinkingBudgets = null)
+{
+    public CachePolicy Cache { get; init; } = new();
+    public bool? SupportsImages { get; init; }
+    public int? ContextLimit { get; init; }
+}
 public sealed record TurnOptions(string? Model = null, string[]? Skills = null,
     string? Reasoning = null, bool ReadOnly = false, int ContextTurns = 12,
     ActionMode Mode = ActionMode.Build, CodeExposure CodeMode = CodeExposure.On,
@@ -55,19 +60,24 @@ public sealed record TurnOptions(string? Model = null, string[]? Skills = null,
     int? KeepRecentTokens = null, int ReserveTokens = 0, int MaxSubagents = 0, bool AllowSubagentWrites = false,
     string[]? SubagentModels = null, long? SharedTokenBudget = null, bool AllowSubagentMessages = false,
     int SubagentDepth = 1, int? SubagentTimeoutSeconds = null,
-    Dictionary<string, string>? SubagentRoles = null)
+    Dictionary<string, string>? SubagentRoles = null, bool RetainSubagents = false)
 {
     internal bool IsDelegate { get; init; }
 }
 public sealed record Instructions(string Text, string? Effort = null,
     IReadOnlyDictionary<string, string>? Tools = null,
-    int? ThinkingTokens = null, string? CacheId = null) : Message;
+    int? ThinkingTokens = null, string? CacheId = null) : Message
+{
+    internal string? SuggestedRoute { get; init; }
+}
 public sealed record Activity(string Kind, string Detail = "", Message? Message = null, ReadCall? Call = null,
     IReadOnlyList<Result>? ToolResults = null, Guid? SubagentId = null, string? ModelKey = null, Usage? Measured = null);
 
 public sealed class ModelCatalog(string projectDefault, IReadOnlyDictionary<string, ModelProfile> models)
 {
     private readonly Dictionary<string, ModelProfile> entries = new(models, StringComparer.Ordinal);
+
+    internal string Advice(PromptCacheManager manager) => manager.SelectionAdvice(entries);
 
     internal bool Contains(string name) => entries.ContainsKey(name);
 

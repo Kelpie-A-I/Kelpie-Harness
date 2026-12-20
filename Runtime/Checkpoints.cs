@@ -5,14 +5,17 @@ namespace Kelpie.Runtime;
 public sealed record GoalState(Guid Id, string Objective, string[] Requirements, string Status, Outcome? Outcome = null);
 
 public sealed record Checkpoint(int Version, Guid Id, string Project, string? Workspace,
-    SandboxScope Scope, ApprovalMode Approval, ActionMode Mode, TurnOptions? Options, SessionState State, Dictionary<string, Usage>? UsageByModel = null, GoalState? Goal = null);
+    SandboxScope Scope, ApprovalMode Approval, ActionMode Mode, TurnOptions? Options, SessionState State, Dictionary<string, Usage>? UsageByModel = null, GoalState? Goal = null, bool ReviewRequired = false);
 
 public sealed class CheckpointStore
 {
     private readonly string directory;
 
-    public CheckpointStore(string path, string? workspace = null)
+    private readonly SealedCheckpoint? protection;
+
+    public CheckpointStore(string path, string? workspace = null, byte[]? key = null)
     {
+        if (key != null) protection = new(key);
         if (!Path.IsPathFullyQualified(path)) throw new ArgumentException("Use an absolute checkpoint path.");
         directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         if (workspace != null)
@@ -31,9 +34,45 @@ public sealed class CheckpointStore
 
     private string FileName(Guid id) => Path.Combine(directory, $"{id:N}.json");
 
+    public static CheckpointStore ForHost(string directory, string? workspace)
+    {
+        var encoded = Environment.GetEnvironmentVariable("KELPIE_CHECKPOINT_KEY")
+            ?? throw new InvalidOperationException("Set KELPIE_CHECKPOINT_KEY to a base64-encoded 32-byte key.");
+        return new(directory, workspace, Convert.FromBase64String(encoded));
+    }
+
+    public int ImportLegacy(string source, string? workspace = null)
+    {
+        if (protection == null || !Directory.Exists(source) || Directory.EnumerateFileSystemEntries(directory).Any())
+            throw new InvalidOperationException("Migration requires a trusted source and an empty encrypted destination.");
+        var old = new CheckpointStore(source, workspace);
+        int count = 0;
+        foreach (var path in Directory.EnumerateFiles(old.directory, "*.json"))
+        {
+            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id)) continue;
+            var record = old.Read(id) with { ReviewRequired = true };
+            Save(record);
+            _ = Read(id);
+            count++;
+        }
+        return count;
+    }
+
     internal void Save(Checkpoint data)
     {
         var destination = FileName(data.Id);
+        if (protection == null)
+        {
+            Write(destination, JsonSerializer.SerializeToUtf8Bytes(data));
+            return;
+        }
+        var bytes = protection.Encode(data with { Version = 2 });
+        Write(destination, bytes);
+        Write(destination + ".replica", bytes);
+    }
+
+    private static void Write(string destination, byte[] bytes)
+    {
         var temporary = destination + "." + Guid.NewGuid().ToString("N");
         try
         {
@@ -41,7 +80,7 @@ public sealed class CheckpointStore
             if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
             using (var file = new FileStream(temporary, options))
             {
-                JsonSerializer.Serialize(file, data);
+                file.Write(bytes);
                 file.Flush(true);
             }
             File.Move(temporary, destination, true);
@@ -52,25 +91,65 @@ public sealed class CheckpointStore
     internal Checkpoint Read(Guid id)
     {
         var file = FileName(id);
+        if (protection == null) return Load(file, id);
+        try { return Load(file, id); }
+        catch (Exception ex) when (ex is InvalidDataException or FileNotFoundException or JsonException)
+        {
+            if (!File.Exists(file + ".replica")) throw;
+            // A crash can leave the replica one generation behind. Require
+            // explicit inspection before continuing from a recovered copy.
+            return Load(file + ".replica", id) with { ReviewRequired = true };
+        }
+    }
+
+    private Checkpoint Load(string file, Guid id)
+    {
         if (new FileInfo(file).LinkTarget != null) throw new InvalidDataException("Unexpected checkpoint link.");
         using var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-        var data = JsonSerializer.Deserialize<Checkpoint>(input);
-        if (data is not { Version: 1 } || data.Id != id || data.State == null || !Enum.IsDefined(data.Mode))
+        var data = protection == null ? JsonSerializer.Deserialize<Checkpoint>(input)
+            : protection.Decode(id, ReadBytes(input));
+        if (data == null || data.Version != (protection == null ? 1 : 2) || data.Id != id || data.State == null || !Enum.IsDefined(data.Mode))
             throw new InvalidDataException("Invalid checkpoint.");
         return data;
     }
 
+    private static byte[] ReadBytes(FileStream input)
+    {
+        var bytes = new byte[checked((int)input.Length)];
+        input.ReadExactly(bytes);
+        return bytes;
+    }
+
     public IEnumerable<Guid> List(string project)
     {
-        foreach (var file in Directory.EnumerateFiles(directory, "*.json"))
-            if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(file), "N", out var id) && Read(id).Project == project)
-                yield return id;
+        var files = Directory.EnumerateFiles(directory, "*.json")
+            .Union(Directory.EnumerateFiles(directory, "*.json.replica").Select(path => path[..^8]));
+        foreach (var file in files)
+        {
+            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(file), "N", out var id)) continue;
+            Checkpoint data;
+            try { data = Read(id); }
+            catch (Exception ex) when (ex is InvalidDataException or JsonException or FileNotFoundException) { continue; }
+            if (data.Project == project) yield return id;
+        }
     }
 }
 
 public sealed partial class Conversation
 {
     private CheckpointStore? store;
+    public bool ReviewRequired { get; private set; }
+
+    public void AcknowledgeRecovery()
+    {
+        lock (sync)
+        {
+            if (current != null) throw new InvalidOperationException("Session is active.");
+            ReviewRequired = false;
+            Save();
+        }
+    }
+
     public GoalState? LastGoal { get; private set; }
 
     internal void RecordGoal(GoalState goal)
@@ -86,7 +165,22 @@ public sealed partial class Conversation
     {
         lock (sync)
         {
-            if (store == null) Agent.TurnCommitted += Commit;
+            if (store == null) Agent.ToolBatchStarting += state =>
+            {
+                lock (sync)
+                {
+                    ReviewRequired = true;
+                    Commit(state);
+                }
+            };
+            if (store == null) Agent.TurnCommitted += state =>
+            {
+                lock (sync)
+                {
+                    Commit(state, false);
+                    ReviewRequired = false;
+                }
+            };
             store = disk;
             Save();
         }
@@ -100,8 +194,8 @@ public sealed partial class Conversation
         }
     }
 
-    private void Commit(SessionState state) => store?.Save(new(1, Id, Project, Permissions.Isolation.Root,
-        Permissions.Isolation.Scope, Approval, Mode, interrupted, state, ReportedUsage, LastGoal));
+    private void Commit(SessionState state, bool? pending = null) => store?.Save(new(1, Id, Project, Permissions.Isolation.Root,
+        Permissions.Isolation.Scope, Approval, Mode, interrupted, state, ReportedUsage, LastGoal, pending ?? ReviewRequired));
 
     internal void Recover(Checkpoint data)
     {
@@ -109,6 +203,7 @@ public sealed partial class Conversation
             data.Workspace != Permissions.Isolation.Root || data.Approval != Approval)
             throw new InvalidOperationException("Checkpoint policy mismatch.");
         Agent.Restore(data.State);
+        ReviewRequired = data.ReviewRequired;
         foreach (var (model, usage) in data.UsageByModel ?? []) Accumulate(totals, model, usage);
         interrupted = data.Options;
         LastGoal = data.Goal is { Status: "running" } pending ? pending with { Status = "interrupted" } : data.Goal;

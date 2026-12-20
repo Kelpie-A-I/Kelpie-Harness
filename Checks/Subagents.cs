@@ -40,6 +40,30 @@ internal static class SubagentChecks
             return [new Delta("report " + task)];
         });
         var space = new Workspace(new Dictionary<string, ReadGrant>());
+        Guid savedId = Guid.Empty;
+        var durable = new Scenario((h, _) =>
+        {
+            ModelEvent[] output = h.Last() switch
+            {
+                User("first request") => [Delegate("first job", "review")],
+                User("second request") => [new Request(new("resume", "subagent",
+                    JsonSerializer.Serialize(new { task = "second job", resume = savedId })))],
+                User("first job") => [new Delta("preserved evidence")],
+                User("second job") when h.OfType<Assistant>().Any(a => a.Text == "preserved evidence")
+                    => [new Delta("recovered evidence")],
+                _ => [new Delta("done")]
+            };
+            return Task.FromResult(output);
+        });
+        var originalSession = new Session(durable, space);
+        var durableOptions = new TurnOptions(MaxSubagents: 1, RetainSubagents: true);
+        await originalSession.RunAsync("first request", durableOptions, token).ToArrayAsync(token);
+        savedId = originalSession.RetainedSubagents.Single();
+        var recoveredSession = new Session(durable, space);
+        recoveredSession.Restore(JsonSerializer.Deserialize<SessionState>(JsonSerializer.Serialize(originalSession.Capture()))!);
+        await recoveredSession.RunAsync("second request", durableOptions, token).ToArrayAsync(token);
+        check(recoveredSession.History.OfType<Result>().Last().Text.Contains("recovered evidence") &&
+            recoveredSession.ActiveSubagents.Count == 0, "A saved child resumes from its isolated history after session restoration");
         int failedReads = 0;
         var looping = new Scenario((h, _) =>
         {

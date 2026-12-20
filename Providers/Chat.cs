@@ -7,7 +7,7 @@ namespace Kelpie.Providers;
 
 public sealed class Chat(HttpClient client, Uri endpoint, string model, string? key = null,
     Func<CancellationToken, Task<string>>? resolveKey = null, bool useCacheId = false,
-    string? budgetField = null, bool includeUsage = false) : ILanguageModel
+    string? budgetField = null, bool includeUsage = false, bool commandCode = false) : ILanguageModel
 {
     private static object Encode(Message message) => message switch
     {
@@ -16,9 +16,9 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
         {
             role = "user",
             content = images.Select(url => (object)new { type = "image_url", image_url = new { url } })
-                .Prepend(new { type = "text", text = user.Text })
+                .Prepend(new { type = "text", text = user.PromptText })
         },
-        User user => new { role = "user", content = user.Text },
+        User user => new { role = "user", content = user.PromptText },
         Assistant { Calls.Count: > 0 } answer => new
         {
             role = "assistant", content = answer.Text,
@@ -63,6 +63,8 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
         {
             Content = JsonContent.Create(payload)
         };
+        if (commandCode)
+            request.Headers.Add("CommandCode-Session-Id", instructions?.CacheId ?? Guid.NewGuid().ToString("N"));
         string? credential = resolveKey == null ? key : await resolveKey(token);
         if (credential != null) request.Headers.Authorization = new("Bearer", credential);
         using var response = await InferenceHttp.SendAsync(client, request, token);
@@ -93,10 +95,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             if (chunk.RootElement.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object
                 && usage.TryGetProperty("prompt_tokens", out var input) && usage.TryGetProperty("completion_tokens", out var output))
             {
-                long cached = usage.TryGetProperty("prompt_tokens_details", out var details)
-                    && details.ValueKind == JsonValueKind.Object && details.TryGetProperty("cached_tokens", out var cachedTokens)
-                    ? cachedTokens.GetInt64() : 0;
-                yield return new Usage(input.GetInt64(), output.GetInt64(), cached);
+                yield return CacheUsage.Read(usage, input.GetInt64(), output.GetInt64(), "prompt_tokens_details");
             }
             if (!chunk.RootElement.TryGetProperty("choices", out var choices)) continue;
             if (choices.GetArrayLength() == 0) continue;

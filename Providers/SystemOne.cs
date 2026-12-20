@@ -55,8 +55,8 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector
             .ToDictionary(x => $"option_{x.index}", x => x.value);
         string instructions = choice.Point switch
         {
-            Decision.Model => "Which authorized model best fits the task?",
-            Decision.Context => "Compact older turns now or keep the full history?",
+            Decision.Model => "Which authorized model best fits the task? Prefer a warm model when equally suitable. Switching may lose the observed read discount.",
+            Decision.Context => "Compact older turns now or keep the full history? Weigh savings against lost prefix reuse. Prioritize required context limits.",
             Decision.Skills => "Which skill is most relevant, if any?",
             Decision.Routing => "Which operation is most useful to the task?",
             Decision.Reasoning => "Choose an appropriate reasoning effort for the task.",

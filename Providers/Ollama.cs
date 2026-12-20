@@ -4,16 +4,16 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Kelpie;
 
-public sealed class Ollama(HttpClient client, string model) : ILanguageModel
+public sealed class Ollama(HttpClient client, string model, Uri? endpoint = null, string? key = null) : ILanguageModel
 {
     private static object Encode(Message message) => message switch
     {
         Instructions instructions => new { role = "system", content = instructions.Text },
         User { Images: { } images } user => new
         {
-            role = "user", content = user.Text, images = images.Select(url => url[(url.IndexOf(',') + 1)..])
+            role = "user", content = user.PromptText, images = images.Select(url => url[(url.IndexOf(',') + 1)..])
         },
-        User user => new { role = "user", content = user.Text },
+        User user => new { role = "user", content = user.PromptText },
         Assistant { Calls.Count: > 0 } answer => new
         {
             role = "assistant", content = answer.Text,
@@ -29,7 +29,7 @@ public sealed class Ollama(HttpClient client, string model) : ILanguageModel
     public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
         [EnumeratorCancellation] CancellationToken token)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, "api/chat")
+        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint?.AbsoluteUri ?? "api/chat")
         {
             Content = JsonContent.Create(new
             {
@@ -37,6 +37,11 @@ public sealed class Ollama(HttpClient client, string model) : ILanguageModel
                 tools = Functions.Definitions(history)
             })
         };
+        if (key != null)
+        {
+            if (endpoint?.Scheme != "https") throw new InvalidOperationException("Credentials require HTTPS.");
+            request.Headers.Authorization = new("Bearer", key);
+        }
         using var response = await InferenceHttp.SendAsync(client, request, token);
         await ContextErrors.CheckAsync(response, token);
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(token));
@@ -68,7 +73,7 @@ public sealed class Ollama(HttpClient client, string model) : ILanguageModel
                 }
                 if (root.TryGetProperty("prompt_eval_count", out var input) &&
                     root.TryGetProperty("eval_count", out var output))
-                    yield return new Usage(input.GetInt64(), output.GetInt64());
+                    yield return new Usage(input.GetInt64(), output.GetInt64()) { UnreportedCacheInput = input.GetInt64() };
                 foreach (var call in batch) yield return new Request(call);
                 yield break;
             }

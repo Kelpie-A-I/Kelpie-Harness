@@ -222,6 +222,8 @@ User messages and recent turns remain intact. Canonical history is unchanged.
 
 ### Decision providers
 
+See [provider configuration](providers.md) for `command-code-jev` and `opencode-go-jev`.
+
 Pass `"decisionModel":"jev"` or `"decisionModel":"snap"` when opening a session
 or starting a goal. Set `TYPESAFE_API_KEY` for TypeSafe Jev and
 `SUBQ_SNAP_API_KEY` for SubQ Snap. The models endpoint reports availability
@@ -389,12 +391,22 @@ Child inboxes expire on exit and the parent inbox expires at run end.
 
 Set `KELPIE_CHECKPOINTS` to an absolute path in a private, trusted directory
 outside the workspace. Use a separate directory per host and grant set.
-Snapshots are plaintext and may contain sensitive messages, tool outputs,
-images, prompts and script state. Restrict access and apply a retention policy.
+Set `KELPIE_CHECKPOINT_KEY` to a stable base64-encoded 32-byte random key
+kept outside the workspace. The HTTP host requires AES-256-GCM protection
+for snapshots and their replicas. The key is separate from the API token.
+Losing it prevents recovery. Each session ID is authenticated alongside its
+contents. Restrict access and apply a retention policy. Tool archives are
+separate and require their own storage protection.
 Leave the variable unset to keep state in memory.
 
 The host atomically replaces a session snapshot after each committed turn
-and on exit from a run. After a restart, use
+and on exit from a run. Before a tool batch it records a pending marker. If the process stops
+before results are committed or a damaged snapshot requires replica recovery,
+`reviewRequired` blocks further inference. Inspect external effects before
+sending `{"kind":"acknowledge_recovery"}` to the session command route.
+This does not undo external changes or guarantee exactly-once remote writes.
+
+After a restart, use
 `GET /sessions/saved?project=demo` to list IDs. Send the original start body
 to `POST /sessions/?recover=<id>`. The project, workspace, approval policy
 and sandbox scope must match. The current host supplies fresh credentials,
@@ -421,15 +433,22 @@ arguments. Set VerifyDiscovery on a binding to check presence before invoking it
 
 ### Session and project usage
 
+See [session cache diagnostics](prompt-cache.md#session-policy-and-diagnostics)
+for the live per-model counters, routing strategies and discount estimates.
+
 `GET /sessions/usage?project=demo` aggregates reported model usage for live
 and saved sessions. Add `&session=<guid>` to select one. Child usage is
 charged to the coordinator. A fork starts a fresh ledger. Model aliases must
 remain stable across restarts. Configure current USD rates per million tokens
 with `KELPIE_TOKEN_PRICES`, for example
-`{"example":{"Input":1,"Output":3,"Cached":0.25}}`. Cached input defaults
+`{"example":{"Input":1,"Output":3,"Cached":0.25,"CacheWrite":1.25}}`. Cached reads and writes default
 to the regular input rate. Missing prices produce null estimates.
 These estimates cover reported chat and summary usage only. Decision calls,
 unreported streams and external tool costs require separate reconciliation.
+
+Each model reports `CacheHitRate` as a fraction of measured input. A null
+rate means there is no measured denominator. See [prompt caching](prompt-cache.md)
+for coverage, pricing and provider-specific controls.
 
 ### Named chat profiles
 
@@ -445,9 +464,9 @@ the model placeholders with identifiers available to your accounts.
 }
 ```
 
-The host uses each provider's HTTPS Chat Completions compatibility endpoint.
-Choose models supporting streaming and function calling. Provider-specific
-native features are outside this adapter. Keep the file outside the workspace
+These three aliases use HTTPS Chat Completions compatibility endpoints.
+Choose models supporting streaming and function calling. For
+native protocols and subscription login, see [providers](providers.md). Keep the file outside the workspace
 and never put API keys in it. A missing environment credential omits the
 profile. Set `"Automatic":true` only for providers authorized to receive
 session data automatically. Changes take effect for new sessions.
@@ -499,3 +518,46 @@ Review prior side effects first. Live job handles expire on restart.
 A child that receives the same failure three consecutive times for the
 same tool and input ends with status `stalled`. Successful operations reset
 the counter. The coordinator receives a failed result and may revise its plan.
+
+Set `retainSubagents` to true to include up to eight direct delegate histories
+in the coordinator snapshot. Use the same flag on the next run to enable
+read-only resumption by ID. The host reports `retainedSubagents` alongside
+active IDs. Child state is durable at a coordinator checkpoint. It excludes
+live processes, message queues and pending interactions. A restored child
+keeps its model and role and must satisfy the new request's allowlist.
+Isolated worktrees require separate review and are never reattached by ID.
+Forking a conversation does not transfer retained delegates.
+
+### Compatibility and instrumentation
+
+`GET /sessions/contract` returns the API major and minor version, supported
+modes and scopes, event capacity and checkpoint version. The initial version
+is 1.0. Clients should reject unsupported major versions and ignore unknown
+additive fields. Existing commands and wire names are part of the v1 contract.
+The C# SDK exposes these constants through `RuntimeContract`.
+`GET /sessions/models` includes reasoning support, effort levels and thinking
+budgets. Manual overrides take precedence over advisor recommendations.
+
+Live sessions keep the most recent 4,096 events. Each watcher has a bounded
+queue. On `event_gap`, refresh the session snapshot and inspect
+`pendingInteractions` before acting. Reconnect from cursor zero after restart.
+Subscribe to the `Kelpie.Runtime` ActivitySource and Meter for run duration
+in seconds, reported tokens by direction and dropped-event notifications.
+Instrumentation omits user content, keys, project names and tool payloads.
+
+For a trusted v1 plaintext store, stop the old host and configure a new empty
+encrypted destination and key. Run `dotnet run --project Host -- --import-checkpoints /absolute/old/store`.
+The importer verifies each new record, preserves originals and requires
+review before resuming. Never import untrusted snapshots. Protect or retire
+the plaintext originals according to the deployment's retention policy.
+
+### Provider capability declarations
+
+Named profiles accept optional `Efforts`, `SupportsImages` and
+`ContextLimit` fields. Declare only capabilities verified for the chosen
+model and endpoint. A false image capability prevents sending image input
+or prior image history to that model. An omitted capability means unknown.
+A nonempty effort list enables reasoning configuration and constrains
+advisor and manual choices. The context limit caps the projection budget
+when compaction is enabled. It is an estimate, not a provider tokenizer.
+Explicitly select a compatible model when switching across modalities.
