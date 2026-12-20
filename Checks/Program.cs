@@ -1,4 +1,9 @@
 using Kelpie;
+if (args is ["--cache-suite"])
+{
+    Environment.ExitCode = await CacheSuite.Run();
+    return;
+}
 
 if (args is ["--decisions" or "--decision-suite"])
 {

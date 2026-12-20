@@ -1,0 +1,47 @@
+using Kelpie;
+using Kelpie.Providers;
+using System.Diagnostics;
+using System.Text.Json;
+
+internal sealed class CacheSuite : IDecisionModel
+{
+    private int turn;
+    public Task<string?> ChooseAsync(Choice choice, CancellationToken token) =>
+        Task.FromResult(choice.Point == Decision.Routing ? $"route{turn++:00}" : null);
+
+    internal static async Task<int> Run()
+    {
+        const int turns = 24;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(6));
+        using var client = new HttpClient(new Live.Limited(turns));
+        var profile = SubQ.Profile(client, SubQ.SavantKey ?? throw new InvalidOperationException("Set SubQ credentials."));
+        var grants = Enumerable.Range(0, turns).ToDictionary(i => $"route{i:00}",
+            _ => new ReadGrant(_ => Task.FromResult("unused"), false));
+        var session = new Session(new ModelCatalog("savant", new Dictionary<string, ModelProfile> { ["savant"] = profile }),
+            new Workspace(grants), new CacheSuite());
+        List<Usage> usage = [];
+        using var events = session.Subscribe(e =>
+        {
+            if (e.Measured != null) usage.Add(e.Measured);
+            return ValueTask.CompletedTask;
+        });
+        var random = new Random(531);
+        var table = Enumerable.Range(0, 340).Select(_ => random.Next(100000, 1000000)).ToArray();
+        string data = $"Synthetic manifest {Guid.NewGuid():N}\n" +
+            string.Join("\n", table.Select((code, i) => $"Record R{i:000} has code {code}.")) + "\n";
+        int correct = 0;
+        var watch = Stopwatch.StartNew();
+        for (int i = 0; i < turns; i++)
+        {
+            int row = (17 + 79 * i) % table.Length;
+            var prompt = (i == 0 ? data : "") + $"From the original manifest give only the six digits for R{row:000}. No tools.";
+            var result = await session.RunAsync(prompt, new("savant", ContextTurns: turns, ReadOnly: true,
+                Reasoning: "low", CodeMode: CodeExposure.Off, MaxTurns: 1), timeout.Token).ToArrayAsync(timeout.Token);
+            if (usage.Count != i + 1) throw new InvalidDataException("Missing or duplicate provider usage.");
+            bool pass = string.Concat(result).Trim() == table[row].ToString();
+            if (pass) correct++;
+            Console.WriteLine(JsonSerializer.Serialize(new { turn = i + 1, pass, tokens = usage[i], elapsedMs = watch.ElapsedMilliseconds }));
+        }
+        return correct == turns ? 0 : 1;
+    }
+}
