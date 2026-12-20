@@ -61,7 +61,8 @@ internal static class Native
                     try {
                         $a = [Reflection.Assembly]::Load('Microsoft.PowerShell.Commands.Management, Version=3.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35')
                         Import-Module -Assembly $a
-                        if (Test-Path test) { [Console]::WriteLine((Get-Content test)) }
+                        Set-Location -LiteralPath ([Environment]::CurrentDirectory)
+                        if (Test-Path test) { [Console]::WriteLine((Get-Content test)) } else { [Console]::WriteLine("No relative test file") }
                     } catch { [Console]::WriteLine($_.Exception.Message) }
                     """, 30, deadline.Token);
                 Console.WriteLine("Legacy management assembly: " + modules[..Math.Min(400, modules.Length)]);

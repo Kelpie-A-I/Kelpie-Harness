@@ -39,14 +39,17 @@ jobs:
       - name: Exercise desktop isolation
         if: runner.os != 'Linux'
         run: dotnet run --no-build -c Release --project Checks -- --native
-      - name: Check Windows virtualization and WSL availability
-        if: runner.os == 'Windows'
+      - name: Probe WSL 2 on an ephemeral Windows runner
+        if: runner.os == 'Windows' && github.event_name == 'push'
+        timeout-minutes: 5
         shell: pwsh
         run: |
-          Get-CimInstance Win32_Processor | Select-Object VirtualizationFirmwareEnabled,VMMonitorModeExtensions
-          Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform | Select-Object State
-          if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
-            wsl.exe --list --verbose
-            if ($LASTEXITCODE -ne 0) { Write-Host "No usable distribution reported" }
+          $feature = Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform
+          Write-Host "VirtualMachinePlatform $($feature.State)"
+          wsl.exe --status
+          wsl.exe --install --distribution Ubuntu-24.04 --no-launch --web-download
+          if ($LASTEXITCODE -eq 0) {
+            wsl.exe -d Ubuntu-24.04 -u root --exec uname -r
           }
+          Write-Host "WSL provisioning exit code $LASTEXITCODE"
           exit 0
