@@ -438,10 +438,14 @@ and saved sessions. Add `&session=<guid>` to select one. Child usage is
 charged to the coordinator. A fork starts a fresh ledger. Model aliases must
 remain stable across restarts. Configure current USD rates per million tokens
 with `KELPIE_TOKEN_PRICES`, for example
-`{"example":{"Input":1,"Output":3,"Cached":0.25}}`. Cached input defaults
+`{"example":{"Input":1,"Output":3,"Cached":0.25,"CacheWrite":1.25}}`. Cached reads and writes default
 to the regular input rate. Missing prices produce null estimates.
 These estimates cover reported chat and summary usage only. Decision calls,
 unreported streams and external tool costs require separate reconciliation.
+
+Each model reports `CacheHitRate` as a fraction of measured input. A null
+rate means there is no measured denominator. See [prompt caching](prompt-cache.md)
+for coverage, pricing and provider-specific controls.
 
 ### Named chat profiles
 

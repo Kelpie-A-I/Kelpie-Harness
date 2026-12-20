@@ -13,6 +13,9 @@ Reserve `local`, `external` and `savant` for built-in routes.
 
 ## Protocol selection
 
+See [prompt caching](prompt-cache.md) for automatic prefix reuse and the
+optional `PromptCache` profile setting.
+
 | Provider | Protocol and requirements |
 | --- | --- |
 | `openai-responses` | OpenAI Responses with an API key |
