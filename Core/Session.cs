@@ -78,7 +78,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
 
     private SessionState Snapshot() =>
         new(history.ToArray(), workspace.Todos.Snapshot.ToArray(), workspace.Scripts.Snapshot(),
-                workspace.Scripts.SavedOutputs(), steering.ToArray(), followUps.ToArray(), SteeringMode, FollowUpMode, Retained());
+                workspace.Scripts.SavedOutputs(), steering.ToArray(), followUps.ToArray(), SteeringMode, FollowUpMode, Retained()) { CacheIds = new(cacheIds) };
 
     public event Action<SessionState>? TurnCommitted;
     public event Action<SessionState>? ToolBatchStarting;
@@ -91,6 +91,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             Reset();
             if (snapshot.Delegates != null)
                 foreach (var child in snapshot.Delegates.TakeLast(8)) Remember(child with { State = child.State with { Delegates = null } });
+            foreach (var (model, id) in snapshot.CacheIds ?? [])
+                if (Guid.TryParseExact(id, "N", out _)) cacheIds[model] = id;
             workspace.Scripts.Restore(snapshot);
             workspace.Todos.Replace(snapshot.Todos);
             foreach (var user in snapshot.Steering) steering.Enqueue(user);

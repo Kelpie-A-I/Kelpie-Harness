@@ -4,7 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Kelpie;
 
-public sealed class Ollama(HttpClient client, string model) : ILanguageModel
+public sealed class Ollama(HttpClient client, string model, Uri? endpoint = null, string? key = null) : ILanguageModel
 {
     private static object Encode(Message message) => message switch
     {
@@ -29,7 +29,7 @@ public sealed class Ollama(HttpClient client, string model) : ILanguageModel
     public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
         [EnumeratorCancellation] CancellationToken token)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, "api/chat")
+        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint?.AbsoluteUri ?? "api/chat")
         {
             Content = JsonContent.Create(new
             {
@@ -37,6 +37,11 @@ public sealed class Ollama(HttpClient client, string model) : ILanguageModel
                 tools = Functions.Definitions(history)
             })
         };
+        if (key != null)
+        {
+            if (endpoint?.Scheme != "https") throw new InvalidOperationException("Credentials require HTTPS.");
+            request.Headers.Authorization = new("Bearer", key);
+        }
         using var response = await InferenceHttp.SendAsync(client, request, token);
         await ContextErrors.CheckAsync(response, token);
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(token));

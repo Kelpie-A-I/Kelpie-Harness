@@ -54,7 +54,7 @@ public sealed partial class Conversation
             if (current != null || !waiting.IsEmpty) throw new InvalidOperationException("Session is active.");
             var copy = createBranch();
             var snapshot = Agent.Capture();
-            copy.Agent.Restore(snapshot with { Delegates = null });
+            copy.Agent.Restore(snapshot with { Delegates = null, CacheIds = null });
             copy.origin = new(this, Agent.ArchiveId, copy.Agent.ArchiveId, snapshot.Messages.Length);
             copy.Mode = Mode;
             copy.interrupted = interrupted;

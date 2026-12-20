@@ -49,6 +49,8 @@ internal static class SessionApi
                 local = new { name = LocalCatalog.Model, installed = catalog.Installed != null },
                 models = config.Models().Select(x => new { id = x.Key, x.Value.Automatic, x.Value.Efforts, x.Value.SupportsReasoning, x.Value.ThinkingBudgets, x.Value.SupportsImages, x.Value.ContextLimit }),
                 sandboxScopes = Enum.GetValues<SandboxScope>().Where(config.Allows),
+                providers = ProviderCatalog.Names,
+                decisions = new[] { "snap", "jev", "command-code-jev", "opencode-go-jev" }.Where(x => config.Supports(false, x)),
                 snap = config.CanUseSnap, jev = config.CanUseJev
             }));
 
