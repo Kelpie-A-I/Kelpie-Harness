@@ -147,3 +147,11 @@ The worker receives unmet evidence, runs again and obtains new observations.
 Watch `goal_evaluation` for the round and verdict. The LLM reviewer cannot
 invoke tools. The caller must check the final evaluation even when all
 background tasks have finished.
+
+### MCP discovery
+
+Call `Mcp.DiscoverAsync(token)` to inspect names, descriptions and input schemas.
+Set `"VerifyDiscovery": true` on a tool or control binding to check the configured
+name against the current catalog before each invocation. This costs additional
+round trips. Discovery never grants permissions or changes fixed arguments.
+Duplicate names, repeated cursors and catalogs exceeding 64 pages or 4096 tools fail closed.

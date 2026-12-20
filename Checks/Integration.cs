@@ -90,6 +90,18 @@ internal static class Integration
             { ["docs"] = mcp.Bind("lookup", new { folder = "docs" }, true) }, ApprovalMode.FullAccess);
         var result = await scope.ExecuteAsync(new("id", "read", "docs"), token);
         check(result.Success && result.Text.Contains("found"), "Scoped MCP initialization and tool call");
+        var mcpCatalog = await mcp.DiscoverAsync(token);
+        check(mcpCatalog.Select(t => t.Name).SequenceEqual(["search", "lookup"]),
+            "MCP discovery follows cursors on the initialized session");
+        try
+        {
+            await mcp.Bind("missing", new { folder = "docs" }, verifyDiscovery: true).Read(token);
+            throw new InvalidOperationException("Unlisted tool executed.");
+        }
+        catch (IOException error) when (error.Message.Contains("unavailable"))
+        {
+            check(true, "MCP discovery rejects missing bindings before dispatch");
+        }
         var eventMcp = new Mcp(http, new Uri("https://fixture.invalid/mcp-events"));
         check((await eventMcp.Bind("search", new { query = "docs" }, readOnly: true).Read(token)).Contains("found"),
             "MCP handles event-stream notifications and the matching result");
@@ -285,6 +297,16 @@ internal static class Integration
                 {
                     "initialize" => """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}""",
                     "notifications/initialized" => "",
+                    "tools/list" => JsonSerializer.Serialize(new
+                    {
+                        jsonrpc = "2.0", id = json.RootElement.GetProperty("id"),
+                        result = new
+                        {
+                            tools = new[] { new { name = body.Contains("second") ? "lookup" : "search",
+                                inputSchema = new { type = "object" } } },
+                            nextCursor = body.Contains("second") ? null : "second"
+                        }
+                    }),
                     "tools/call" when body.Contains("docs") => JsonSerializer.Serialize(new
                     {
                         jsonrpc = "2.0", id = json.RootElement.GetProperty("id").GetInt32(),

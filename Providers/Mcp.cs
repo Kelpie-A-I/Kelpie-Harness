@@ -80,7 +80,61 @@ public sealed class Mcp(HttpClient client, Uri endpoint)
         throw new IOException("MCP event stream closed before the response.");
     }
 
-    public ReadGrant Bind(string tool, object arguments, bool readOnly = false)
+    private async Task InitializeAsync(CancellationToken token)
+    {
+        if (!ready)
+        {
+            session = null;
+            var info = await Send("initialize", new
+            {
+                protocolVersion = Version, capabilities = new { },
+                clientInfo = new { name = "Kelpie", version = "1" }
+            }, token);
+            if (info.GetProperty("protocolVersion").GetString() != Version)
+                throw new IOException("Unsupported MCP protocol version.");
+            await Send("notifications/initialized", new { }, token, true);
+            ready = true;
+        }
+    }
+
+    public sealed record Tool(string Name, string? Description, JsonElement InputSchema);
+
+    public async Task<IReadOnlyList<Tool>> DiscoverAsync(CancellationToken token = default)
+    {
+        await gate.WaitAsync(token);
+        try
+        {
+            await InitializeAsync(token);
+            return await ListAsync(token);
+        }
+        finally { gate.Release(); }
+    }
+
+    private async Task<List<Tool>> ListAsync(CancellationToken token)
+    {
+        List<Tool> tools = [];
+        HashSet<string> names = [], cursors = [];
+        string? cursor = null;
+        do
+        {
+            var page = await Send("tools/list", cursor == null ? new { } : new { cursor }, token);
+            foreach (var entry in page.GetProperty("tools").EnumerateArray())
+            {
+                var name = entry.GetProperty("name").GetString();
+                var schema = entry.GetProperty("inputSchema");
+                if (string.IsNullOrWhiteSpace(name) || !names.Add(name) || tools.Count >= 4096 ||
+                    schema.ValueKind != JsonValueKind.Object)
+                    throw new IOException("Invalid or excessive MCP tool catalog.");
+                tools.Add(new(name, entry.TryGetProperty("description", out var text) ? text.GetString() : null, schema));
+            }
+            cursor = page.TryGetProperty("nextCursor", out var next) ? next.GetString() : null;
+            if (cursor != null && (cursors.Count >= 63 || !cursors.Add(cursor)))
+                throw new IOException("Invalid or excessive MCP pagination.");
+        } while (cursor != null);
+        return tools;
+    }
+
+    public ReadGrant Bind(string tool, object arguments, bool readOnly = false, bool verifyDiscovery = false)
     {
         var fixedArgs = JsonSerializer.SerializeToElement(arguments);
         return new(async token =>
@@ -88,19 +142,9 @@ public sealed class Mcp(HttpClient client, Uri endpoint)
             await gate.WaitAsync(token);
             try
             {
-                if (!ready)
-                {
-                    session = null;
-                    var info = await Send("initialize", new
-                    {
-                        protocolVersion = Version, capabilities = new { },
-                        clientInfo = new { name = "Kelpie", version = "1" }
-                    }, token);
-                    if (info.GetProperty("protocolVersion").GetString() != Version)
-                        throw new IOException("Unsupported MCP protocol version.");
-                    await Send("notifications/initialized", new { }, token, true);
-                    ready = true;
-                }
+                await InitializeAsync(token);
+                if (verifyDiscovery && !(await ListAsync(token)).Any(item => item.Name == tool))
+                    throw new IOException("Configured MCP tool is unavailable.");
                 var result = await Send("tools/call", new { name = tool, arguments = fixedArgs }, token);
                 if (result.TryGetProperty("isError", out var error) && error.GetBoolean())
                     throw new IOException("MCP tool failed.");
