@@ -15,7 +15,6 @@ public sealed class LocalCatalog(HttpClient client, string directory) : IDisposa
 {
     public const string Model = "Qwen3-0.6B-Q8_0";
     private const string Version = "b13525";
-    private const string ServerHash = "986a28507e102befd988dea0c351f04ae808a79dad4f491174453bef0e4b647c";
     private const string ModelHash = "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031";
     private readonly SemaphoreSlim gate = new(1);
     private readonly HttpClient inference = new(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
@@ -69,17 +68,33 @@ public sealed class LocalCatalog(HttpClient client, string directory) : IDisposa
             if (!await ReadyAsync(root, token))
             {
                 Stop();
-                if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
-                    throw new PlatformNotSupportedException("Managed installation requires Linux x64.");
-                Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                var os = OperatingSystem.IsWindows() ? "win" : OperatingSystem.IsMacOS() ? "osx" :
+                    OperatingSystem.IsLinux() ? "linux" : "";
+                var (artifact, hash) = (os, RuntimeInformation.ProcessArchitecture) switch
+                {
+                    ("linux", Architecture.X64) => ("ubuntu-x64.tar.gz", "986a28507e102befd988dea0c351f04ae808a79dad4f491174453bef0e4b647c"),
+                    ("linux", Architecture.Arm64) => ("ubuntu-arm64.tar.gz", "f4e4a3d0639ab89f0900d3a1160738810668dc01d5c25df5ceb2cca2a8e8bdf2"),
+                    ("osx", Architecture.Arm64) => ("macos-arm64.tar.gz", "350bab8000f30b204214ea9121a5b5c8b380ee8f31f18df555b4807cb5f93f8b"),
+                    ("win", Architecture.X64) => ("win-cpu-x64.zip", "efbf88ad0acd55fb7c34109fd4a0cf3b29c7b68aa9da56e6943f53456c8185a2"),
+                    ("win", Architecture.Arm64) => ("win-cpu-arm64.zip", "f9f1155d167417eb48e7d6d2622f135e2686166d925cba2acff6cc1792d1600f"),
+                    _ => throw new PlatformNotSupportedException("Start a compatible local server on port 8080.")
+                };
+                if (OperatingSystem.IsWindows()) Directory.CreateDirectory(directory);
+                else Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
                 progress("Preparing llama.cpp " + Version);
                 var archive = await DownloadAsync(
-                    $"https://github.com/ggml-org/llama.cpp/releases/download/{Version}/llama-{Version}-bin-ubuntu-x64.tar.gz",
-                    ServerHash, token);
-                var runtime = Directory.CreateTempSubdirectory("kelpie-");
-                runtimePath = runtime.FullName;
-                await using (var gzip = new GZipStream(File.OpenRead(archive), CompressionMode.Decompress))
+                    $"https://github.com/ggml-org/llama.cpp/releases/download/{Version}/llama-{Version}-bin-{artifact}",
+                    hash, token);
+                runtimePath = Directory.CreateTempSubdirectory("kelpie-").FullName;
+                if (artifact.EndsWith(".zip", StringComparison.Ordinal))
+                    await ZipFile.ExtractToDirectoryAsync(archive, runtimePath, token);
+                else
+                {
+                    await using var gzip = new GZipStream(File.OpenRead(archive), CompressionMode.Decompress);
                     await TarFile.ExtractToDirectoryAsync(gzip, runtimePath, false, token);
+                }
+                var executable = Directory.EnumerateFiles(runtimePath,
+                    OperatingSystem.IsWindows() ? "llama-server.exe" : "llama-server", SearchOption.AllDirectories).Single();
                 progress("Verifying " + Model);
                 var file = await DownloadAsync($"https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/{Model}.gguf",
                     ModelHash, token);
@@ -93,7 +108,7 @@ public sealed class LocalCatalog(HttpClient client, string directory) : IDisposa
                 var credentialPath = Path.Combine(runtimePath, "key");
                 await File.WriteAllTextAsync(credentialPath, credential, token);
                 inference.DefaultRequestHeaders.Authorization = new("Bearer", credential);
-                var start = new ProcessStartInfo(Path.Combine(runtimePath, "llama-" + Version, "llama-server"))
+                var start = new ProcessStartInfo(executable)
                 {
                     UseShellExecute = false, WorkingDirectory = runtimePath,
                     ArgumentList = { "-m", file, "--alias", Model, "--host", "127.0.0.1",

@@ -31,7 +31,8 @@ disables the session API. Use a trusted single-user computer.
 
 - **Local** uses Qwen3-0.6B-Q8_0. The installer detects a compatible server
   advertising that exact alias on loopback port 8080. Otherwise it installs
-  the release-pinned llama.cpp build on Linux x64, verifies both downloads,
+  the release-pinned llama.cpp build on Windows or Linux (x64 and Arm64)
+  or macOS (Apple silicon), verifies both downloads,
   starts a private service and checks a real completion. Initial download
   is about 634 MiB. Application releases control the runtime version. Install
   again after restarting to verify cached files and apply updated pins.
