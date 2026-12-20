@@ -433,6 +433,9 @@ arguments. Set VerifyDiscovery on a binding to check presence before invoking it
 
 ### Session and project usage
 
+See [session cache diagnostics](prompt-cache.md#session-policy-and-diagnostics)
+for the live per-model counters, routing strategies and discount estimates.
+
 `GET /sessions/usage?project=demo` aggregates reported model usage for live
 and saved sessions. Add `&session=<guid>` to select one. Child usage is
 charged to the coordinator. A fork starts a fresh ledger. Model aliases must
