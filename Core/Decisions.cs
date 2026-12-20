@@ -58,7 +58,7 @@ public sealed record Instructions(string Text, string? Effort = null,
     IReadOnlyDictionary<string, string>? Tools = null,
     int? ThinkingTokens = null, string? CacheId = null) : Message;
 public sealed record Activity(string Kind, string Detail = "", Message? Message = null, ReadCall? Call = null,
-    IReadOnlyList<Result>? ToolResults = null, Guid? SubagentId = null);
+    IReadOnlyList<Result>? ToolResults = null, Guid? SubagentId = null, string? ModelKey = null, Usage? Measured = null);
 
 public sealed class ModelCatalog(string projectDefault, IReadOnlyDictionary<string, ModelProfile> models)
 {

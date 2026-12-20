@@ -418,3 +418,15 @@ catalog. The response contains only configured MCP bindings, availability,
 host read-only policy and advertised descriptions and schemas. Treat remote
 metadata as untrusted data. Discovery cannot install grants or change bound
 arguments. Set VerifyDiscovery on a binding to check presence before invoking it.
+
+### Session and project usage
+
+`GET /sessions/usage?project=demo` aggregates reported model usage for live
+and saved sessions. Add `&session=<guid>` to select one. Child usage is
+charged to the coordinator. A fork starts a fresh ledger. Model aliases must
+remain stable across restarts. Configure current USD rates per million tokens
+with `KELPIE_TOKEN_PRICES`, for example
+`{"example":{"Input":1,"Output":3,"Cached":0.25}}`. Cached input defaults
+to the regular input rate. Missing prices produce null estimates.
+These estimates cover reported chat and summary usage only. Decision calls,
+unreported streams and external tool costs require separate reconciliation.

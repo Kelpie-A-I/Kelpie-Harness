@@ -109,7 +109,8 @@ public sealed partial class Session
                 }
                 if (activity.Kind is "tool_execution_start" or "tool_execution_end" or "usage" or "turn_start" or "context_retry")
                     return new ValueTask(EmitAsync(new("subagent_" + activity.Kind,
-                        activity.Call?.Name ?? activity.Detail, SubagentId: id)));
+                        activity.Call?.Name ?? activity.Detail, SubagentId: id,
+                        ModelKey: activity.ModelKey, Measured: activity.Measured)));
                 return ValueTask.CompletedTask;
             });
             if (requireSource)

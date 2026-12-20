@@ -3,7 +3,7 @@ using System.Text.Json;
 namespace Kelpie.Runtime;
 
 public sealed record Checkpoint(int Version, Guid Id, string Project, string? Workspace,
-    SandboxScope Scope, ApprovalMode Approval, ActionMode Mode, TurnOptions? Options, SessionState State);
+    SandboxScope Scope, ApprovalMode Approval, ActionMode Mode, TurnOptions? Options, SessionState State, Dictionary<string, Usage>? UsageByModel = null);
 
 public sealed class CheckpointStore
 {
@@ -89,7 +89,7 @@ public sealed partial class Conversation
     }
 
     private void Commit(SessionState state) => store?.Save(new(1, Id, Project, Permissions.Isolation.Root,
-        Permissions.Isolation.Scope, Approval, Mode, interrupted, state));
+        Permissions.Isolation.Scope, Approval, Mode, interrupted, state, ReportedUsage));
 
     internal void Recover(Checkpoint data)
     {
@@ -97,6 +97,7 @@ public sealed partial class Conversation
             data.Workspace != Permissions.Isolation.Root || data.Approval != Approval)
             throw new InvalidOperationException("Checkpoint policy mismatch.");
         Agent.Restore(data.State);
+        foreach (var (model, usage) in data.UsageByModel ?? []) Accumulate(totals, model, usage);
         interrupted = data.Options;
         Mode = data.Mode;
         Id = data.Id;

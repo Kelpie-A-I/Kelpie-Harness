@@ -299,7 +299,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     var overhead = Compaction.Estimate(pending) + Compaction.Estimate([guidance]);
                     var available = (int)Math.Max(256L, options.ContextTokenBudget - options.ReserveTokens - overhead);
                     context = await compaction.ProjectAsync(history, prompt, options with { ContextTokenBudget = available }, advisor as IContextSelector,
-                        profile.Provider, u => EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(u))), token);
+                        profile.Provider, u => EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(u), ModelKey: name, Measured: u)), token);
                     if (!ReferenceEquals(context, history))
                         await EmitAsync(new("context_compacted", history.Length.ToString()));
                 }
@@ -316,7 +316,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     switch (item)
                     {
                         case Usage usage:
-                            await EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(usage)));
+                            await EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(usage), ModelKey: name, Measured: usage));
                             break;
                         case Delta delta:
                             text.Append(delta.Text);

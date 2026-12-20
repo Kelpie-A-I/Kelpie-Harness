@@ -36,7 +36,7 @@ internal static class Workflows
         string path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
         try
         {
-            var provider = new Stub([new Request(new("add", "todo", """{"action":"add","id":"1","text":"Confirm"}"""))],
+            var provider = new Stub([new Usage(100, 50, 20), new Request(new("add", "todo", """{"action":"add","id":"1","text":"Confirm"}"""))],
                 [new Delta("finished")]);
             var models = new ModelCatalog("test", new Dictionary<string, ModelProfile> { ["test"] = new(provider, true) });
             Conversation Fresh(string project) => new(project, models, new Dictionary<string, ReadGrant>());
@@ -55,7 +55,12 @@ internal static class Workflows
                 check(false, "Cross-project restore must fail");
             }
             catch (InvalidOperationException) { check(true, "A different project cannot restore the checkpoint"); }
+            var prices = new Dictionary<string, TokenPrice> { ["test"] = new(2m, 4m, 1m) };
+            check(restarted.Spending("one", prices).Single().EstimatedUsd == 0.00038m,
+                "Project accounting includes offline sessions and discounts cached tokens");
             var resumed = restarted.Recover(original.Id, Fresh("one"));
+            check(restarted.Spending("one", new Dictionary<string, TokenPrice>(), resumed.Id).Single()
+                is { EstimatedUsd: null, Tokens.InputTokens: 100 }, "Recovery counts usage once and leaves unpriced cost unknown");
             check(resumed.Agent.History.Last() is Result { Success:true } &&
                 await resumed.ContinueAsync(new()) == "finished" && resumed.Permissions.Todos.Snapshot.Count == 1 &&
                 provider.Inputs.Count == 2, "Recovery continues from committed results without repeating tools");

@@ -66,6 +66,8 @@ public sealed partial class Conversation
     {
         lock (sync)
         {
+            if (activity is { ModelKey: string key, Measured: Usage measured })
+                Accumulate(totals, key, measured);
             var item = new Event(events.Count + 1, activity, interaction);
             events.Add(item);
             foreach (var sink in subscribers) sink.Writer.TryWrite(item);
@@ -168,6 +170,20 @@ public sealed class Shared(CheckpointStore? disk = null)
 {
     private readonly object registration = new();
     public IEnumerable<Guid> Saved(string project) => disk?.List(project) ?? [];
+
+    public ModelSpend[] Spending(string project, IReadOnlyDictionary<string, TokenPrice> prices, Guid? session = null)
+    {
+        Dictionary<string, Usage> combined = [];
+        var live = ForProject(project).ToDictionary(x => x.Id);
+        foreach (var id in live.Keys.Union(Saved(project)))
+        {
+            if (session.HasValue && session != id) continue;
+            var ledger = live.TryGetValue(id, out var conversation)
+                ? conversation.ReportedUsage : disk!.Read(id).UsageByModel;
+            foreach (var (model, usage) in ledger ?? []) Conversation.Accumulate(combined, model, usage);
+        }
+        return combined.Select(x => new ModelSpend(x.Key, x.Value, prices.GetValueOrDefault(x.Key)?.Estimate(x.Value))).ToArray();
+    }
 
     public Conversation Recover(Guid id, Conversation fresh)
     {

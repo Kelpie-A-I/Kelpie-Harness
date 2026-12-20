@@ -28,6 +28,12 @@ internal static class SessionApi
             return await next(context);
         });
 
+        var prices = JsonSerializer.Deserialize<Dictionary<string, TokenPrice>>(
+            Environment.GetEnvironmentVariable("KELPIE_TOKEN_PRICES") ?? "{}") ?? [];
+        foreach (var price in prices.Values) price.Estimate(new Usage(0, 0));
+        api.MapGet("/usage", (string project, Guid? session, Shared state) =>
+            Results.Ok(state.Spending(project, prices, session)));
+
         api.MapGet("/mcp/tools", async (HttpClient client, CancellationToken token) =>
             Results.Ok(await Bindings.DiscoverAsync(client, token)));
 

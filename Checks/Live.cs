@@ -25,11 +25,11 @@ internal static class Live
             var advisor = new Observed(new Snap(metered, snap));
             var marker = Guid.NewGuid().ToString("N")[..10];
             Guid? reader = null;
-            var workspace = new Workspace(new Dictionary<string, ReadGrant>
+            var conversation = new Kelpie.Runtime.Conversation("synthetic", models, new Dictionary<string, ReadGrant>
             {
                 ["note"] = new(_ => { reader = Session.CurrentSubagentId; return Task.FromResult(marker); }, false)
-            });
-            var session = new Session(models, workspace, advisor);
+            }, advisor: advisor);
+            var session = conversation.Agent;
             var watch = Stopwatch.StartNew();
             await session.RunAsync(
                 "First call subagent_start exactly once with role explore and task 'Read note and return its exact value'. " +
@@ -43,7 +43,7 @@ internal static class Live
             Console.WriteLine(JsonSerializer.Serialize(new
             {
                 model = SubQ.Savant, decision = SubQ.SnapModel, pass, childRead = reader.HasValue, collected,
-                advisor.Responded, advisor.Effort, session.TokensSpent, budget.Count, watch.ElapsedMilliseconds
+                advisor.Responded, advisor.Effort, conversation.ReportedUsage, session.TokensSpent, budget.Count, watch.ElapsedMilliseconds
             }));
             return pass ? 0 : 1;
         }
