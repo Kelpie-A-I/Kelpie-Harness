@@ -133,7 +133,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
                 if (history.Length > 0) extras["recall"] = "Retrieve a message by zero-based index.";
                 if (skills.Count > 0 && options.Skills == null) extras["skill"] = "Load an enabled skill by name.";
                 result = await workspace.ExecuteAsync(call, token, options.ReadOnly, advisor, report,
-                    (child, ct) => Dispatch(child, options, ct, true), extras);
+                    (child, ct) => Dispatch(child, options, ct, true), extras, EmitAsync);
             }
             if (hooks?.AfterTool != null && result.Success)
                 result = await hooks.AfterTool(call, result, token);
@@ -269,19 +269,29 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
                 var answer = new Assistant(text.ToString(), calls.AsReadOnly());
                 pending.Add(answer);
                 await EmitAsync(new("message_end", Message: answer));
+                var toolResults = new List<Result>(calls.Count);
+                async Task AddResultAsync(Result result)
+                {
+                    toolResults.Add(result);
+                    await AddAsync(result);
+                }
+
                 if (options.ParallelReads && calls.Count > 1 && calls.All(workspace.CanRunInParallel))
                 {
                     var results = await Task.WhenAll(calls.Select(call => Dispatch(call, options, token)));
-                    foreach (var result in results) await AddAsync(result);
+                    foreach (var result in results) await AddResultAsync(result);
                 }
-                else foreach (var call in calls) await AddAsync(await Dispatch(call, options, token));
+                else
+                {
+                    foreach (var call in calls) await AddResultAsync(await Dispatch(call, options, token));
+                }
                 token.ThrowIfCancellationRequested();
                 Volatile.Write(ref history, (Message[])[.. history, .. pending]);
                 context = [.. context, .. pending];
                 pending.Clear();
                 var decision = hooks?.FinishTurn == null ? TurnDecision.Default :
                     await hooks.FinishTurn(History, token);
-                await EmitAsync(new("turn_end", Message: answer));
+                await EmitAsync(new("turn_end", Message: answer, ToolResults: toolResults.AsReadOnly()));
                 if (decision == TurnDecision.End) { finished = true; yield break; }
                 next = null;
                 if (calls.Count > 0 || !steering.IsEmpty) continue;

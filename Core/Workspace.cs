@@ -63,10 +63,12 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     public async Task<Result> ExecuteAsync(ReadCall call, CancellationToken token,
         bool readOnly = false, IDecisionModel? advisor = null, Action<Activity>? report = null,
         Func<ReadCall, CancellationToken, Task<Result>>? nestedDispatch = null,
-        IReadOnlyDictionary<string, string>? extraTools = null)
+        IReadOnlyDictionary<string, string>? extraTools = null,
+        Func<Activity, Task>? progress = null)
     {
         readOnly |= Isolation.Scope == SandboxScope.ReadOnly;
         token.ThrowIfCancellationRequested();
+        var requestedCall = call;
         Result Denied() => new(call.Id, false, "Invalid or unauthorized request.");
         if (string.IsNullOrWhiteSpace(call.Id) || string.IsNullOrWhiteSpace(call.Resource)
             || call.Resource.Length > 262144) return Denied();
@@ -145,10 +147,22 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
         }
 
         token.ThrowIfCancellationRequested();
+        Task UpdateAsync(string detail)
+        {
+            token.ThrowIfCancellationRequested();
+            var activity = new Activity("tool_execution_update", detail, Call: requestedCall);
+            if (progress != null) return progress(activity);
+            report?.Invoke(activity);
+            return Task.CompletedTask;
+        }
+
         report?.Invoke(new("execute", call.Resource));
         try
         {
-            return new(call.Id, true, await grant.Read(token));
+            var text = grant.ReadWithProgress == null
+                ? await grant.Read(token)
+                : await grant.ReadWithProgress(UpdateAsync, token);
+            return new(call.Id, true, text);
         }
         catch (Exception e) when (e is IOException or HttpRequestException or JsonException or System.ComponentModel.Win32Exception)
         {

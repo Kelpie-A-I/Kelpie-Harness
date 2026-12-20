@@ -25,4 +25,5 @@ public enum ApprovalMode { Ask, ApproveForMe, FullAccess }
 public delegate Task<bool> Confirm(ReadCall call, CancellationToken token);
 public sealed record ReadGrant(Func<CancellationToken, Task<string>> Read,
     bool RequiresApproval = true, bool EligibleForAutomaticApproval = false,
-    bool Mutates = false, bool MandatoryConfirmation = false);
+    bool Mutates = false, bool MandatoryConfirmation = false,
+    Func<Func<string, Task>, CancellationToken, Task<string>>? ReadWithProgress = null);

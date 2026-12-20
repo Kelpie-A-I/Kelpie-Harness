@@ -158,6 +158,28 @@ internal static class Workflows
         check(!hooked.History.OfType<Result>().Single().Success && mutations == 0,
             "Host hooks apply to nested operations");
 
+        var updates = new List<Activity>();
+        var progressSpace = new Workspace(new Dictionary<string, ReadGrant>
+        {
+            ["progress"] = new(_ => throw new InvalidOperationException(), RequiresApproval: false,
+                ReadWithProgress: async (update, _) =>
+                {
+                    await update("read started");
+                    return "content";
+                })
+        });
+        var progressSession = new Session(new Stub([new Request(new("progress-1", "read", "progress"))],
+            [new Delta("done")]), progressSpace);
+        using var progressListener = progressSession.Subscribe(activity =>
+        {
+            if (activity.Call?.Id == "progress-1") updates.Add(activity);
+            return ValueTask.CompletedTask;
+        });
+        await progressSession.SendAsync("read with updates", token).ToArrayAsync(token);
+        check(updates.Select(a => a.Kind).SequenceEqual(
+                ["tool_execution_start", "tool_execution_update", "tool_execution_end"]) &&
+            updates[1].Detail == "read started", "Tool progress is streamed between lifecycle events");
+
         var observed = new Session(new Stub([new Delta("done")]), new Workspace(grants));
         var settling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

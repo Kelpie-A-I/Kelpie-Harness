@@ -28,7 +28,8 @@ with `GET /sessions/{id}`.
 Subscribe to `GET /sessions/{id}/events?after=0` using a streaming HTTP client.
 Read one JSON object per line. Reconnect with the latest processed sequence
 number. Each record has `Sequence`, `Activity` and `Interaction`. An activity
-includes `Kind`, `Detail`, `Message` and `Call`. Message payloads use a
+includes `Kind`, `Detail`, `Message` and `Call`. A `tool_execution_update` carries progress in `Detail`. A
+`turn_end` includes ordered `ToolResults`. Message payloads use a
 `$type` discriminator. Streamed text arrives in `message_update` details.
 Use `message_end` for the authoritative message. Do not append it to prior deltas.
 
