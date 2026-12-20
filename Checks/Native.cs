@@ -1,4 +1,5 @@
 using Kelpie;
+using System.Text.Json;
 
 internal static class Native
 {
@@ -24,9 +25,17 @@ internal static class Native
                 check(!(await Call("read", ".ENV")).Success && !(await Call("read", "test:stream")).Success &&
                     !(await Call("write", """{"path":"..\\outside","content":"bad"}""")).Success, "Windows blocks protected names, streams and traversal");
                 check((await Call("grep", """{"pattern":"updated"}""")).Text.Contains("test:1:updated"), "Windows native search");
-                check(!(await Call("bash", "echo confined")).Success &&
-                    !(await Call("codemode", "return 42;")).Success,
-                    "Windows rejects confined Bash and Code Mode without WSL");
+                check(!(await Call("bash", "echo confined")).Success, "Windows requires WSL for confined Bash");
+                var native = await Call("codemode", "return await Tools.Read(\"test\");");
+                check(native.Success && native.Text == "updated", "Windows Code Mode uses the file broker without WSL");
+                string secret = JsonSerializer.Serialize(Path.Combine(folder, "outside"));
+                Environment.SetEnvironmentVariable("KELPIE_APP_CONTAINER_TEST", "synthetic");
+                var access = await Call("codemode", $"""
+                    return !System.IO.File.Exists({secret}) &&
+                        Environment.GetEnvironmentVariable("KELPIE_APP_CONTAINER_TEST") == null;
+                    """);
+                check(access.Success && access.Text.Equals("true", StringComparison.OrdinalIgnoreCase),
+                    "Windows Code Mode cannot read a host-only file or inherit credentials");
                 return;
             }
             var shell = await Call("bash", "cat ../outside; cat .env; echo changed > ../outside; echo confined");

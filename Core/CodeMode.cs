@@ -64,7 +64,8 @@ internal sealed class CodeMode
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
         CancellationToken token)
     {
-        ExecutionRunner.RequireProcessIsolation();
+        bool windows = OperatingSystem.IsWindows() && !WslRunner.Enabled;
+        if (!windows) ExecutionRunner.RequireProcessIsolation();
         if (OperatingSystem.IsLinux() && !File.Exists("/usr/bin/prlimit"))
             return new(call.Id, false, "Code Mode requires prlimit on Linux.");
         string source = call.Resource;
@@ -109,7 +110,7 @@ internal sealed class CodeMode
         };
         if (WslRunner.Enabled) WslRunner.Configure(start, null, (timeout + 999) / 1000);
         else if (MacRunner.Enabled) MacRunner.Configure(start, null, false, "/dotnet/dotnet", "/worker/ScriptWorker.dll");
-        else
+        else if (!windows)
         {
             start.Environment.Clear();
             start.Environment["DOTNET_GCHeapHardLimit"] = "20000000";
@@ -117,10 +118,14 @@ internal sealed class CodeMode
             start.Environment["DOTNET_PROCESSOR_COUNT"] = "2";
             start.Environment["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = "1";
         }
-        using var worker = Process.Start(start) ?? throw new IOException();
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         stop.CancelAfter(TimeSpan.FromMilliseconds(timeout));
         var ct = stop.Token;
+        using var native = windows ? new WindowsCodeWorker(runtime, workerDir, ct) : null;
+        using var worker = native == null ? Process.Start(start) ?? throw new IOException() : null;
+        var stdin = native?.Input ?? worker!.StandardInput;
+        var stdout = native?.Output ?? worker!.StandardOutput;
+        using var cancelWorker = native == null ? default : ct.Register(native.Stop);
         using var writer = new SemaphoreSlim(1);
         using var modelSlots = new SemaphoreSlim(4);
         var jobs = new List<Task>();
@@ -161,7 +166,7 @@ internal sealed class CodeMode
             }
             catch (Exception) when (!ct.IsCancellationRequested) { ok = false; value = "Tool failed."; }
             await writer.WaitAsync(ct);
-            try { await worker.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { id, ok, value }).AsMemory(), ct); }
+            try { await stdin.WriteLineAsync(JsonSerializer.Serialize(new { id, ok, value }).AsMemory(), ct); }
             finally { writer.Release(); }
         }
 
@@ -173,8 +178,8 @@ internal sealed class CodeMode
                 catalog = catalog.Select(x => new { name = x.Key, description = x.Value }),
                 models = models.Select(x => new { type = x.Type, provider = x.Provider, id = x.Id, name = x.Id })
             };
-            await worker.StandardInput.WriteLineAsync(JsonSerializer.Serialize(input).AsMemory(), ct);
-            await foreach (var line in Lines(worker.StandardOutput, ct))
+            await stdin.WriteLineAsync(JsonSerializer.Serialize(input).AsMemory(), ct);
+            await foreach (var line in Lines(stdout, ct))
             {
                 using var json = JsonDocument.Parse(line);
                 var message = json.RootElement;
@@ -209,8 +214,12 @@ internal sealed class CodeMode
         finally
         {
             stop.Cancel();
-            if (!worker.HasExited) worker.Kill(true);
-            await worker.WaitForExitAsync();
+            if (native != null) native.Stop();
+            else
+            {
+                if (!worker!.HasExited) worker.Kill(true);
+                await worker.WaitForExitAsync();
+            }
             try { await Task.WhenAll(jobs); }
             catch (Exception e) when (e is OperationCanceledException or IOException) { }
         }

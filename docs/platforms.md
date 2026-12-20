@@ -7,14 +7,14 @@ the agent loop can run without local execution tools.
 | --- | --- | --- | --- |
 | Linux | bubblewrap | bubblewrap and util-linux | /bin/bash |
 | macOS | sandbox-exec | sandbox-exec | /bin/bash |
-| Windows | Windows file broker | WSL 2 with bubblewrap and util-linux | Git for Windows in Program Files |
+| Windows | Windows file broker | WSL 2 for Bash, AppContainer for Code Mode | Git for Windows in Program Files |
 
 Isolated operations fail if the required backend is unavailable. The harness
 never switches an isolated operation to a host shell. Remove
 `KELPIE_RUNNER=docker` and `KELPIE_CONTAINER_USER` from older configurations.
 Linux and macOS select their sandbox automatically. Windows selects the file
-broker automatically and requires an explicit WSL distribution for confined
-processes.
+broker and Windows Code Mode worker automatically. Confined Bash requires an
+explicit WSL distribution.
 
 ## Linux
 
@@ -38,7 +38,13 @@ paths. It rejects reparse points, alternate streams and multiply linked files.
 Text reads are limited to 8 MiB. Search uses non-backtracking .NET regular
 expressions.
 
-For confined Bash and Code Mode, set `KELPIE_RUNNER=wsl` and set
+Code Mode uses a fresh Windows AppContainer without network capabilities.
+The worker uses an isolated runtime copy and receives workspace operations
+only through the broker. A Job Object caps worker memory and process count
+and ends the worker on cancellation. If the native isolation setup fails,
+the call fails without launching an unrestricted worker.
+
+For confined Bash, or to opt into the WSL Code Mode worker, set `KELPIE_RUNNER=wsl` and set
 `KELPIE_WSL_DISTRO` to the exact name of a trusted WSL 2 distribution.
 Install a bubblewrap release that supports `--size`, plus GNU coreutils,
 util-linux and Bash in that distribution.
@@ -52,7 +58,7 @@ for files. FullAccess Bash requires explicit authorization and uses Git Bash.
 
 Run `dotnet run -c Release --project Checks -- --native` with both WSL
 variables set to verify the actual distribution. The Windows workflow
-covers the file broker and WSL argument construction. It does not start WSL.
+covers the file broker, native Code Mode and WSL argument construction. It does not start WSL.
 
 ## Portable checks and local inference
 
