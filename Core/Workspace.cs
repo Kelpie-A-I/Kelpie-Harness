@@ -12,7 +12,8 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     public Sandbox Isolation { get; } = sandbox ?? new();
     public TodoBoard Todos { get; } = new();
     private readonly ScriptModel[] scriptModels = models?.ToArray() ?? [];
-    internal Workspace ForSubagent() => new(resources, mode, ask, recommend, clarify, Isolation, scriptModels);
+    internal Workspace ForSubagent(Sandbox? tree = null) => new(tree == null ? resources :
+        resources.Where(x => !x.Value.Mutates).ToDictionary(), mode, ask, recommend, clarify, tree ?? Isolation, scriptModels);
     public void Reset() { Scripts.Clear(); Todos.Clear(); }
 
     public Dictionary<string, string> Tools(bool readOnly)

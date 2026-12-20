@@ -16,6 +16,7 @@ internal static class Modes
         var space = new Workspace(grants);
         Task<Result> Script(string source) => space.ExecuteAsync(new("js", "codemode", source), token);
         await SubagentChecks.RunScript(check, token);
+        await Worktrees.Run(check, token);
         var result = await Script("""
             var values = await Task.WhenAll(Tools.Read("one"), Tools.Read("two"));
             Store("last", values[1]); return values.Where(x=>x.StartsWith("s"));

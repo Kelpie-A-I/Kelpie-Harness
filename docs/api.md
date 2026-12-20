@@ -468,3 +468,22 @@ its prior conversation, tasks and script state. The role and model stay
 fixed. Each resumption consumes a delegation slot. Snapshots expire when
 the coordinator run ends. A nested agent can send to the root via
 `parent` and address other members by ID.
+
+### Worker worktrees
+
+For a trusted Git checkout, point `KELPIE_WORKSPACE` at the repository
+root and `KELPIE_WORKTREES` at a separate, existing private directory.
+Use a repository with trusted Git metadata and filters. The host runs Git
+to create detached worktrees from HEAD with hooks disabled. Workers start
+from committed files. Uncommitted parent edits are not copied.
+
+With this option, writable delegates use a confined workspace even if the
+parent has full access. External mutating grants are omitted. Existing
+approval requirements still apply. A resumed worker reuses its worktree.
+The `subagent_worktree` event identifies the directory name. Final reports
+include `treeId` and `overlaps`, a snapshot of paths dirty in both this
+tree and the parent or another tree tracked by the conversation. This
+conservative check excludes ignored files and submodules. It cannot predict
+semantic conflicts. Inspect every diff before integrating. The host never
+merges or removes worktrees automatically, including on cancellation.
+Use Git worktree management commands after reviewing and preserving changes.

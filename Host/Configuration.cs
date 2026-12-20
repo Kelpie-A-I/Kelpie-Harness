@@ -47,6 +47,10 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
         if (!Allows(scope)) throw new ArgumentException("Sandbox scope not enabled by host.");
         var sandbox = new Sandbox(scope, Environment.GetEnvironmentVariable("KELPIE_WORKSPACE"),
             allowHostAccess: scope == SandboxScope.FullAccess);
+        if (sandbox.Root != null && scope != SandboxScope.ReadOnly &&
+            Environment.GetEnvironmentVariable("KELPIE_WORKTREES") is string directory)
+            sandbox = new Sandbox(scope, sandbox.Root, allowHostAccess: scope == SandboxScope.FullAccess)
+                { Trees = new WorkerTrees(sandbox.Root, directory) };
         var grants = new Dictionary<string, ReadGrant>
         {
             ["note"] = new(_ => Task.FromResult("The lighthouse opens at sunrise."), EligibleForAutomaticApproval: true)

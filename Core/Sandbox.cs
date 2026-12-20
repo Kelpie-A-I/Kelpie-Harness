@@ -10,6 +10,7 @@ public enum CodeExposure { On, Only, Off }
 
 public sealed class Sandbox
 {
+    public WorkerTrees? Trees { get; init; }
     public SandboxScope Scope { get; }
     public string? Root { get; }
     public Sandbox(SandboxScope scope = SandboxScope.Workspace, string? root = null,

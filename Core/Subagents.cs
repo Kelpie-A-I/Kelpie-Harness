@@ -11,7 +11,7 @@ public sealed partial class Session
     private readonly SemaphoreSlim readers = new(3);
     private readonly SemaphoreSlim serial = new(1);
     private Session? coordinator;
-    private sealed record Completed(string Role, string Model, SessionState State);
+    private sealed record Completed(string Role, string Model, SessionState State, bool ReadOnly, Sandbox? Tree, Guid? TreeId);
     private readonly ConcurrentDictionary<Guid, Completed> reports = new();
     private int delegated;
     private static readonly AsyncLocal<Guid?> currentChild = new();
@@ -89,7 +89,7 @@ public sealed partial class Session
             await gate.WaitAsync(stop.Token);
             entered = true;
             await EmitAsync(new("subagent_start", role!, Call: call, SubagentId: id));
-            var readOnly = call.Name == "subagent_start" || options.ReadOnly || !options.AllowSubagentWrites || role != "worker";
+            var readOnly = resume?.ReadOnly == true || call.Name == "subagent_start" || options.ReadOnly || !options.AllowSubagentWrites || role != "worker";
             bool requireSource = role == "explore" &&
                 (workspace.Isolation.Root != null || workspace.Catalog(true).Any());
             var evidence = new ConcurrentQueue<string>();
@@ -104,7 +104,15 @@ public sealed partial class Session
                 SystemPrompt = options.SystemPrompt + "\nYou are a temporary subagent. " + instruction +
                     (readOnly ? " Work read-only." : "") + " End with a self-contained report for the coordinator."
             };
-            var child = new Session(models, workspace.ForSubagent(), advisor, skills, hooks: hooks, archive: archive)
+            var tree = resume?.Tree;
+            var treeId = resume?.TreeId;
+            if (!readOnly && tree == null && workspace.Isolation.Trees is { } trees)
+            {
+                tree = await trees.CreateAsync(id, stop.Token);
+                treeId = id;
+                await EmitAsync(new("subagent_worktree", id.ToString("N"), SubagentId: id));
+            }
+            var child = new Session(models, workspace.ForSubagent(tree), advisor, skills, hooks: hooks, archive: archive)
                 { inheritedBudget = budget, team = team, identity = id.ToString(), coordinator = owner };
             if (resume != null) child.Restore(resume.State);
             await EmitAsync(new("subagent_model", selected, SubagentId: id));
@@ -138,11 +146,12 @@ public sealed partial class Session
                 string.IsNullOrWhiteSpace(final.Text)) return Fail("No final subagent report.");
             if (requireSource && evidence.IsEmpty)
                 return Fail("Unverified investigation: no successful source inspection. Check the resource directly.");
-            reports[id] = new(role, selected, child.Capture());
+            var overlaps = treeId is Guid key ? await workspace.Isolation.Trees!.OverlapAsync(key, stop.Token) : null;
+            reports[id] = new(role, selected, child.Capture(), readOnly, tree, treeId);
             status = "completed";
             return new(call.Id, true, JsonSerializer.Serialize(new
             {
-                id, role, model = selected, readOnly, sources = evidence.Take(16).ToArray(), report = final.Text.Length <= 16000 ? final.Text : final.Text[..16000],
+                id, role, model = selected, readOnly, treeId, overlaps, sources = evidence.Take(16).ToArray(), report = final.Text.Length <= 16000 ? final.Text : final.Text[..16000],
                 truncated = final.Text.Length > 16000,
                 failedTools = child.History.OfType<Result>().Count(r => !r.Success)
             }));
