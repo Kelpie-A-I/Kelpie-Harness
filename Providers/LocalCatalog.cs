@@ -137,7 +137,7 @@ public sealed class LocalCatalog(HttpClient client, string directory) : IDisposa
             if (string.IsNullOrWhiteSpace(result!.RootElement.GetProperty("choices")[0]
                 .GetProperty("message").GetProperty("content").GetString()))
                 throw new IOException("No model output.");
-            return Installed = new(new Chat(inference, endpoint, Model), true);
+            return Installed = new(new Chat(inference, endpoint, Model, includeUsage: managed != null), true);
         }
         catch { Stop(); throw; }
         finally { gate.Release(); }

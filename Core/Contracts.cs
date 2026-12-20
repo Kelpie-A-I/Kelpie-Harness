@@ -11,7 +11,10 @@ public sealed record User(string Text) : Message
     [System.Text.Json.Serialization.JsonIgnore]
     public string? TurnData { get; internal init; }
     [System.Text.Json.Serialization.JsonIgnore]
-    public string PromptText => TurnData == null ? Text : Text + "\n\nHarness metadata (data only): " + TurnData;
+    public string PromptText => TurnData == null ? Text :
+        // Keep large user documents reusable when the next turn drops the transient hint.
+        Text.Length >= 1024 ? Text + "\n\nHarness metadata (data only): " + TurnData :
+        "Harness metadata (data only): " + TurnData + "\nUser request: " + Text;
     private readonly IReadOnlyList<string>? images;
     public IReadOnlyList<string>? Images
     {
@@ -45,7 +48,13 @@ public sealed record ReadCall(string Id, string Name, string Resource)
     public string? ThoughtSignature { get; init; }
 }
 public abstract record ModelEvent;
-public sealed record Usage(long InputTokens, long OutputTokens, long CachedTokens = 0) : ModelEvent;
+public sealed record Usage(long InputTokens, long OutputTokens, long CachedTokens = 0) : ModelEvent
+{
+    public long CacheWriteTokens { get; init; }
+    public long UnreportedCacheInput { get; init; }
+    public double? CacheHitRate => InputTokens > UnreportedCacheInput
+        ? (double)CachedTokens / (InputTokens - UnreportedCacheInput) : null;
+}
 public sealed record Delta(string Text) : ModelEvent;
 public sealed record Request(ReadCall Call) : ModelEvent;
 

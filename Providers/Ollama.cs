@@ -73,7 +73,7 @@ public sealed class Ollama(HttpClient client, string model, Uri? endpoint = null
                 }
                 if (root.TryGetProperty("prompt_eval_count", out var input) &&
                     root.TryGetProperty("eval_count", out var output))
-                    yield return new Usage(input.GetInt64(), output.GetInt64());
+                    yield return new Usage(input.GetInt64(), output.GetInt64()) { UnreportedCacheInput = input.GetInt64() };
                 foreach (var call in batch) yield return new Request(call);
                 yield break;
             }

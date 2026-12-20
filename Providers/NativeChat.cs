@@ -5,7 +5,7 @@ using System.Text.Json;
 
 namespace Kelpie.Providers;
 
-internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, string key, bool gemini) : ILanguageModel
+internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, string key, bool gemini, bool promptCache) : ILanguageModel
 {
     private readonly Uri target = !gemini ? endpoint :
         model.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') && model.Any(char.IsAsciiLetterOrDigit)
@@ -77,6 +77,7 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
         var payload = new Dictionary<string, object> { [gemini ? "contents" : "messages"] = turns };
         if (!gemini)
         {
+            if (promptCache) payload["cache_control"] = new { type = "ephemeral" };
             payload["model"] = model;
             payload["stream"] = true;
             payload["max_tokens"] = 4096;
@@ -117,7 +118,10 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
             {
                 if (item.TryGetProperty("usageMetadata", out var counts))
                     usage = new(Count(counts, "promptTokenCount"), Count(counts, "candidatesTokenCount") +
-                        Count(counts, "thoughtsTokenCount"), Count(counts, "cachedContentTokenCount"));
+                        Count(counts, "thoughtsTokenCount"), Count(counts, "cachedContentTokenCount"))
+                    {
+                        UnreportedCacheInput = counts.TryGetProperty("cachedContentTokenCount", out _) ? 0 : Count(counts, "promptTokenCount")
+                    };
                 if (!item.TryGetProperty("candidates", out var candidates) || candidates.GetArrayLength() == 0) continue;
                 if (stopped) throw new InvalidDataException("Unexpected candidate after completion.");
                 var candidate = candidates[0];
@@ -145,7 +149,11 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
                 case "message_start":
                     var start = item.GetProperty("message").GetProperty("usage");
                     var cached = Count(start, "cache_read_input_tokens");
-                    usage = new(Count(start, "input_tokens") + Count(start, "cache_creation_input_tokens") + cached, 0, cached);
+                    var writes = Count(start, "cache_creation_input_tokens");
+                    usage = new(Count(start, "input_tokens") + writes + cached, 0, cached) {
+                        CacheWriteTokens = writes,
+                        UnreportedCacheInput = start.TryGetProperty("cache_read_input_tokens", out _) ? 0 : Count(start, "input_tokens")
+                    };
                     break;
                 case "content_block_start":
                     var block = item.GetProperty("content_block");

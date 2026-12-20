@@ -58,6 +58,8 @@ public sealed class Responses(HttpClient client, Uri endpoint, string model,
             ["model"] = model, ["store"] = false, ["stream"] = true, ["input"] = Input(history, plan),
             ["instructions"] = string.Join("\n", history.OfType<Instructions>().Select(x => x.Text))
         };
+        if (!plan && history.OfType<Instructions>().FirstOrDefault()?.CacheId is string id)
+            payload["prompt_cache_key"] = id;
         if (tools.Length > 0)
             payload["tools"] = plan ? new[] { new { type = "namespace", name = "kelpie",
                 description = "Local tools authorized by the harness.", tools } } : tools;
@@ -91,10 +93,8 @@ public sealed class Responses(HttpClient client, Uri endpoint, string model,
                     if (final.GetProperty("status").GetString() != "completed") throw new InvalidDataException();
                     if (final.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
                     {
-                        long cached = usage.TryGetProperty("input_tokens_details", out var details) &&
-                            details.ValueKind == JsonValueKind.Object && details.TryGetProperty("cached_tokens", out var count)
-                            ? count.GetInt64() : 0;
-                        yield return new Usage(usage.GetProperty("input_tokens").GetInt64(), usage.GetProperty("output_tokens").GetInt64(), cached);
+                        yield return CacheUsage.Read(usage, usage.GetProperty("input_tokens").GetInt64(),
+                            usage.GetProperty("output_tokens").GetInt64(), "input_tokens_details");
                     }
                     foreach (var item in final.GetProperty("output").EnumerateArray())
                     {

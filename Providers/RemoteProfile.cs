@@ -4,7 +4,7 @@ namespace Kelpie.Providers;
 
 public sealed record RemoteProfile(string Provider, string Model, string? KeyVariable = null, bool Automatic = false,
     string[]? Efforts = null, bool? SupportsImages = null, int? ContextLimit = null,
-    string? Endpoint = null, bool? IncludeUsage = null, string? Account = null)
+    string? Endpoint = null, bool? IncludeUsage = null, string? Account = null, bool? PromptCache = null)
 {
     public static void Register(Dictionary<string, ModelProfile> profiles, HttpClient client, string file,
         Func<string, string?> credential)
@@ -37,13 +37,16 @@ public sealed record RemoteProfile(string Provider, string Model, string? KeyVar
                 account = ChatGptAccount.Open(client, definition.Account!);
                 if (!account.Connected) continue;
             }
+            if (definition.PromptCache != null && definition.Provider is not ("openai" or "custom" or "anthropic-messages"))
+                throw new InvalidDataException("Explicit cache configuration is unavailable on this route.");
             ILanguageModel provider = definition.Provider switch
             {
-                "anthropic-messages" or "gemini" => new NativeChat(client, endpoint, definition.Model, key!, definition.Provider == "gemini"),
+                "anthropic-messages" or "gemini" => new NativeChat(client, endpoint, definition.Model, key!, definition.Provider == "gemini", definition.PromptCache == true),
                 "chatgpt" => new Responses(client, endpoint, definition.Model, account!.AccessAsync, plan: true),
                 "openai-responses" => new Responses(client, endpoint, definition.Model, _ => Task.FromResult(key!)),
                 "ollama" => new Ollama(client, definition.Model, endpoint, key),
                 _ => new Chat(client, endpoint, definition.Model, key,
+                    useCacheId: definition.PromptCache ?? definition.Provider == "openai",
                     includeUsage: definition.IncludeUsage ?? definition.Provider != "custom",
                     commandCode: definition.Provider == "command-code")
             };

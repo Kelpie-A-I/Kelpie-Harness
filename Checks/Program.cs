@@ -110,6 +110,7 @@ await Workflows.Recovery(Check);
 await Profiles.Run(Check);
 await Subscriptions.Run(Check);
 await NativeChecks.Run(Check);
+await CacheChecks.Run(Check);
 await PlanChecks.Run(Check);
 await Reconnection.Run(Check);
 await Endurance.Run(Check, 48);
