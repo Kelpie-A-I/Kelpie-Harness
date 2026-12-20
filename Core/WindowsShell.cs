@@ -49,6 +49,8 @@ internal sealed record WindowsShell(string PathName, bool PowerShell)
                 var result = shell.Run(null, ps ? "Write-Output kelpie_ready" : "echo kelpie_ready", 20, default)
                     .GetAwaiter().GetResult();
                 using var json = JsonDocument.Parse(result);
+                System.Diagnostics.Trace.TraceInformation("Shell probe {0} returned {1}", shell.Name,
+                    json.RootElement.GetProperty("exit_code").GetInt32());
                 if (json.RootElement.GetProperty("exit_code").GetInt32() == 0 &&
                     json.RootElement.GetProperty("output").GetString()?.Trim() == "kelpie_ready") return shell;
             }
@@ -69,11 +71,30 @@ internal sealed record WindowsShell(string PathName, bool PowerShell)
             string source = Path.GetDirectoryName(PathName)!;
             if (!PowerShell && File.Exists(Path.Combine(source, "..", "usr", "bin", "bash.exe")))
                 source = Path.GetFullPath(Path.Combine(source, "..", "usr", "bin"));
+            if (!Path.GetExtension(exe).Equals(".exe", StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Shell path must point to a Windows executable.");
             foreach (string file in Directory.EnumerateFiles(source))
             {
                 token.ThrowIfCancellationRequested();
-                if (Path.GetExtension(file).ToLowerInvariant() is ".dll" or ".exe" or ".json" or ".ps1xml")
+                if (File.GetAttributes(file).HasFlag(FileAttributes.ReparsePoint)) continue;
+                var leaf = Path.GetFileName(file);
+                if (leaf.Equals(Name, StringComparison.OrdinalIgnoreCase) ||
+                    leaf.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                    PowerShell && leaf is "pwsh.runtimeconfig.json" or "pwsh.deps.json" ||
+                    !PowerShell && leaf is "ls.exe" or "cat.exe" or "grep.exe" or "sed.exe" or "find.exe" or "sort.exe" or "wc.exe")
                     File.Copy(file, Path.Combine(bundle, Path.GetFileName(file)));
+            }
+            if (PowerShell)
+            {
+                foreach (string module in new[] { "Microsoft.PowerShell.Management", "Microsoft.PowerShell.Utility" })
+                {
+                    string directory = Path.Combine(source, "Modules", module);
+                    if (!Directory.Exists(directory) || File.GetAttributes(directory).HasFlag(FileAttributes.ReparsePoint)) continue;
+                    string target = Directory.CreateDirectory(Path.Combine(bundle, "Modules", module)).FullName;
+                    foreach (var file in Directory.EnumerateFiles(directory, "*.psd1"))
+                        if (!File.GetAttributes(file).HasFlag(FileAttributes.ReparsePoint))
+                            File.Copy(file, Path.Combine(target, Path.GetFileName(file)));
+                }
             }
             exe = Path.Combine(bundle, Name);
         }
