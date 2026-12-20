@@ -1,0 +1,154 @@
+using Microsoft.Win32.SafeHandles;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace Kelpie;
+
+// Native file broker. Pin ancestors and inspect the opened file before
+// reading or truncating it. Never execute user-supplied code in this process.
+internal static class WindowsFiles
+{
+    internal static bool Enabled => OperatingSystem.IsWindows() &&
+        Environment.GetEnvironmentVariable("KELPIE_RUNNER") == "native";
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, uint sharing, nint security,
+        uint creation, uint flags, nint template);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path, uint length, uint flags);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Information
+    {
+        public FileAttributes Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle file, out Information data);
+
+    private static bool Safe(string part)
+    {
+        if (part.Length == 0 || part.EndsWith('.') || part.EndsWith(' ') ||
+            part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return false;
+        return part.ToLowerInvariant() is not (".git" or ".env" or ".ssh" or ".kelpie");
+    }
+
+    private static SafeFileHandle Open(string path, bool directory, bool write = false, bool create = false)
+    {
+        if (!Path.IsPathFullyQualified(path) || Path.GetPathRoot(path)?.Length != 3)
+            throw new IOException("A local drive is required.");
+        var full = @"\\?\" + path;
+        const uint openReparsePoint = 0x00200000, backupSemantics = 0x02000000;
+        var handle = CreateFileW(full, directory ? 0x80u : write ? 0xc0000000u : 0x80000000u,
+            directory ? 1u : write ? 0u : 1u, 0, create ? 4u : 3u,
+            openReparsePoint | (directory ? backupSemantics : 0), 0);
+        var actual = new StringBuilder(32768);
+        if (!handle.IsInvalid && GetFileInformationByHandle(handle, out var info) &&
+            (info.Attributes & FileAttributes.ReparsePoint) == 0 &&
+            info.Attributes.HasFlag(FileAttributes.Directory) == directory &&
+            (directory || info.Links == 1) &&
+            GetFinalPathNameByHandleW(handle, actual, (uint)actual.Capacity, 0) == full.Length &&
+            actual.ToString().Equals(full, StringComparison.OrdinalIgnoreCase))
+            return handle;
+        handle.Dispose();
+        throw new IOException("Unavailable or unsafe workspace path.");
+    }
+
+    public static async Task<string> Run(string root, string name, string path, string text, string replacement,
+        int offset, int count, CancellationToken token)
+    {
+        var segments = path.Split('/').Where(s => s != ".").ToArray();
+        bool listing = name is "ls" or "grep" or "find";
+        if (segments.Any(s => !Safe(s)) || segments.Length > 128 || !listing && segments.Length == 0)
+            throw new IOException("Invalid path.");
+        var locks = new Stack<SafeFileHandle>();
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            string current = root;
+            locks.Push(Open(current, true));
+            foreach (var segment in segments.Take(listing ? segments.Length : segments.Length - 1))
+            {
+                current = Path.Combine(current, segment);
+                if (name == "write" && !Directory.Exists(current)) Directory.CreateDirectory(current);
+                locks.Push(Open(current, true));
+            }
+            if (listing) return await List(current, name, text, token);
+            var target = Path.Combine(current, segments[^1]);
+            bool write = name is "write" or "edit";
+            using var handle = Open(target, false, write, name == "write");
+            using var file = new FileStream(handle, write ? FileAccess.ReadWrite : FileAccess.Read);
+            var encoding = new UTF8Encoding(false, true);
+            if (name != "write")
+            {
+                if (file.Length > 8 * 1024 * 1024) throw new IOException("File too large.");
+                using var reader = new StreamReader(file, encoding, false, leaveOpen: true);
+                string value = await reader.ReadToEndAsync(token);
+                if (name == "read")
+                {
+                    string result = string.Concat(Regex.Split(value, "(?<=\\n)").Skip(offset - 1).Take(count));
+                    return result.Length <= 1048576 ? result : result[..1048576];
+                }
+                var match = value.IndexOf(text, StringComparison.Ordinal);
+                if (match < 0 || match != value.LastIndexOf(text, StringComparison.Ordinal))
+                    throw new IOException("Expected one match.");
+                text = value.Replace(text, replacement, StringComparison.Ordinal);
+            }
+            var bytes = encoding.GetBytes(text);
+            token.ThrowIfCancellationRequested();
+            file.Position = 0;
+            file.SetLength(0);
+            await file.WriteAsync(bytes, CancellationToken.None);
+            return "Updated " + path;
+        }
+        finally { while (locks.TryPop(out var item)) item.Dispose(); }
+    }
+
+    private static async Task<string> List(string root, string name, string pattern, CancellationToken token)
+    {
+        var output = new StringBuilder();
+        var regex = name == "grep" ? new Regex(pattern, RegexOptions.NonBacktracking, TimeSpan.FromSeconds(1)) : null;
+        int visited = 0;
+        async Task Visit(string path, int depth)
+        {
+            foreach (var entry in Directory.EnumerateFileSystemEntries(path))
+            {
+                token.ThrowIfCancellationRequested();
+                if (++visited > 10000 || depth > 64 || output.Length > 1048576) throw new IOException("Search limit reached.");
+                string leaf = Path.GetFileName(entry);
+                if (!Safe(leaf)) continue;
+                var attributes = File.GetAttributes(entry);
+                if (attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+                string relative = Path.GetRelativePath(root, entry).Replace('\\', '/');
+                if (name == "ls") { output.AppendLine(relative); continue; }
+                if (name == "find" && System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(pattern, leaf))
+                    output.AppendLine(relative);
+                if (attributes.HasFlag(FileAttributes.Directory))
+                {
+                    using var guard = Open(entry, true);
+                    await Visit(entry, depth + 1);
+                }
+                else if (regex != null)
+                {
+                    using var handle = Open(entry, false);
+                    using var file = new FileStream(handle, FileAccess.Read);
+                    if (file.Length > 8 * 1024 * 1024) continue;
+                    using var reader = new StreamReader(file);
+                    int line = 0;
+                    while (await reader.ReadLineAsync(token) is string value)
+                    {
+                        line++;
+                        if (regex.IsMatch(value)) output.AppendLine($"{relative}:{line}:{value}");
+                        if (output.Length > 1048576) throw new IOException("Search limit reached.");
+                    }
+                }
+            }
+        }
+        await Visit(root, 0);
+        return output.ToString();
+    }
+}

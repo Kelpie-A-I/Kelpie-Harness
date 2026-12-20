@@ -1,0 +1,25 @@
+@page "/"
+@using static Microsoft.AspNetCore.Components.Web.RenderMode
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Kelpie Harness</title>
+    <style>
+        body{margin:0;background:#f3f5f2;color:#162f2c;font:16px/1.55 system-ui}
+        main{max-width:780px;margin:5vh auto;padding:1rem}
+        section,article{background:white;border:1px solid #d7ded9;border-radius:16px;margin:14px 0;padding:20px}
+        section{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+        button,select,input,textarea{font:inherit;padding:9px 14px;border:1px solid #acbdb6;border-radius:9px;background:white}
+        button{background:#145e50;color:white;cursor:pointer}button:disabled{opacity:.45;cursor:default}
+        textarea{width:100%;box-sizing:border-box;resize:vertical}
+        small{color:#48645f}p{white-space:pre-wrap;overflow-wrap:anywhere}
+        h1{letter-spacing:-.04em;margin-bottom:4px}aside{border-left:4px solid #cc8f32;padding:12px}
+    </style>
+</head>
+<body>
+    <Panel @rendermode="InteractiveServer" />
+    <script src="_framework/blazor.web.js"></script>
+</body>
+</html>

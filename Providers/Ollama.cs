@@ -1,0 +1,78 @@
+using Kelpie.Providers;
+using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
+using System.Text.Json;
+using Kelpie;
+
+public sealed class Ollama(HttpClient client, string model) : ILanguageModel
+{
+    private static object Encode(Message message) => message switch
+    {
+        Instructions instructions => new { role = "system", content = instructions.Text },
+        User { Images: { } images } user => new
+        {
+            role = "user", content = user.Text, images = images.Select(url => url[(url.IndexOf(',') + 1)..])
+        },
+        User user => new { role = "user", content = user.Text },
+        Assistant { Calls.Count: > 0 } answer => new
+        {
+            role = "assistant", content = answer.Text,
+            tool_calls = answer.Calls.Select(call => new { function = new { name = call.Name,
+                arguments = Functions.Encode(call) } })
+        },
+        Assistant answer => new { role = "assistant", content = answer.Text },
+        Result result => new { role = "tool", tool_name = result.Tool,
+            content = JsonSerializer.Serialize(new { result.Success, result.Text }) },
+        _ => throw new InvalidDataException()
+    };
+
+    public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
+        [EnumeratorCancellation] CancellationToken token)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "api/chat")
+        {
+            Content = JsonContent.Create(new
+            {
+                model, stream = true, messages = history.Select(Encode),
+                tools = Functions.Definitions(history)
+            })
+        };
+        using var response = await InferenceHttp.SendAsync(client, request, token);
+        await ContextErrors.CheckAsync(response, token);
+        using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(token));
+        List<ReadCall> batch = [];
+        while (await reader.ReadLineAsync(token) is { } line)
+        {
+            using var document = JsonDocument.Parse(line);
+            var root = document.RootElement;
+            ContextErrors.Check(root);
+            var message = root.GetProperty("message");
+            if (message.GetProperty("content").GetString() is { Length: > 0 } text)
+                yield return new Delta(text);
+            if (message.TryGetProperty("tool_calls", out var calls))
+            {
+                foreach (var entry in calls.EnumerateArray())
+                {
+                    var function = entry.GetProperty("function");
+                    var args = function.GetProperty("arguments");
+                    batch.Add(Functions.Parse(Guid.NewGuid().ToString(),
+                        function.GetProperty("name").GetString(), args));
+                }
+            }
+            if (root.GetProperty("done").GetBoolean())
+            {
+                if (root.TryGetProperty("done_reason", out var reason) && reason.GetString() == "length")
+                {
+                    if (batch.Count == 0) throw new ContextOverflowException("Generation reached its limit.");
+                    throw new InvalidDataException("Truncated response.");
+                }
+                if (root.TryGetProperty("prompt_eval_count", out var input) &&
+                    root.TryGetProperty("eval_count", out var output))
+                    yield return new Usage(input.GetInt64(), output.GetInt64());
+                foreach (var call in batch) yield return new Request(call);
+                yield break;
+            }
+        }
+        throw new EndOfStreamException("Incomplete model response.");
+    }
+}

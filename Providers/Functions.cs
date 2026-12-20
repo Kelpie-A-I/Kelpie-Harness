@@ -1,0 +1,86 @@
+using System.Text.Json;
+
+namespace Kelpie;
+
+internal static class Functions
+{
+    public static object[] Definitions(IReadOnlyList<Message> history)
+    {
+        var tools = history.OfType<Instructions>().FirstOrDefault()?.Tools ??
+            new Dictionary<string, string> { ["read"] = "Read a resource by exact key." };
+        return tools.Select(pair =>
+        {
+            var fields = pair.Key switch
+            {
+                "bash" => "command timeout?",
+                "write" => "path content",
+                "edit" => "path oldText newText",
+                "grep" or "find" => "pattern path?",
+                "ls" => "path?",
+                "todo" => "action id? text? status?",
+                "subagent" or "subagent_start" => "task role? model? resume?",
+                "subagent_send" => "to message",
+                "subagent_wait" => "id",
+                "subagent_inbox" => "",
+                "ask_user" => "question",
+                "codemode" => "code",
+                "tool_search" => "query",
+                _ when pair.Key.StartsWith("mcp__") => "",
+                "read" when tools.ContainsKey("ls") => "resource? path? offset? limit?",
+                _ => "resource"
+            };
+            var parts = fields.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            var properties = parts.ToDictionary(x => x.TrimEnd('?'), x => new
+            {
+                type = x is "timeout?" or "limit?" or "offset?" ? "integer" : "string"
+            });
+            return (object)new
+            {
+                type = "function", function = new
+                {
+                    name = pair.Key, description = pair.Value,
+                    parameters = new { type = "object", properties, additionalProperties = false,
+                        required = parts.Where(x => !x.EndsWith('?')).ToArray() }
+                }
+            };
+        }).ToArray();
+    }
+
+    public static object Encode(ReadCall call) => call.Name switch
+    {
+        "codemode" => new { code = call.Resource },
+        "ask_user" => new { question = call.Resource },
+        "tool_search" => new { query = call.Resource },
+        "subagent" or "subagent_start" or "subagent_send" or "subagent_wait" or "subagent_inbox" or "bash" or "write" or "edit" or "todo" or "ls" or "find" or "grep" when call.Resource.StartsWith('{')
+            => JsonSerializer.Deserialize<JsonElement>(call.Resource),
+        "read" when call.Resource.StartsWith('{') && IsFileRequest(call.Resource)
+            => JsonSerializer.Deserialize<JsonElement>(call.Resource),
+        _ when call.Name.StartsWith("mcp__") => new { },
+        _ => new { resource = call.Resource }
+    };
+
+    private static bool IsFileRequest(string data)
+    {
+        try { using var doc = JsonDocument.Parse(data); return doc.RootElement.TryGetProperty("path", out _); }
+        catch (JsonException) { return false; }
+    }
+
+    public static ReadCall Parse(string id, string? name, JsonElement args)
+    {
+        if (string.IsNullOrWhiteSpace(name) || args.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("Invalid tool call.");
+        var fields = args.EnumerateObject().ToArray();
+        if (fields.Select(x => x.Name).Distinct().Count() != fields.Length)
+            throw new InvalidDataException("Duplicate tool argument.");
+        string? field = name switch
+        {
+            "codemode" => "code", "ask_user" => "question", "tool_search" => "query",
+            "read" when args.TryGetProperty("path", out _) && !args.TryGetProperty("resource", out _) => null,
+            "read" or "ask" or "skill" or "recall" or "code" => "resource", _ => null
+        };
+        if (field == null) return new(id, name, args.GetRawText());
+        if (fields.Length != 1 || !args.TryGetProperty(field, out var value) || value.ValueKind != JsonValueKind.String)
+            throw new InvalidDataException("Invalid tool arguments.");
+        return new(id, name, value.GetString()!);
+    }
+}

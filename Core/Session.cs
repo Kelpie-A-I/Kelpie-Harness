@@ -1,0 +1,406 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+using System.Text;
+
+namespace Kelpie;
+
+public sealed partial class Session(ModelCatalog models, Workspace workspace, IDecisionModel? advisor = null,
+    IReadOnlyDictionary<string, Skill>? enabled = null, Action<Activity>? report = null, AgentHooks? hooks = null, ToolArchive? archive = null)
+{
+    public Session(ILanguageModel model, Workspace workspace)
+        : this(new ModelCatalog("default", new Dictionary<string, ModelProfile>
+            { ["default"] = new(model, true) }), workspace) { }
+
+    private readonly Dictionary<string, Skill> skills = new(enabled ?? new Dictionary<string, Skill>());
+    private readonly ConcurrentQueue<User> steering = new(), followUps = new();
+    private Compaction compaction = new(archive);
+    public Guid ArchiveId => compaction.Id;
+    private Message[] history = [];
+    private readonly Dictionary<string, string> cacheIds = new(StringComparer.Ordinal);
+    private readonly object lifecycle = new();
+    private TaskCompletionSource? idle;
+    private RunBudget? inheritedBudget;
+    private RunBudget? budget;
+    public long? TokensSpent => budget?.Spent;
+    private CancellationTokenSource? active;
+    private readonly object subscriptions = new();
+    private readonly List<Subscription> listeners = [];
+    private readonly SemaphoreSlim eventOrder = new(1);
+
+    public IDisposable Subscribe(Func<Activity, ValueTask> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        var subscription = new Subscription(this, handler);
+        lock (subscriptions) listeners.Add(subscription);
+        return subscription;
+    }
+
+    private sealed class Subscription(Session owner, Func<Activity, ValueTask> handler) : IDisposable
+    {
+        public ValueTask Notify(Activity activity) => handler(activity);
+        public void Dispose() { lock (owner.subscriptions) owner.listeners.Remove(this); }
+    }
+
+    private async Task EmitAsync(Activity activity)
+    {
+        await eventOrder.WaitAsync();
+        try
+        {
+            report?.Invoke(activity);
+            Subscription[] snapshot;
+            lock (subscriptions) snapshot = listeners.ToArray();
+            foreach (var listener in snapshot) await listener.Notify(activity);
+        }
+        finally { eventOrder.Release(); }
+    }
+
+    public QueueMode SteeringMode { get; set; } = QueueMode.OneAtATime;
+    public QueueMode FollowUpMode { get; set; } = QueueMode.OneAtATime;
+    public bool Running { get { lock (lifecycle) return active != null; } }
+    public Task WaitForIdleAsync() { lock (lifecycle) return idle?.Task ?? Task.CompletedTask; }
+    public void Abort() { lock (lifecycle) active?.Cancel(); }
+    public void ClearSteeringQueue() => steering.Clear();
+    public void ClearFollowUpQueue() => followUps.Clear();
+    public IReadOnlyList<User> PeekQueue(bool followUp = false)
+    {
+        var queue = followUp ? followUps : steering;
+        return (followUp ? FollowUpMode : SteeringMode) == QueueMode.All ? queue.ToArray() : queue.Take(1).ToArray();
+    }
+
+    public SessionState Capture()
+    {
+        lock (lifecycle)
+        {
+            if (active != null) throw new InvalidOperationException("Cannot checkpoint an active run.");
+            return Snapshot();
+        }
+    }
+
+    private SessionState Snapshot() =>
+        new(history.ToArray(), workspace.Todos.Snapshot.ToArray(), workspace.Scripts.Snapshot(),
+                workspace.Scripts.SavedOutputs(), steering.ToArray(), followUps.ToArray(), SteeringMode, FollowUpMode);
+
+    public event Action<SessionState>? TurnCommitted;
+
+    public void Restore(SessionState snapshot)
+    {
+        lock (lifecycle)
+        {
+            if (active != null) throw new InvalidOperationException("Cannot replace an active run.");
+            Reset();
+            workspace.Scripts.Restore(snapshot);
+            workspace.Todos.Replace(snapshot.Todos);
+            foreach (var user in snapshot.Steering) steering.Enqueue(user);
+            foreach (var user in snapshot.FollowUps) followUps.Enqueue(user);
+            SteeringMode = snapshot.SteeringMode;
+            FollowUpMode = snapshot.FollowUpMode;
+            Volatile.Write(ref history, snapshot.Messages.Select(message =>
+                message is Assistant answer ? answer with { Calls = Array.AsReadOnly(answer.Calls.ToArray()) }
+                : message).ToArray());
+        }
+    }
+
+    public void Reset()
+    {
+        lock (lifecycle)
+        {
+            if (active != null) throw new InvalidOperationException("This session is busy.");
+            Volatile.Write(ref history, []);
+            steering.Clear();
+            followUps.Clear();
+            cacheIds.Clear();
+            compaction = new(archive);
+            workspace.Reset();
+        }
+    }
+
+    private async Task<Result> Dispatch(ReadCall call, TurnOptions options, CancellationToken token, bool nested = false)
+    {
+        token.ThrowIfCancellationRequested();
+        await EmitAsync(new("tool_execution_start", Call: call));
+        Result result;
+        try
+        {
+            var blocked = !nested && options.CodeMode switch
+            {
+                CodeExposure.Only => call.Name != "codemode",
+                CodeExposure.Off => call.Name is "codemode" or "code",
+                _ => false
+            };
+            if (options.EvaluationOnly || blocked || hooks?.BeforeTool != null && !await hooks.BeforeTool(call, token))
+                result = new(call.Id, false, "Tool disabled by session policy.");
+            else if (call.Name is "subagent_send" or "subagent_inbox")
+                result = team?.Exchange(identity, call) ?? new(call.Id, false, "Messaging disabled.");
+            else if (call.Name == "subagent_wait")
+                result = await WaitAsync(call, token);
+            else if (call.Name is "subagent" or "subagent_start")
+                result = await DelegateAsync(call, options, token);
+            else if (call.Name == "skill" && options.Skills == null &&
+                skills.TryGetValue(call.Resource, out var skill))
+                result = new(call.Id, true, await skill.Load(token));
+            else if (call.Name == "recall")
+                result = OutputDigest.Recall(call, history);
+            else
+            {
+                Dictionary<string, string> extras = [];
+                AddTeamTools(extras, options);
+                if (history.Length > 0) extras["recall"] = OutputDigest.Help;
+                if (skills.Count > 0 && options.Skills == null) extras["skill"] = "Load an enabled skill by name.";
+                result = await workspace.ExecuteAsync(call, token, options.ReadOnly, advisor, report,
+                    (child, ct) => Dispatch(child, options, ct, true), extras, EmitAsync);
+            }
+            if (hooks?.AfterTool != null && result.Success)
+                result = await hooks.AfterTool(call, result, token);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && !token.IsCancellationRequested)
+        {
+            result = new(call.Id, false, "Tool failed: " + ex.GetType().Name);
+        }
+        result = result with { Id = call.Id, Tool = call.Name };
+        await EmitAsync(new("tool_execution_end", Message: result, Call: call));
+        return result;
+    }
+
+    public IReadOnlyList<Message> History => Array.AsReadOnly(Volatile.Read(ref history));
+    public void Steer(string text) => steering.Enqueue(new(text));
+    public void FollowUp(string text) => followUps.Enqueue(new(text));
+
+    public IAsyncEnumerable<string> SendAsync(string prompt, CancellationToken token = default)
+        => RunAsync(prompt, new(), token);
+
+    public IAsyncEnumerable<string> RunAsync(string prompt, TurnOptions options, CancellationToken token = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(prompt);
+        return LoopAsync(prompt, options, token);
+    }
+
+    public IAsyncEnumerable<string> ContinueAsync(TurnOptions options, CancellationToken token = default)
+        => LoopAsync(null, options, token);
+
+    private async IAsyncEnumerable<ModelEvent> StreamWithRecovery(ILanguageModel provider,
+        IReadOnlyList<Message> input, string objective, [EnumeratorCancellation] CancellationToken token)
+    {
+        long previous = long.MaxValue;
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            token.ThrowIfCancellationRequested();
+            var request = hooks?.PrepareRequest == null ? input : await hooks.PrepareRequest(input, token);
+            if (attempt > 0)
+            {
+                var size = Compaction.Estimate(request);
+                if (size >= previous) throw new ContextOverflowException("No smaller safe request available.");
+                await EmitAsync(new("context_retry", size.ToString()));
+            }
+            bool started = false;
+            await using var stream = provider.StreamAsync(request, token).GetAsyncEnumerator(token);
+            while (true)
+            {
+                bool more;
+                try { more = await stream.MoveNextAsync(); }
+                catch (ContextOverflowException) when (attempt == 0 && !started && !token.IsCancellationRequested)
+                {
+                    previous = Compaction.Estimate(request);
+                    input = ContextWindow.Reduce(input, objective);
+                    break;
+                }
+                if (!more) yield break;
+                if (stream.Current is Delta or Request) started = true;
+                yield return stream.Current;
+            }
+        }
+    }
+
+    private async IAsyncEnumerable<string> LoopAsync(string? input, TurnOptions options,
+        [EnumeratorCancellation] CancellationToken token = default)
+    {
+        User? next = input == null ? null : new(input) { Images = options.Images };
+        if (options.MaxSubagents is < 0 or > 8 || options.ReserveTokens < 0 || options.ContextTokenBudget < 256 ||
+            options.ReserveTokens > options.ContextTokenBudget - 256 ||
+            options.KeepRecentTokens is < 1 || options.KeepRecentTokens >= options.ContextTokenBudget - options.ReserveTokens || !Enum.IsDefined(options.Mode) || !Enum.IsDefined(options.CodeMode) ||
+            options.MaxCalls is < 1 or > 1024 || options.MaxTurns is < 1 or > 1024)
+            throw new ArgumentException("Invalid mode or budget.");
+        options = options with { ReadOnly = options.ReadOnly || options.Mode is ActionMode.Ask or ActionMode.Plan
+            || workspace.Isolation.Scope == SandboxScope.ReadOnly };
+        options = options with { SubagentModels = options.SubagentModels?.ToArray() };
+        options = options with { SubagentRoles = options.SubagentRoles?.ToDictionary() };
+        if (options.SubagentDepth is < 1 or > 4 || options.SubagentTimeoutSeconds is < 1 or > 3600 ||
+            options.SubagentRoles is { Count: > 16 } || options.SubagentRoles?.Any(pair =>
+                pair.Key is "worker" or "explore" or "review" || pair.Key.Length is < 1 or > 40 ||
+                !pair.Key.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') ||
+                string.IsNullOrWhiteSpace(pair.Value) || pair.Value.Length > 4000) == true)
+            throw new ArgumentException("Invalid delegation policy.");
+        if (options.SharedTokenBudget is <= 0 || options.SubagentModels?.Any(m =>
+            string.IsNullOrWhiteSpace(m) || !models.Contains(m)) == true)
+            throw new ArgumentException("Invalid token budget or subagent model.");
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        lock (lifecycle)
+        {
+            if (active != null) throw new InvalidOperationException("This session is busy.");
+            delegated = 0;
+            if (!options.IsDelegate)
+                team = options.AllowSubagentMessages && options.MaxSubagents > 0 ? new() : null;
+            budget = inheritedBudget ?? (options.SharedTokenBudget is long limit ? new(limit) : null);
+            active = stop;
+            idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+        token = stop.Token;
+
+        bool finished = false;
+        var pending = new List<Message>();
+        async Task AddAsync(Message message)
+        {
+            await EmitAsync(new("message_start", Message: message));
+            pending.Add(message);
+            await EmitAsync(new("message_end", Message: message));
+        }
+
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            if (input == null && history.LastOrDefault() is not Result)
+                throw new InvalidOperationException("Continuation requires completed tool results.");
+            var prompt = input ?? history.OfType<User>().Last().Text;
+            await EmitAsync(new("agent_start"));
+            var (name, profile) = await models.SelectAsync(options.Model, prompt, advisor, token);
+            if (budget != null) profile = profile with { Provider = budget.Track(profile.Provider) };
+            options = options with { Model = name };
+            await EmitAsync(new("model", name));
+            bool compact = (options.ExtractContext || options.SummarizeOverflow) && !options.EvaluationOnly;
+            var context = compact ? history : await Turn.ContextAsync(history, options, advisor, token);
+            var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, advisor, profile, token);
+            await EmitAsync(new("mode", options.Mode.ToString()));
+            if (!cacheIds.TryGetValue(name, out var cacheId))
+                cacheIds[name] = cacheId = Guid.NewGuid().ToString("N");
+            guidance = guidance with { CacheId = cacheId };
+            var iterations = 0;
+            if (!options.EvaluationOnly && (compact || context.FirstOrDefault() is Instructions) && guidance.Tools != null &&
+                options.CodeMode != CodeExposure.Only)
+            {
+                var withRecall = new Dictionary<string, string>(guidance.Tools)
+                    { ["recall"] = OutputDigest.Help };
+                guidance = guidance with { Tools = withRecall };
+                if (!compact) await EmitAsync(new("context_compacted", history.Length.ToString()));
+            }
+            var ids = new HashSet<string>();
+
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                if (++iterations > options.MaxTurns) throw new InvalidDataException("Turn limit exceeded.");
+                await EmitAsync(new("turn_start"));
+                if (next != null)
+                {
+                    await AddAsync(next);
+                    if (iterations > 1 && FollowUpMode == QueueMode.All)
+                        while (followUps.TryDequeue(out var follow)) await AddAsync(follow);
+                }
+                while (steering.TryDequeue(out var update))
+                {
+                    await AddAsync(update);
+                    if (SteeringMode == QueueMode.OneAtATime) break;
+                }
+
+                if (compact)
+                {
+                    prompt = pending.OfType<User>().LastOrDefault()?.Text ?? prompt;
+                    var overhead = Compaction.Estimate(pending) + Compaction.Estimate([guidance]);
+                    var available = (int)Math.Max(256L, options.ContextTokenBudget - options.ReserveTokens - overhead);
+                    context = await compaction.ProjectAsync(history, prompt, options with { ContextTokenBudget = available }, advisor as IContextSelector,
+                        profile.Provider, u => EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(u), ModelKey: name, Measured: u)), token);
+                    if (!ReferenceEquals(context, history))
+                        await EmitAsync(new("context_compacted", history.Length.ToString()));
+                }
+                var text = new StringBuilder();
+                List<ReadCall> calls = [];
+                await EmitAsync(new("message_start", Message: new Assistant("", [])));
+                var todos = workspace.Todos.Snapshot;
+                var instructions = todos.Count == 0 ? guidance : guidance with
+                    { Text = guidance.Text + "\nSession tasks: " + System.Text.Json.JsonSerializer.Serialize(todos) };
+                IReadOnlyList<Message> requestContext = [instructions, .. context, .. pending];
+                await foreach (var item in StreamWithRecovery(profile.Provider, requestContext, prompt, token))
+                {
+                    token.ThrowIfCancellationRequested();
+                    switch (item)
+                    {
+                        case Usage usage:
+                            await EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(usage), ModelKey: name, Measured: usage));
+                            break;
+                        case Delta delta:
+                            text.Append(delta.Text);
+                            await EmitAsync(new("message_update", delta.Text));
+                            yield return delta.Text;
+                            break;
+                        case Request request when request.Call != null:
+                            if (string.IsNullOrWhiteSpace(request.Call.Id) ||
+                                !ids.Add(request.Call.Id) || ids.Count > options.MaxCalls)
+                                throw new InvalidDataException("Invalid call ID or tool limit exceeded.");
+                            calls.Add(request.Call);
+                            break;
+                        default:
+                            throw new InvalidDataException("Unexpected model event.");
+                    }
+                }
+
+                token.ThrowIfCancellationRequested();
+                var answer = new Assistant(text.ToString(), calls.AsReadOnly());
+                pending.Add(answer);
+                await EmitAsync(new("message_end", Message: answer));
+                var toolResults = new List<Result>(calls.Count);
+                async Task AddResultAsync(Result result)
+                {
+                    toolResults.Add(result);
+                    await AddAsync(result);
+                }
+
+                if (options.ParallelReads && calls.Count > 1 && (calls.All(workspace.CanRunInParallel) ||
+                    !options.AllowSubagentWrites && calls.All(c => c.Name == "subagent")))
+                {
+                    var results = await Task.WhenAll(calls.Select(call => Dispatch(call, options, token)));
+                    foreach (var result in results) await AddResultAsync(result);
+                }
+                else
+                {
+                    foreach (var call in calls) await AddResultAsync(await Dispatch(call, options, token));
+                }
+                token.ThrowIfCancellationRequested();
+                Volatile.Write(ref history, (Message[])[.. history, .. pending]);
+                context = [.. context, .. pending];
+                pending.Clear();
+                TurnCommitted?.Invoke(Snapshot());
+                var decision = hooks?.FinishTurn == null ? TurnDecision.Default :
+                    await hooks.FinishTurn(History, token);
+                await EmitAsync(new("turn_end", Message: answer, ToolResults: toolResults.AsReadOnly()));
+                if (decision == TurnDecision.End) { finished = true; yield break; }
+                next = null;
+                if (calls.Count > 0 || !steering.IsEmpty) continue;
+                if (!followUps.TryDequeue(out next))
+                {
+                    if (decision == TurnDecision.Continue) continue;
+                    finished = true;
+                    yield break;
+                }
+            }
+        }
+        finally
+        {
+            try
+            {
+                await DrainAsync(finished, stop);
+                if (budget != null) await EmitAsync(new("tokens_spent", budget.Spent.ToString()));
+                var status = token.IsCancellationRequested ? "cancelled" : finished ? "complete" : "interrupted";
+                await EmitAsync(new("agent_end", status));
+                if (finished) token.ThrowIfCancellationRequested();
+            }
+            finally
+            {
+                lock (lifecycle)
+                {
+                    reports.Clear();
+                    team = null;
+                    active = null;
+                    idle!.TrySetResult();
+                }
+            }
+        }
+    }
+}

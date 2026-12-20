@@ -1,0 +1,188 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+
+namespace Kelpie;
+
+public enum SandboxScope { ReadOnly, Workspace, FullAccess }
+public enum ActionMode { Build, Ask, Plan, Goal }
+public enum CodeExposure { On, Only, Off }
+
+public sealed class Sandbox
+{
+    public WorkerTrees? Trees { get; init; }
+    public SandboxScope Scope { get; }
+    public string? Root { get; }
+    public Sandbox(SandboxScope scope = SandboxScope.Workspace, string? root = null,
+        bool allowHostAccess = false)
+    {
+        if (!Enum.IsDefined(scope) || scope == SandboxScope.FullAccess && !allowHostAccess)
+            throw new ArgumentException("Host access requires explicit authorization.");
+        Scope = scope;
+        if (root == null) return;
+        Root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        if (!Directory.Exists(Root) || Path.GetPathRoot(Root) == Root)
+            throw new ArgumentException("Expected a dedicated workspace directory.");
+        for (DirectoryInfo? current = new(Root); current != null; current = current.Parent)
+            if (current.LinkTarget != null)
+                throw new ArgumentException("Workspace paths must not contain symbolic links.");
+    }
+
+    public static readonly string[] Files = ["read", "ls", "find", "grep", "write", "edit", "bash"];
+    public static bool Changes(string name) => name is "bash" or "write" or "edit";
+
+    public ReadGrant? Bind(ReadCall call, bool readOnly)
+    {
+        readOnly |= Scope == SandboxScope.ReadOnly;
+        if (Root == null || !Files.Contains(call.Name) || readOnly && Changes(call.Name)) return null;
+        string path = ".", text = "", replacement = "";
+        int offset = 1, count = 2000, timeout = 30;
+        try
+        {
+            if (call.Resource.StartsWith('{'))
+            {
+                using var doc = JsonDocument.Parse(call.Resource);
+                var args = doc.RootElement;
+                string Field(string key, string fallback = "") =>
+                    args.TryGetProperty(key, out var value) ? value.GetString() ?? fallback : fallback;
+                path = Field("path", ".");
+                text = Field(call.Name switch
+                {
+                    "bash" => "command", "edit" => "oldText", "write" => "content", _ => "pattern"
+                });
+                replacement = Field("newText");
+                if (args.TryGetProperty("offset", out var start)) offset = start.GetInt32();
+                if (args.TryGetProperty("limit", out var limit)) count = limit.GetInt32();
+                if (args.TryGetProperty("timeout", out var duration)) timeout = duration.GetInt32();
+                if (call.Name == "write" && !args.TryGetProperty("content", out _) ||
+                    call.Name == "edit" && !args.TryGetProperty("newText", out _)) return null;
+            }
+            else if (call.Name == "bash") text = call.Resource;
+            else if (call.Name is "ls" or "read") path = call.Resource;
+            else return null;
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException) { return null; }
+        if (string.IsNullOrWhiteSpace(path) || path.StartsWith('/') || path.Contains('\0') ||
+            path.Split('/').Any(part => part is ".." or ".git" or ".ssh" or ".env" or ".kelpie") ||
+            offset < 1 || count < 1 || count > 10000 || timeout is < 1 or > 300 ||
+            call.Name is "bash" or "edit" or "grep" or "find" && string.IsNullOrWhiteSpace(text)) return null;
+
+        return new(token => Run(call.Name, "./" + path, text, replacement, offset, count, timeout, token),
+            RequiresApproval: Changes(call.Name), Mutates: Changes(call.Name));
+    }
+
+    private async Task<string> Run(string name, string path, string text, string replacement,
+        int offset, int count, int timeout, CancellationToken token)
+    {
+        if (WindowsFiles.Enabled && name != "bash")
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+            limit.CancelAfter(TimeSpan.FromSeconds(timeout));
+            return await WindowsFiles.Run(Root!, name, path, text, replacement, offset, count, limit.Token);
+        }
+        string[] command = name switch
+        {
+            "read" => ["/usr/bin/sed", "-n", $"{offset},{(long)offset + count - 1}p", path],
+            "ls" => ["/usr/bin/ls", "-A", path],
+            "find" => ["/usr/bin/find", path, "-name", text, "-print"],
+            "grep" => ["/usr/bin/grep", "-rnE", "-e", text, path],
+            "write" => ["/bin/bash", "-c", "set -e; mkdir -p -- \"$(dirname -- \"$1\")\"; cat > \"$1\"", "write", path],
+            "edit" => ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--edit", path],
+            "bash" => ["/bin/bash", "--noprofile", "--norc", "-c", text],
+            _ => throw new IOException()
+        };
+        bool confined = Scope != SandboxScope.FullAccess || name != "bash";
+        using var container = confined && ContainerRunner.Enabled ? new ContainerRunner() : null;
+        if (!confined && OperatingSystem.IsWindows())
+            command[0] = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe");
+        var start = new ProcessStartInfo(confined ? "/usr/bin/bwrap" : command[0])
+        {
+            RedirectStandardInput = true, RedirectStandardOutput = true,
+            RedirectStandardError = true, UseShellExecute = false, WorkingDirectory = Root!
+        };
+        if (container == null)
+        {
+            start.Environment.Clear();
+            if (OperatingSystem.IsWindows()) start.Environment["SystemRoot"] = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            start.Environment["PATH"] = "/usr/bin:/bin";
+            start.Environment["LANG"] = "C.UTF-8";
+            start.Environment["HOME"] = "/tmp";
+        }
+        void Add(params string[] args) { foreach (var arg in args) start.ArgumentList.Add(arg); }
+        if (container != null)
+        {
+            if (name == "edit") command[0] = "dotnet";
+            await container.ConfigureAsync(start, token, Root, Changes(name) && Scope != SandboxScope.ReadOnly, timeout, command);
+        }
+        else if (confined && MacRunner.Enabled)
+            MacRunner.Configure(start, Root, Changes(name) && Scope != SandboxScope.ReadOnly, command);
+        else if (confined)
+        {
+            Add("--die-with-parent", "--new-session", "--unshare-all", "--cap-drop", "ALL",
+                "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
+                "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
+                "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+                Changes(name) && Scope != SandboxScope.ReadOnly ? "--bind" : "--ro-bind",
+                Root!, "/workspace", "--chdir", "/workspace");
+            foreach (string item in new[] { ".git", ".env", ".ssh", ".kelpie" })
+            {
+                var target = Path.Combine(Root!, item);
+                if (new FileInfo(target).LinkTarget != null) throw new IOException("Protected link.");
+                if (Directory.Exists(target)) Add("--tmpfs", "/workspace/" + item, "--remount-ro", "/workspace/" + item);
+                else if (File.Exists(target)) Add("--ro-bind", "/dev/null", "/workspace/" + item);
+            }
+            if (name == "edit")
+            {
+                var runtime = new DirectoryInfo(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory());
+                var dotnet = runtime.Parent!.Parent!.Parent!.FullName;
+                Add("--ro-bind", Path.Combine(dotnet, "dotnet"), "/dotnet/dotnet",
+                    "--ro-bind", Path.Combine(dotnet, "host"), "/dotnet/host",
+                    "--ro-bind", runtime.FullName, "/dotnet/shared/Microsoft.NETCore.App/" + runtime.Name,
+                    "--ro-bind", Path.Combine(AppContext.BaseDirectory, "ScriptWorker"), "/worker");
+                start.Environment["DOTNET_EnableDiagnostics"] = "0";
+            }
+            Add("--");
+            Add(command);
+        }
+        else Add(command[1..]);
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(timeout));
+        using var process = Process.Start(start) ?? throw new IOException();
+        using var registration = deadline.Token.Register(() =>
+        {
+            try { if (!process.HasExited) process.Kill(true); }
+            catch (InvalidOperationException) { }
+        });
+        static async Task<string> Drain(StreamReader stream)
+        {
+            var buffer = new char[4096];
+            var output = new StringBuilder();
+            int n;
+            while ((n = await stream.ReadAsync(buffer)) > 0)
+                output.Append(buffer, 0, Math.Min(n, 1048577 - output.Length));
+            return output.ToString();
+        }
+        var stdout = Drain(process.StandardOutput);
+        var stderr = Drain(process.StandardError);
+        try
+        {
+            if (name == "edit") await process.StandardInput.WriteAsync(
+                JsonSerializer.Serialize(new[] { text, replacement }).AsMemory(), deadline.Token);
+            if (name == "write") await process.StandardInput.WriteAsync(text.AsMemory(), deadline.Token);
+            process.StandardInput.Close();
+            await process.WaitForExitAsync(deadline.Token);
+            var output = await stdout.WaitAsync(deadline.Token);
+            var diagnostics = await stderr.WaitAsync(deadline.Token);
+            if (name == "bash") output += diagnostics;
+            deadline.Token.ThrowIfCancellationRequested();
+            bool truncated = output.Length > 1048576;
+            if (truncated) output = output[..524288] + "\n...\n" + output[^524288..];
+            if (name == "bash") return JsonSerializer.Serialize(new { output, truncated, exit_code = process.ExitCode });
+            if (process.ExitCode != 0 && !(name == "grep" && process.ExitCode == 1)) throw new IOException();
+            return Changes(name) ? "Updated " + path : output;
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested) { throw new IOException("Timed out."); }
+        finally { if (!process.HasExited) process.Kill(true); }
+    }
+}

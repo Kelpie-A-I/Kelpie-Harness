@@ -1,0 +1,89 @@
+# C# Code Mode
+
+Kelpie implements the Pi Code Mode workflow in C# using the compiler supplied
+by the .NET 10 SDK. The API accepts a `codemode` function with one string
+argument named `code`. Supply an async method body without Markdown fences.
+Code Mode uses no Node.js, QuickJS, Microsoft Agent Framework or
+Microsoft.Extensions.AI packages.
+
+## Example
+
+```csharp
+// @options: {"max_output_tokens": 1000, "timeout_ms": 30000}
+var files = await Tools.Find("*.cs");
+var sources = await Task.WhenAll(files.Take(16).Select(Tools.Read));
+var matches = sources.Count(source => source.Contains("TODO"));
+Store("matchCount", matches);
+Text(new { inspected = sources.Length });
+return matches;
+```
+
+The host must configure a workspace for file tools. Without one, a script
+can still use the authorized catalog.
+
+```csharp
+var note = await Tools.Read("note");
+return new { note, previous = Load<int>("matchCount") };
+```
+
+## Available operations
+
+| API | Behavior |
+| --- | --- |
+| `Text(value)`, `Console.WriteLine(value)`, `return value;` | Append text or JSON in order |
+| `Image(dataUrl)` | Validate a base64 PNG, JPEG, GIF or WebP and emit an image URL as JSON |
+| `Exit()` | End successfully |
+| `Store(key, value)`, `Load<T>(key)`, `Delete(key)` | Session-scoped JSON state committed only on success |
+| `AllTools`, `SearchTools(query, limit)`, `DescribeTool(name)`, `DescribeNamespace(name)` | Inspect the permitted catalog |
+| `Tools.Read(keyOrPath)`, `Tools.Find(pattern, path)`, `Tools.Grep(pattern, path)`, `Tools.Ls(path)` | Read or discover resources |
+| `Tools.Write(path, content)`, `Tools.Edit(path, oldText, newText)`, `Tools.Bash(command, timeout)` | Request workspace operations subject to approval and scope |
+| `Tools.Todo(new { action = "list" })`, `Tools.AskUser(question)` | Access session tasks or wait for clarification |
+| `Tools.Call(name, args)` | Call a named operation and return a JsonElement |
+| `Models.All`, `Models.Classify(model, context)`, `Models.GenerateImages(model, context)` | Use explicitly registered SDK model callbacks with at most four concurrent calls |
+
+For example, `await Tools.Call("mcp__read_guide")` invokes the fixed
+`mcp/read-guide` binding in the example configuration. Unavailable or denied
+operations throw inside the script. Await every task whose result matters.
+Only script output and errors enter the next model request. Tool events remain
+visible to the trusted client. Calls completed before a failure are not undone.
+
+## Execution boundary
+
+Build and publish with the .NET 10 SDK. The publish output must include the
+ScriptWorker directory. See [platform setup](platforms.md) for Docker.
+For the native Linux runner, install bubblewrap and util-linux and enable
+unprivileged user namespaces. The host starts the worker with an empty inherited
+environment, isolated network and process namespaces, read-only runtime mounts
+and 16 MiB of scratch space. The workspace is not mounted into the script
+process, even under FullAccess. Only the broker can call authorized tools.
+If containment cannot start the call fails. There is no direct execution fallback.
+
+The default wall deadline is 60 seconds. A script may request up to 120 seconds.
+Limits include a 512 MiB managed GC heap, 8 GiB address space, 120 CPU seconds,
+128 nested calls, 256 Ki characters per stored value and 1 Mi characters per
+store. These are process and protocol limits, not a machine-wide resource quota.
+The output budget estimates four characters per token. The default is 10,000
+tokens. Oversized results retain the head and tail with a session key for
+`Tools.Read`. An output over the worker's hard limit fails. Store and output
+state travel with trusted session snapshots and independent forks.
+
+## Sandbox scopes
+
+Set `KELPIE_WORKSPACE` to an absolute dedicated project directory.
+Use a real path without symlinks. Keep parent directories under trusted host control. Keep host
+binaries, bindings, API credentials and model caches outside that directory.
+A workspace is a shared trust boundary. Do not mount untrusted host sockets,
+hard links to private data, secrets or additional filesystems inside it.
+
+- **ReadOnly** excludes mutations and Bash for both direct and nested calls.
+- **Workspace** mounts the project into Linux tool workers, isolates networking
+  and masks existing top-level .git, .env, .ssh and .kelpie entries. Native reads
+  use read-only mounts. A workspace shell can write project files.
+- **FullAccess** additionally permits Bash on the host as the service user.
+  It requires the host opt-in `KELPIE_ALLOW_HOST=1`, a configured workspace
+  and an explicit session scope. Enable it only for trusted workloads. Shell
+  commands in this mode can reach data outside the project and use the network.
+
+Permission prompts are separate. Selecting the FullAccess approval policy never
+changes the sandbox. Ask and Plan enforce read-only behavior at dispatch.
+External services and MCP callbacks remain responsible for their own isolation.
