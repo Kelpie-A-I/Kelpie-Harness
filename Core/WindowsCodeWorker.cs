@@ -98,10 +98,22 @@ internal sealed class WindowsCodeWorker : IDisposable
         var caps = Marshal.AllocHGlobal(Marshal.SizeOf<Capabilities>());
         var handles = Marshal.AllocHGlobal(IntPtr.Size * 3);
         var policy = Marshal.AllocHGlobal(sizeof(uint));
-        var env = Marshal.StringToHGlobalUni(
-            $"DOTNET_EnableDiagnostics=0\0DOTNET_GCHeapHardLimit=20000000\0DOTNET_PROCESSOR_COUNT=2\0" +
-            $"DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1\0SystemRoot={Environment.GetFolderPath(Environment.SpecialFolder.Windows)}\0" +
-            $"TEMP={scratch}\0TMP={scratch}\0");
+        string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        var environment = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["APPDATA"] = home,
+            ["DOTNET_EnableDiagnostics"] = "0",
+            ["DOTNET_GCHeapHardLimit"] = "20000000",
+            ["DOTNET_PROCESSOR_COUNT"] = "2",
+            ["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = "1",
+            ["LOCALAPPDATA"] = home,
+            ["SystemRoot"] = windows,
+            ["TEMP"] = scratch,
+            ["TMP"] = scratch,
+            ["USERPROFILE"] = home,
+            ["WINDIR"] = windows
+        };
+        var env = Marshal.StringToHGlobalUni(string.Join("\0", environment.Select(pair => pair.Key + "=" + pair.Value)) + "\0");
         bool initialized = false;
         try
         {
@@ -179,9 +191,12 @@ internal sealed class WindowsCodeWorker : IDisposable
         if (created) DeleteAppContainerProfile(profile);
     }
 
-    private static void Check(bool success)
+    private static void Check(bool success, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(success))] string operation = "")
     {
-        if (!success) throw new Win32Exception(Marshal.GetLastPInvokeError());
+        if (success) return;
+        int error = Marshal.GetLastPInvokeError();
+        string name = operation.Split('(')[0];
+        throw new IOException($"{name} failed with Windows error {error}.", new Win32Exception(error));
     }
 
     [StructLayout(LayoutKind.Sequential)]
