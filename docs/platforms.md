@@ -47,19 +47,29 @@ the call fails without launching an unrestricted worker.
 
 The `shell` tool accepts `{command, timeout?}`. On Linux and macOS it runs
 Bash. On Windows in workspace scope, the first writable tool catalog probes
-PowerShell 7, Windows PowerShell and Bash inside AppContainer. Results are
+PowerShell 7, Windows PowerShell and Bash inside AppContainer. If none works,
+`shell` tries Command Prompt (`cmd.exe`) and stays unavailable if that probe
+also fails. No probe failure grants host execution. Results are
 cached for the host process. Restart after changing installations or settings.
 The catalog describes the default shell and exposes working interpreters
 individually through `powershell` and `bash`. Read-only turns hide and reject
 all three tools. FullAccess keeps the existing host Git Bash policy for
 `shell` and `bash`.
 
-Set `KELPIE_BASH_PATH` to an absolute local executable to pin a native Bash.
+Set `KELPIE_BASH_PATH` to an absolute local path to `bash.exe` to pin a native Bash.
 Otherwise discovery checks Git for Windows installations and the host PATH.
 Use trusted shell installation directories. A successful probe checks basic
 execution. External SDKs, installed modules and build tools may be absent.
 
-Each native shell runs on a disposable snapshot. The broker skips protected
+Git Bash can fail during MSYS initialization inside AppContainer. In that
+case the confined catalog omits that installation. Use the detected Windows
+shell or explicitly configure WSL 2 for Linux Bash.
+
+Workspace shells use a standard AppContainer without network capabilities.
+Unlike the low-privilege Code Mode worker, they can read resources granted
+to All Application Packages. Keep sensitive files private in Windows ACLs.
+
+Each confined native shell runs on a disposable snapshot. The broker skips protected
 names and reparse points, rejects hard-linked files and bounds the copy to
 10,000 entries and 256 MiB. Changes disappear after the command. Use
 `write` or `edit` for persistent updates. A job limits the process tree to
