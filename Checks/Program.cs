@@ -34,6 +34,8 @@ static void Check(bool condition, string description)
     Console.WriteLine($"PASS {description}");
 }
 
+if (args is ["--native"]) { await Native.Run(Check); return; }
+
 var call = new ReadCall("1", "read", "note");
 int reads = 0, questions = 0, decisions = 0;
 var grants = new Dictionary<string, ReadGrant>

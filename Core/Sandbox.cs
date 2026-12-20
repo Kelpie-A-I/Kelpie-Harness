@@ -108,6 +108,8 @@ public sealed class Sandbox
             if (name == "edit") command[0] = "dotnet";
             await container.ConfigureAsync(start, token, Root, Changes(name) && Scope != SandboxScope.ReadOnly, timeout, command);
         }
+        else if (confined && MacRunner.Enabled)
+            MacRunner.Configure(start, Root, Changes(name) && Scope != SandboxScope.ReadOnly, command);
         else if (confined)
         {
             Add("--die-with-parent", "--new-session", "--unshare-all", "--cap-drop", "ALL",

@@ -5,7 +5,7 @@ namespace Kelpie;
 internal sealed class ContainerRunner : IDisposable
 {
     private const string Image = "mcr.microsoft.com/dotnet/runtime@sha256:3060a8127b75c80630db14cd7387cab7edab7dd8f51468baf37e03f7aceda7f8";
-    internal static bool Enabled => !OperatingSystem.IsLinux() ||
+    internal static bool Enabled => (!OperatingSystem.IsLinux() && !MacRunner.Enabled) ||
         Environment.GetEnvironmentVariable("KELPIE_RUNNER") == "docker";
     private readonly string name = "kelpie-" + Guid.NewGuid().ToString("N");
     private string? mask;
