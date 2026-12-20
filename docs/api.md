@@ -175,7 +175,7 @@ Use the following options for conventional compaction with the active language m
 
 With extraction off, this authorizes an additional inference over older
 complete turns when estimated history exceeds the budget. The harness keeps
-user messages and at least six recent messages. It updates earlier notes
+user messages and, by default, at least six recent messages. It updates earlier notes
 with newly eligible turns, including tool inputs and results, using selected
 lines for repetitive logs. Inputs are bounded to roughly 32,000 characters
 of new material per update. Oversized turns can remain uncompressed.
@@ -200,7 +200,7 @@ triggers compaction and does not guarantee a hard limit. New input, system
 instructions, image token costs and tool schemas can change actual usage.
 With both options off the original turn-window policy applies.
 
-The first message, last six messages, incomplete batches, user text, assistant
+The first message, protected suffix (six messages by default), incomplete batches, user text, assistant
 prose and results shorter than 1,500 characters are protected. Each eligible
 operation gets two yes/no questions, about the call and its full output.
 Batches contain up to 16 operations with 240-character input and 600-character
@@ -263,3 +263,27 @@ the harness can retry inference once with shorter assistant and tool text.
 The prepared request must shrink. The harness preserves canonical messages,
 user instructions and call arguments. It emits `context_retry` with the new
 estimate. Further overflow returns HTTP 422. A retry can incur provider charges.
+
+### Returning from a branch
+
+After finishing a turn on an idle fork, post to
+`/sessions/{branchId}/return` with an explicit model from the fork's catalog.
+The optional focus can contain up to 2,000 characters.
+
+```json
+{"model":"local","focus":"Capture changed paths, failed tests and unresolved decisions."}
+```
+
+The response contains the new session ID and its parent ID. Continue on the
+new ID with a fresh prompt. The parent and branch histories stay unchanged.
+The new session takes the parent's current snapshot and appends an assistant
+note labeled with the source branch ID. Only text records after the fork
+point go to the summarizer, including tool arguments and results. Source
+message indices refer to the original branch. No branch permissions, TODOs
+or script state are imported. Workspace files remain shared across forks.
+
+Large branches can require several model requests. Each contains up to 16,000
+characters of records plus instructions and prior notes. The operation
+has a 90-second deadline and no executable tools. Model usage is reported on
+the source branch. Busy, reset, unbranched or unfinished conversations can
+return 409. A failed summary does not create a session.

@@ -2,6 +2,7 @@ using System.Net;
 using System.Runtime.CompilerServices;
 using Kelpie;
 using Kelpie.Providers;
+using Kelpie.Runtime;
 
 internal static class WindowChecks
 {
@@ -55,6 +56,39 @@ internal static class WindowChecks
         check(model.Inputs.Count == 2 && model.Inputs[0].OfType<User>().Single().Text.Contains("second result")
             && !model.Inputs[1].OfType<Result>().Any() && model.Inputs[1].OfType<Assistant>().Any(a => a.Text == "recent"),
             "Reserved tokens trigger an adaptive cut without splitting a parallel batch");
+
+        var catalog = new ModelCatalog("test", new Dictionary<string, ModelProfile> { ["test"] = new(model, true) });
+        var parent = new Conversation("project", catalog, new Dictionary<string, ReadGrant>());
+        await parent.RunAsync("original parent context", new());
+        var branch = parent.Fork();
+        await branch.RunAsync("branch evidence " + new string('z', 17000) + " end of evidence", new());
+        await branch.UpdateTodoAsync("""{"action":"add","text":"private branch todo"}""", default);
+        await parent.RunAsync("concurrent parent progress", new());
+        model.Inputs.Clear();
+        var returned = await branch.ReturnAsync("test", "verification");
+        check(model.Inputs.Count == 2 &&
+            model.Inputs.All(input => input[0] is Instructions { Tools.Count: 0 } &&
+                input[1] is User u && !u.Text.Contains("original parent context")) &&
+            model.Inputs[0].OfType<User>().Single().Text.Contains("branch evidence") &&
+            model.Inputs[1].OfType<User>().Single().Text.Contains("end of evidence") &&
+            model.Inputs[1].OfType<User>().Single().Text.Contains("summary"),
+            "Branch summary covers only divergent records and passes earlier notes to later chunks");
+        check(returned.ParentId == parent.Id && returned.Agent.History.Count == 5 &&
+            returned.Agent.History[2] is User("concurrent parent progress") &&
+            returned.Agent.History.Last() is Assistant handoff && handoff.Text.Contains(branch.Id.ToString()) &&
+            parent.Agent.History.Count == 4 && branch.Agent.History.Count == 4 &&
+            returned.Permissions.Todos.Snapshot.Count == 0 && branch.Permissions.Todos.Snapshot.Count == 1,
+            "Returning creates a fresh session without modifying either source or importing branch tools");
+        parent.Agent.Reset();
+        try
+        {
+            await branch.ReturnAsync("test");
+            throw new Exception("Expected stale lineage rejection.");
+        }
+        catch (InvalidOperationException)
+        {
+            check(model.Inputs.Count == 2, "A reset parent invalidates branch return before inference");
+        }
     }
 
     private sealed class Recorder : ILanguageModel

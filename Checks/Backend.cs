@@ -67,6 +67,20 @@ internal static class Backend
             throw new InvalidOperationException($"Missing approved tool result. Approved {approved}, answer length {answer.Length}.");
         Console.WriteLine("PASS Authenticated session, streamed approval and history");
 
+        var branch = await Post<Created>($"{id}/fork", new { });
+        await Post<string>(branch.Id.ToString(), new
+        {
+            kind = "send", text = "Record this decision: use amber paint. Reply with just the paint color.",
+            options = new { model = "local", codeMode = "Off", maxTurns = 2 }
+        });
+        var resumed = await Post<Created>($"{branch.Id}/return", new { model = "local", focus = "Paint color" });
+        using var result = await client.GetFromJsonAsync<JsonDocument>(resumed.Id.ToString(), token);
+        if (result!.RootElement.GetProperty("parentId").GetGuid() != session.Id ||
+            !result.RootElement.GetProperty("history").ToString().Contains(branch.Id.ToString()) ||
+            await client.GetStringAsync(id, token) != history)
+            throw new InvalidOperationException("Invalid return session or parent changed.");
+        Console.WriteLine("PASS Authenticated branch return and parent isolation");
+
         foreach (var expected in new[] { false, true })
         {
             var goal = await Post<Accepted>("goals", new

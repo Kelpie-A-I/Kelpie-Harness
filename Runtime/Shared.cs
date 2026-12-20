@@ -6,7 +6,7 @@ namespace Kelpie.Runtime;
 public sealed record Interaction(Guid Id, string Kind, string Text, string? Tool = null);
 public sealed record Event(long Sequence, Activity? Activity, Interaction? Interaction);
 
-public sealed class Conversation
+public sealed partial class Conversation
 {
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource<string>> waiting = new();
     private readonly SemaphoreSlim interactionLock = new(1);
@@ -30,6 +30,7 @@ public sealed class Conversation
         IReadOnlyDictionary<string, Skill>? skills = null, Sandbox? sandbox = null,
         IReadOnlyList<ScriptModel>? scriptModels = null, ToolArchive? archive = null)
     {
+        branchModels = models;
         var granted = new Dictionary<string, ReadGrant>(grants, StringComparer.Ordinal);
         var catalog = skills?.ToDictionary();
         var configuredModels = scriptModels?.ToArray();
@@ -49,7 +50,9 @@ public sealed class Conversation
         {
             if (current != null || !waiting.IsEmpty) throw new InvalidOperationException("Session is active.");
             var copy = createBranch();
-            copy.Agent.Restore(Agent.Capture());
+            var snapshot = Agent.Capture();
+            copy.Agent.Restore(snapshot);
+            copy.origin = new(this, Agent.ArchiveId, copy.Agent.ArchiveId, snapshot.Messages.Length);
             copy.Mode = Mode;
             copy.interrupted = interrupted;
             copy.Notify("fork", Id.ToString());

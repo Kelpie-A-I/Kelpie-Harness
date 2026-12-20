@@ -11,6 +11,7 @@ internal static class SessionApi
     public sealed record Goal(string Project, string Objective, Probe[] Checks, TurnOptions? Options = null,
         ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace, int MaxAttempts = 1, string? DecisionModel = null);
     public sealed record Start(string Project, ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace, string? DecisionModel = null);
+    public sealed record BranchReturn(string Model, string? Focus = null);
     public sealed record Command(string Kind, string Text = "", Guid? Interaction = null, TurnOptions? Options = null);
 
     public static void MapSessions(this WebApplication app)
@@ -44,7 +45,7 @@ internal static class SessionApi
             if (!state.TryGet(id, out var session)) return Results.NotFound();
             return Results.Ok(new { session.Id, session.Project, session.Agent.History, session.Mode,
                 session.Busy, session.Approval, sandbox = session.Permissions.Isolation.Scope,
-                archiveId = session.Agent.ArchiveId, todos = session.Permissions.Todos.Snapshot });
+                session.ParentId, archiveId = session.Agent.ArchiveId, todos = session.Permissions.Todos.Snapshot });
         });
 
         api.MapPost("/{id:guid}/fork", (Guid id, Shared state) =>
@@ -52,6 +53,21 @@ internal static class SessionApi
             if (!state.TryGet(id, out var session)) return Results.NotFound();
             try { return Results.Ok(new { state.Open(session.Fork()).Id }); }
             catch (InvalidOperationException) { return Results.Conflict(); }
+        });
+
+        api.MapPost("/{id:guid}/return", async (Guid id, BranchReturn request, Shared state, CancellationToken token) =>
+        {
+            if (!state.TryGet(id, out var session)) return Results.NotFound();
+            if (string.IsNullOrWhiteSpace(request.Model) || request.Focus?.Length > 2000) return Results.BadRequest();
+            try
+            {
+                var resumed = await session.ReturnAsync(request.Model, request.Focus, token);
+                return Results.Ok(new { state.Open(resumed).Id, resumed.ParentId });
+            }
+            catch (InvalidOperationException) { return Results.Conflict(); }
+            catch (OperationCanceledException) { return Results.StatusCode(token.IsCancellationRequested ? 499 : 504); }
+            catch (Exception e) when (e is IOException or HttpRequestException or InvalidDataException or JsonException)
+            { return Results.StatusCode(502); }
         });
 
         api.MapPost("/goals", (Goal goal, Configuration config, Master master) =>
