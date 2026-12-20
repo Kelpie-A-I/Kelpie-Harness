@@ -74,6 +74,12 @@ public sealed class Sandbox
     private async Task<string> Run(string name, string path, string text, string replacement,
         int offset, int count, int timeout, CancellationToken token)
     {
+        if (WindowsFiles.Enabled && name != "bash")
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+            limit.CancelAfter(TimeSpan.FromSeconds(timeout));
+            return await WindowsFiles.Run(Root!, name, path, text, replacement, offset, count, limit.Token);
+        }
         string[] command = name switch
         {
             "read" => ["/usr/bin/sed", "-n", $"{offset},{(long)offset + count - 1}p", "--", path],
@@ -166,7 +172,12 @@ public sealed class Sandbox
             if (name == "write") await process.StandardInput.WriteAsync(text.AsMemory(), deadline.Token);
             process.StandardInput.Close();
             await process.WaitForExitAsync(deadline.Token);
-            var output = await stdout.WaitAsync(deadline.Token) + await stderr.WaitAsync(deadline.Token);
+            var output = await stdout.WaitAsync(deadline.Token);
+            var diagnostics = await stderr.WaitAsync(deadline.Token);
+            if (name == "bash") output += diagnostics;
+            if (MacRunner.Enabled && process.ExitCode != 0 &&
+                Environment.GetEnvironmentVariable("KELPIE_TEST_DIAGNOSTICS") == "1")
+                Console.Error.WriteLine($"Sandbox {name} exited {process.ExitCode}: {diagnostics[..Math.Min(1024, diagnostics.Length)]}");
             deadline.Token.ThrowIfCancellationRequested();
             bool truncated = output.Length > 1048576;
             if (truncated) output = output[..524288] + "\n...\n" + output[^524288..];
