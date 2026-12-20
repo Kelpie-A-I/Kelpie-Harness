@@ -34,6 +34,7 @@ internal static class MacRunner
             (allow process-exec process-fork)
             (allow signal (target self))
             (allow file-read-metadata)
+            (allow file-read-data (literal "/"))
             (allow file-read* file-map-executable
                 (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share")
                 (subpath "/private/var/db/dyld") (subpath "/private/var/db/timezone")
