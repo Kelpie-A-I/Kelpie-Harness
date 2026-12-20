@@ -39,11 +39,15 @@
                 @foreach (var policy in Enum.GetValues<ApprovalMode>()) { <option>@policy</option> }
             </select>
         </label>
-        @if (Config.CanUseSnap)
-        {
-            <label><input type="checkbox" disabled="@(session != null)" @bind="snap" />
-                Use Snap for decisions (shares task data and uses credits)</label>
-        }
+        <label>Decision provider
+            <select @bind="decision" disabled="@(session != null)">
+                <option value="">None</option>
+                @if (Config.CanUseJev) { <option value="jev">TypeSafe Jev</option> }
+                @if (Config.CanUseSnap) { <option value="snap">SubQ Snap</option> }
+            </select>
+        </label>
+        <label><input type="checkbox" @bind="extract" />
+            Compact tool history (shares previews with the selected decision provider)</label>
         <button disabled="@busy" @onclick="Reset">New session</button>
         <small>Remote inference sends conversation history to the selected provider and may incur charges.</small>
     </section>
@@ -83,7 +87,8 @@
 @code {
     string status = "Linux x64 · 634 MiB", prompt = "Read the resource note. When does the lighthouse open?";
     string model = "", phase = "", stream = "", reply = "", error = "";
-    bool busy, snap;
+    bool busy, extract;
+    string decision = "";
     string secret = "";
     bool unlocked = string.IsNullOrEmpty(Environment.GetEnvironmentVariable("KELPIE_SESSION_TOKEN"));
 
@@ -128,7 +133,7 @@
 
     Conversation Open()
     {
-        var conversation = State.Open(Config.Open("local", mode, snap));
+        var conversation = State.Open(Config.Open("local", mode, false, decisionModel: decision == "" ? null : decision));
         watch = new();
         _ = Observe(conversation, watch.Token);
         return conversation;
@@ -161,7 +166,7 @@
         var text = prompt;
         transcript.Add(("You", text));
         prompt = "";
-        var options = new TurnOptions(model == "" ? null : model);
+        var options = new TurnOptions(model == "" ? null : model, ExtractContext: extract);
         var answer = plan ? await session.PlanAsync(text, options, token) : await session.RunAsync(text, options, token);
         transcript.Add(("Kelpie", answer));
     });

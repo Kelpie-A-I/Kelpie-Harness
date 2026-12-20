@@ -216,6 +216,43 @@ internal static class Integration
         var uncertain = await snap.SelectAsync("uncertain", [new(1, "read", "one", true, 2000, "old")], token);
         check(uncertain.Single() == null, "Ambiguous extraction scores abstain");
 
+        var folder = Directory.CreateTempSubdirectory("kelpie-archive-");
+        try
+        {
+            var path = OperatingSystem.IsMacOS() && folder.FullName.StartsWith("/var/", StringComparison.Ordinal)
+                ? "/private" + folder.FullName : folder.FullName;
+            var disk = new ToolArchive(path);
+            var archiveModel = new Fake([new Delta("done")]);
+            var saved = new Session(new("m", new Dictionary<string, ModelProfile> { ["m"] = new(archiveModel, true) }),
+                allowed, archive: disk);
+            saved.Restore(saved.Capture() with { Messages = transcript });
+            var archiveId = saved.ArchiveId;
+            await saved.RunAsync("local only", new(ExtractContext:true, ContextTokenBudget:512), token).ToArrayAsync(token);
+            saved.Reset();
+            var recovered = await new ToolArchive(path).ReadAsync(archiveId, 2, token);
+            check(saved.ArchiveId != archiveId && recovered.Call.Id == "a" && recovered.Result.Text == original &&
+                Directory.GetFiles(path, "*.json", SearchOption.AllDirectories).Length == 3,
+                "Durable pair archive survives reset and excludes protected small results");
+            try
+            {
+                _ = new ToolArchive(Path.Combine(path, "private"), path);
+                throw new Exception("In-workspace archive accepted");
+            }
+            catch (ArgumentException) { check(true, "Archive rejects workspace storage"); }
+        }
+        finally { folder.Delete(true); }
+
+        var fallback = new Fake([new Delta("summary")], [new Delta("done")]);
+        var overflowing = new Session(fallback, allowed);
+        Message[] prose = [new User("constraint"), new Assistant(new string('a', 400), []),
+            new User("next"), new Assistant(new string('b', 1000), []), .. transcript[^6..]];
+        overflowing.Restore(overflowing.Capture() with { Messages = prose });
+        await overflowing.RunAsync("continue", new(ExtractContext:true, ContextTokenBudget:256, SummarizeOverflow:true),
+            token).ToArrayAsync(token);
+        check(fallback.Inputs.Count == 2 && fallback.Inputs[1].OfType<Assistant>().First().Text.Contains("summary") &&
+            fallback.Inputs[1].OfType<Assistant>().Any(a => a.Text.Length == 1000) && overflowing.History[1] is Assistant { Text.Length:400 },
+            "Overflow summary only replaces supplied assistant notes in the projected context");
+
         var judge = new Fake([new Delta("ready")], [new Delta("complete")]);
         var checkedWorker = new Conversation("test", new("m", new Dictionary<string, ModelProfile>
             { ["m"] = new(judge, true) }), grants);

@@ -3,8 +3,9 @@ using System.Text.Json;
 
 namespace Kelpie;
 
-internal sealed class Compaction
+internal sealed class Compaction(ToolArchive? archive)
 {
+    public Guid Id { get; } = Guid.NewGuid();
     private readonly Dictionary<int, Retention> cache = [];
     private string? lastObjective;
 
@@ -79,6 +80,19 @@ internal sealed class Compaction
             // Uncertain decisions and outages keep both the call and a reversible preview.
             var pick = cache.GetValueOrDefault(index) ?? new Retention(true, false);
             if (pick.KeepResult) continue;
+            var original = (Assistant)history[owner];
+            if (archive != null)
+            {
+                try
+                {
+                    await archive.SaveAsync(Id, new(index, original.Calls[index - owner - 1], result), token);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Never hide a result when its configured durable copy failed.
+                    continue;
+                }
+            }
             if (pick.KeepCall)
             {
                 projected[index] = result with { Text = $"[Partial output. Recall {index} for full data.]\n" + Preview(result.Text, 600) };
@@ -86,7 +100,6 @@ internal sealed class Compaction
             }
             removed.Add(index);
             archived.Add(index);
-            var original = (Assistant)history[owner];
             var calls = original.Calls.Where((_, j) => !removed.Contains(owner + 1 + j)).ToArray();
             if (calls.Length == 0 && original.Text.Length == 0) removed.Add(owner);
             else projected[owner] = original with { Calls = calls };

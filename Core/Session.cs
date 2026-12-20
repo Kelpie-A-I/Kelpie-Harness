@@ -5,7 +5,7 @@ using System.Text;
 namespace Kelpie;
 
 public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionModel? advisor = null,
-    IReadOnlyDictionary<string, Skill>? enabled = null, Action<Activity>? report = null, AgentHooks? hooks = null)
+    IReadOnlyDictionary<string, Skill>? enabled = null, Action<Activity>? report = null, AgentHooks? hooks = null, ToolArchive? archive = null)
 {
     public Session(ILanguageModel model, Workspace workspace)
         : this(new ModelCatalog("default", new Dictionary<string, ModelProfile>
@@ -13,7 +13,8 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
 
     private readonly Dictionary<string, Skill> skills = new(enabled ?? new Dictionary<string, Skill>());
     private readonly ConcurrentQueue<User> steering = new(), followUps = new();
-    private Compaction compaction = new();
+    private Compaction compaction = new(archive);
+    public Guid ArchiveId => compaction.Id;
     private Message[] history = [];
     private readonly Dictionary<string, string> cacheIds = new(StringComparer.Ordinal);
     private readonly object lifecycle = new();
@@ -100,7 +101,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
             steering.Clear();
             followUps.Clear();
             cacheIds.Clear();
-            compaction = new();
+            compaction = new(archive);
             workspace.Reset();
         }
     }

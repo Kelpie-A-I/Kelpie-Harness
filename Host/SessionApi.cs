@@ -44,7 +44,7 @@ internal static class SessionApi
             if (!state.TryGet(id, out var session)) return Results.NotFound();
             return Results.Ok(new { session.Id, session.Project, session.Agent.History, session.Mode,
                 session.Busy, session.Approval, sandbox = session.Permissions.Isolation.Scope,
-                todos = session.Permissions.Todos.Snapshot });
+                archiveId = session.Agent.ArchiveId, todos = session.Permissions.Todos.Snapshot });
         });
 
         api.MapPost("/{id:guid}/fork", (Guid id, Shared state) =>

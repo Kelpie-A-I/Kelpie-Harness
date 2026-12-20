@@ -28,19 +28,19 @@ public sealed class Conversation
     public Conversation(string project, ModelCatalog models, IReadOnlyDictionary<string, ReadGrant> grants,
         ApprovalMode mode = ApprovalMode.Ask, IDecisionModel? advisor = null,
         IReadOnlyDictionary<string, Skill>? skills = null, Sandbox? sandbox = null,
-        IReadOnlyList<ScriptModel>? scriptModels = null)
+        IReadOnlyList<ScriptModel>? scriptModels = null, ToolArchive? archive = null)
     {
         var granted = new Dictionary<string, ReadGrant>(grants, StringComparer.Ordinal);
         var catalog = skills?.ToDictionary();
         var configuredModels = scriptModels?.ToArray();
-        createBranch = () => new Conversation(project, models, granted, mode, advisor, catalog, sandbox, configuredModels);
+        createBranch = () => new Conversation(project, models, granted, mode, advisor, catalog, sandbox, configuredModels, archive);
         Project = project;
         Approval = mode;
         Advisor = advisor;
         Permissions = new Workspace(grants, mode,
             async (call, token) => await Ask("approval", call.Resource, token, call.Name) == "approve",
             clarify: (text, token) => Ask("question", text, token), sandbox: sandbox, models: scriptModels);
-        Agent = new Session(models, Permissions, advisor, skills, activity => Publish(activity, null));
+        Agent = new Session(models, Permissions, advisor, skills, activity => Publish(activity, null), archive: archive);
     }
 
     public Conversation Fork()

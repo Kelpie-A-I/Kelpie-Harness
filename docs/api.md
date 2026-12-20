@@ -204,3 +204,20 @@ or starting a goal. Set `TYPESAFE_API_KEY` for TypeSafe Jev and
 as `jev` and `snap`. The legacy `"snap":true` remains supported. Conflicting
 selections and unavailable providers are rejected. Omitting both fields keeps
 decisions local to the harness. Provider keys are never interchangeable.
+
+### Durable tool archive
+
+Set `KELPIE_ARCHIVE` to a private absolute directory outside the workspace
+to persist original calls and results before truncation or removal. Use a
+trusted host directory with restrictive permissions, no links and no shared
+writers. The default keeps history in memory only. The host stores plaintext
+JSON under `<archiveId without hyphens>/<zero-padded result index>.json`.
+These files may contain secrets. Configure retention and deletion on the host.
+A failed write leaves the original operation visible.
+
+Read `archiveId` from the authenticated session detail response. A trusted
+.NET host can reopen a record with
+`await new ToolArchive(directory).ReadAsync(archiveId, index, token)`.
+The live recall tool uses canonical history and accepts no paths or archive
+IDs. Reset, restore and fork start new archive IDs. The archive survives
+session resets and process restarts but does not restore a full session.

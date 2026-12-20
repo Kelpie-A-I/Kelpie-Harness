@@ -61,8 +61,10 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
                 grants.Add("file/" + Path.GetFileName(path), new(_ => Task.FromResult(snapshot)));
             }
         }
+        var archive = Environment.GetEnvironmentVariable("KELPIE_ARCHIVE") is string pathRoot
+            ? new ToolArchive(pathRoot, sandbox.Root) : null;
         var skills = Bindings.Load(grants, client);
         return new Conversation(project, new ModelCatalog(catalog.Installed != null ? "local" : "savant", Models()), grants, mode,
-            advisor, skills, sandbox);
+            advisor, skills, sandbox, archive: archive);
     }
 }
