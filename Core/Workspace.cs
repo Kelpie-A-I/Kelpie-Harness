@@ -44,6 +44,8 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
                 else if (WindowsShell.Bash.Value != null) tools["bash"] = isolated;
                 if (tools.TryGetValue(Isolation.DefaultShell, out var description))
                     tools["shell"] = Isolation.DefaultShell + ". " + description;
+                else if (Isolation.DefaultShell == "cmd" && WindowsShell.CommandPrompt.Value != null)
+                    tools["shell"] = "cmd.exe. " + isolated;
             }
         }
         foreach (var key in Catalog(readOnly))

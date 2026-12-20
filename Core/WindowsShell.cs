@@ -7,6 +7,8 @@ namespace Kelpie;
 internal sealed record WindowsShell(string PathName, bool PowerShell)
 {
     public string Name => Path.GetFileName(PathName);
+    internal static readonly Lazy<WindowsShell?> CommandPrompt = new(() => Probe(
+        new WindowsShell(Path.Combine(Environment.SystemDirectory, "cmd.exe"), false)));
     internal static readonly Lazy<WindowsShell?> PS = new(() => Discover(true));
     internal static readonly Lazy<WindowsShell?> Bash = new(() => Discover(false));
 
@@ -16,7 +18,8 @@ internal sealed record WindowsShell(string PathName, bool PowerShell)
         var system = Environment.GetFolderPath(Environment.SpecialFolder.System);
         if (!ps && Environment.GetEnvironmentVariable("KELPIE_BASH_PATH") is { Length: > 0 } configured)
         {
-            yield return configured;
+            if (Path.GetFileName(configured).Equals("bash.exe", StringComparison.OrdinalIgnoreCase))
+                yield return configured;
             yield break;
         }
         if (ps) yield return Path.Combine(program, "PowerShell", "7", "pwsh.exe");
@@ -43,24 +46,28 @@ internal sealed record WindowsShell(string PathName, bool PowerShell)
         foreach (string candidate in Candidates(ps).Distinct(StringComparer.OrdinalIgnoreCase))
         {
             if (!File.Exists(candidate) || !Path.IsPathFullyQualified(candidate) || Path.GetPathRoot(candidate)?.Length != 3) continue;
-            var shell = new WindowsShell(candidate, ps);
-            try
-            {
-                var result = shell.Run(null, ps ? "Write-Output kelpie_ready" : "echo kelpie_ready", 20, default)
-                    .GetAwaiter().GetResult();
-                using var json = JsonDocument.Parse(result);
-                if (Environment.GetEnvironmentVariable("KELPIE_TEST_PROBES") == "1")
-                    System.Diagnostics.Trace.TraceInformation("Synthetic probe: {0}", result[..Math.Min(1800, result.Length)]);
-                System.Diagnostics.Trace.TraceInformation("Shell probe {0} returned {1}", shell.Name,
-                    json.RootElement.GetProperty("exit_code").GetInt32());
-                if (json.RootElement.GetProperty("exit_code").GetInt32() == 0 &&
-                    json.RootElement.GetProperty("output").GetString()?.Trim() == "kelpie_ready") return shell;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or
-                OperationCanceledException or System.Runtime.InteropServices.COMException)
-            {
-                System.Diagnostics.Trace.TraceWarning("Shell probe failed for {0}: {1}", shell.Name, ex.GetType().Name);
-            }
+            var shell = Probe(new WindowsShell(candidate, ps));
+            if (shell != null) return shell;
+        }
+        return null;
+    }
+
+    internal static WindowsShell? Probe(WindowsShell shell)
+    {
+        try
+        {
+            var command = shell.PowerShell ? "Write-Output kelpie_ready" : "echo kelpie_ready";
+            var result = shell.Run(null, command, 20, default).GetAwaiter().GetResult();
+            using var json = JsonDocument.Parse(result);
+            var code = json.RootElement.GetProperty("exit_code").GetInt32();
+            System.Diagnostics.Trace.TraceInformation("Shell probe {0} returned {1}", shell.Name, code);
+            if (code == 0 && json.RootElement.GetProperty("output").GetString()?.Trim() == "kelpie_ready")
+                return shell;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or
+            OperationCanceledException or System.Runtime.InteropServices.COMException)
+        {
+            System.Diagnostics.Trace.TraceWarning("Shell probe failed for {0}: {1}", shell.Name, ex.GetType().Name);
         }
         return null;
     }
@@ -68,6 +75,11 @@ internal sealed record WindowsShell(string PathName, bool PowerShell)
     internal (string Exe, string Arguments) Prepare(string bundle, string command, CancellationToken token)
     {
         string exe = PathName;
+        if (exe.Equals(Path.Combine(Environment.SystemDirectory, "cmd.exe"), StringComparison.OrdinalIgnoreCase))
+        {
+            File.WriteAllText(Path.Combine(bundle, "command.cmd"), "@echo off\r\n" + command);
+            return (exe, @"/d /q /c ..\Worker\command.cmd");
+        }
         if (!Name.Equals("powershell.exe", StringComparison.OrdinalIgnoreCase))
         {
             string source = Path.GetDirectoryName(PathName)!;

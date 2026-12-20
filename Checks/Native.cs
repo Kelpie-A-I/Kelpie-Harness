@@ -27,7 +27,6 @@ internal static class Native
                 check((await Call("grep", """{"pattern":"updated"}""")).Text.Contains("test:1:updated"), "Windows native search");
                 using var listener = new System.Diagnostics.ConsoleTraceListener(useErrorStream: true);
                 System.Diagnostics.Trace.Listeners.Add(listener);
-                Environment.SetEnvironmentVariable("KELPIE_TEST_PROBES", "1");
                 var tools = workspace.Tools(false);
                 check(!workspace.Tools(true).Keys.Intersect(["shell", "powershell", "bash"]).Any(),
                     "Read-only sessions hide all shells");
@@ -36,7 +35,9 @@ internal static class Native
                     Console.WriteLine($"{tool}: {tools.GetValueOrDefault(tool)}");
                     if (!tools.ContainsKey(tool)) continue;
                     bool bash = tool == "bash" || tool == "shell" && tools[tool].StartsWith("bash");
-                    string command = bash
+                    string command = tools[tool].StartsWith("cmd.exe", StringComparison.Ordinal)
+                        ? "if not exist .env (type test & echo changed > test)"
+                        : bash
                         ? "if [[ ! -e .env ]]; then read -r data < test; echo \"$data\"; echo changed > test; fi"
                         : "if (!(Test-Path .env)) { [IO.File]::ReadAllText('test'); [IO.File]::WriteAllText('test','changed') }";
                     var response = await Call(tool, JsonSerializer.Serialize(new { command }));
@@ -44,6 +45,16 @@ internal static class Native
                         "Windows snapshot isolates writes and protected files for " + tool);
                 }
                 check(tools.ContainsKey("shell") && tools.ContainsKey("powershell"), "Windows provides native PowerShell");
+                var legacy = new WindowsShell(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"), true);
+                Console.WriteLine("Windows PowerShell probe: " + (WindowsShell.Probe(legacy) != null));
+                var cmd = WindowsShell.CommandPrompt.Value;
+                check(cmd != null, "Windows Command Prompt supports isolated fallback");
+                var commandResult = await cmd!.Run(root, "if not exist .env (type test & echo changed > test)", 30, deadline.Token);
+                check(commandResult.Contains("updated") && File.ReadAllText(Path.Combine(root, "test")) == "updated",
+                    "Windows Command Prompt protects host writes");
+                var denied = await Call("powershell", "if ([IO.File]::Exists('" + Path.Combine(folder, "outside").Replace("'", "''") +
+                    "')) { 'exposed' } else { 'blocked' }");
+                check(denied.Success && denied.Text.Contains("blocked"), "Windows shell cannot read a private file outside the workspace");
                 var native = await Call("codemode", "return await Tools.Read(\"test\");");
                 System.Diagnostics.Trace.Listeners.Remove(listener);
                 check(native.Success && native.Text == "updated", "Windows Code Mode uses the file broker without WSL");

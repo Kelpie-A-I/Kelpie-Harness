@@ -31,8 +31,15 @@ public sealed class Sandbox
     public static readonly string[] Files = ["read", "ls", "find", "grep", "write", "edit", "bash", "powershell", "shell"];
     public static bool Changes(string name) => name is "bash" or "powershell" or "shell" or "write" or "edit";
 
-    internal string DefaultShell => OperatingSystem.IsWindows() && !WslRunner.Enabled &&
-        Scope != SandboxScope.FullAccess && WindowsShell.PS.Value != null ? "powershell" : "bash";
+    internal string DefaultShell
+    {
+        get
+        {
+            if (!OperatingSystem.IsWindows() || WslRunner.Enabled || Scope == SandboxScope.FullAccess) return "bash";
+            if (WindowsShell.PS.Value != null) return "powershell";
+            return WindowsShell.Bash.Value != null ? "bash" : "cmd";
+        }
+    }
 
     public ReadGrant? Bind(ReadCall call, bool readOnly)
     {
@@ -78,10 +85,15 @@ public sealed class Sandbox
         int offset, int count, int timeout, CancellationToken token)
     {
         if (name == "shell") name = DefaultShell;
-        if (name == "powershell" || name == "bash" && OperatingSystem.IsWindows() && !WslRunner.Enabled && Scope != SandboxScope.FullAccess)
+        if (name is "powershell" or "cmd" || name == "bash" && OperatingSystem.IsWindows() && !WslRunner.Enabled && Scope != SandboxScope.FullAccess)
         {
             if (!OperatingSystem.IsWindows()) throw new IOException("Windows shell unavailable.");
-            var shell = name == "powershell" ? WindowsShell.PS.Value : WindowsShell.Bash.Value;
+            var shell = name switch
+            {
+                "powershell" => WindowsShell.PS.Value,
+                "cmd" => WindowsShell.CommandPrompt.Value,
+                _ => WindowsShell.Bash.Value
+            };
             if (shell == null) throw new IOException("Confined shell unavailable.");
             return await shell.Run(Root, text, timeout, token);
         }
