@@ -108,6 +108,19 @@ internal static class SubagentChecks
         {
             check(routed.TokensSpent == 0 && !routed.Running, "A fresh budget blocks oversized input before inference");
         }
+        var costly = new Scenario((_, _) => Task.FromResult<ModelEvent[]>([new Delta("large"), new Usage(10000, 25)]));
+        var capped = new Session(new ModelCatalog("main", new Dictionary<string, ModelProfile>
+            { ["main"] = new(router, true), ["small"] = new(costly) }), space);
+        try
+        {
+            await capped.RunAsync("route", policy, token).ToArrayAsync(token);
+            check(false, "Expected shared budget exhaustion");
+        }
+        catch (InvalidOperationException e) when (e.Message.Contains("budget exhausted"))
+        {
+            check(capped.TokensSpent == 10135 && capped.ActiveSubagents.Count == 0,
+                "Reported child overage remains visible and blocks further coordinator inference");
+        }
         var parent = new Session(model, space);
         List<Activity> log = [];
         using var subscription = parent.Subscribe(a => { log.Add(a); return ValueTask.CompletedTask; });

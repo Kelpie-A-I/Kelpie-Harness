@@ -10,11 +10,16 @@ internal sealed class RunBudget(long limit)
     private bool exhausted;
     public long Spent { get { lock (sync) return spent; } }
 
-    private void Charge(long amount)
+    private void Charge(long amount, bool reported = false)
     {
         lock (sync)
         {
-            if (exhausted || amount > limit - spent)
+            if (reported)
+            {
+                spent = amount > long.MaxValue - spent ? long.MaxValue : spent + amount;
+                if (spent <= limit && !exhausted) return;
+            }
+            if (reported || exhausted || amount > limit - spent)
             {
                 exhausted = true;
                 throw new InvalidOperationException("Shared token budget exhausted.");
@@ -50,7 +55,7 @@ internal sealed class RunBudget(long limit)
             }
             if (usage is { InputTokens: >= 0, OutputTokens: >= 0 } &&
                 (usage.InputTokens > 0 || usage.OutputTokens > 0))
-                budget.Charge(checked(usage.InputTokens + usage.OutputTokens - reserved));
+                budget.Charge(checked(usage.InputTokens + usage.OutputTokens - reserved), reported: true);
         }
     }
 }
