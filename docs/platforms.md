@@ -18,7 +18,8 @@ processes.
 
 ## Linux
 
-Install bubblewrap, util-linux, GNU coreutils and Bash. The host must allow
+Install a bubblewrap release that supports `--size`, plus util-linux, GNU
+coreutils and Bash. The host must allow
 bubblewrap to create user namespaces. Code Mode uses prlimit for process
 limits. Run `dotnet run -c Release --project Checks` to test the setup.
 
@@ -39,7 +40,8 @@ expressions.
 
 For confined Bash and Code Mode, set `KELPIE_RUNNER=wsl` and set
 `KELPIE_WSL_DISTRO` to the exact name of a trusted WSL 2 distribution.
-Install bubblewrap, GNU coreutils, util-linux and Bash in that distribution.
+Install a bubblewrap release that supports `--size`, plus GNU coreutils,
+util-linux and Bash in that distribution.
 Install the .NET 10 runtime in `/usr/share/dotnet`. Use standard `/mnt`
 drive mappings, a non-root user and dedicated local workspace paths. Disable
 WSL interop and keep secrets outside shared folders.
