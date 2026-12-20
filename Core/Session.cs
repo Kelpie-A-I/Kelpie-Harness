@@ -293,13 +293,14 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 cacheIds[name] = cacheId = Guid.NewGuid().ToString("N");
             guidance = guidance with { CacheId = cacheId };
             var iterations = 0;
-            if (!options.EvaluationOnly && (compact || context.FirstOrDefault() is Instructions) && guidance.Tools != null &&
+            // Recall is already authorized at dispatch. Keep its schema stable when the window slides.
+            if (!options.EvaluationOnly && guidance.Tools != null &&
                 options.CodeMode != CodeExposure.Only)
             {
                 var withRecall = new Dictionary<string, string>(guidance.Tools)
                     { ["recall"] = OutputDigest.Help };
                 guidance = guidance with { Tools = withRecall };
-                if (!compact) await EmitAsync(new("context_compacted", history.Length.ToString()));
+                if (!compact && !ReferenceEquals(context, history)) await EmitAsync(new("context_compacted", history.Length.ToString()));
             }
             var ids = new HashSet<string>();
 

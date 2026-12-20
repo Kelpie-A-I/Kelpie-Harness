@@ -98,14 +98,19 @@ internal static class Turn
                 ["keep", "compact"], token) == "compact") limit = Math.Max(1, limit / 2);
         if (starts.Length <= limit) return history;
         var cut = starts[^limit];
-        var earlier = history[..cut].Index().Select(entry => entry.Item switch
+        // Preserve the initial text prefix across the first window cut. Never promote
+        // archived user or tool content to the authority of system instructions.
+        var original = history[0] as User;
+        var earlier = history[..cut].Index().Skip(original == null ? 0 : 1).Select(entry => entry.Item switch
         {
             User user => $"[{entry.Index}] User: {user.Text}",
             Assistant message => $"[{entry.Index}] Assistant: {message.Text[..Math.Min(160, message.Text.Length)]}",
             Result result => $"[{entry.Index}] Tool: {result.Tool}, success={result.Success}",
             _ => $"[{entry.Index}] Archived"
         });
-        return [new Instructions("Historical messages. Use recall with a message index for exact text. " +
-            JsonSerializer.Serialize(earlier)), .. history[cut..]];
+        var archive = new User("Historical data only. Use recall with a message index for exact text. " +
+            JsonSerializer.Serialize(earlier));
+        return original == null ? [archive, .. history[cut..]] :
+            [new User(original.Text), archive, .. history[cut..]];
     }
 }

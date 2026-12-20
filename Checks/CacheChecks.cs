@@ -55,6 +55,12 @@ internal sealed class CacheChecks : HttpMessageHandler, IDecisionModel
             && a.History.OfType<User>().Single().TurnData == null, "Routing preserves the wire prefix and leaves no stale hints");
         check(usage.Select(x => x.CacheHitRate).SequenceEqual(new double?[] { .96, .92, .90, null }),
             "Cache reporting supports DeepSeek, avoids double counting and distinguishes missing metrics");
+        var sliding = Fresh("a", "b");
+        foreach (var text in new[] { "initial evidence", "second task", "third task", "fourth task" })
+            await sliding.RunAsync(text, new("model", ContextTurns: 1)).ToArrayAsync();
+        check(Prefix(4) == Prefix(7) && data[7].GetProperty("messages")[1].GetProperty("content").GetString() == "initial evidence"
+            && data[7].GetProperty("messages")[2].GetProperty("role").GetString() == "user"
+            && sliding.History.Count == 8, "Sliding windows preserve the original text and stable tools without promoting historical data");
         check(new TokenPrice(1, 2, .1m, 1.25m).Estimate(new Usage(100, 10, 80) { CacheWriteTokens = 12 }) == .000051m,
             "Cache writes are billed separately from reads and regular input");
     }

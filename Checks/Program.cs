@@ -1,7 +1,7 @@
 using Kelpie;
-if (args is ["--cache-suite"])
+if (args is ["--cache-suite" or "--cache-local" or "--cache-sliding"])
 {
-    Environment.ExitCode = await CacheSuite.Run();
+    Environment.ExitCode = await CacheSuite.Run(args[0] == "--cache-local", args[0] == "--cache-sliding");
     return;
 }
 
