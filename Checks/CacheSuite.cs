@@ -39,8 +39,18 @@ internal sealed class CacheSuite : IDecisionModel
         {
             int row = (17 + 79 * i) % table.Length;
             var prompt = (i == 0 ? data : "") + $"From the original manifest give only the six digits for R{row:000}. No tools.";
-            var result = await session.RunAsync(prompt, new(alias, ContextTurns: sliding ? 12 : turns, ReadOnly: true,
-                Reasoning: local ? null : "low", CodeMode: CodeExposure.Off, MaxTurns: 1), timeout.Token).ToArrayAsync(timeout.Token);
+            string[] result;
+            try
+            {
+                result = await session.RunAsync(prompt, new(alias, ContextTurns: sliding ? 12 : turns, ReadOnly: true,
+                    Reasoning: local ? null : "low", CodeMode: CodeExposure.Off, MaxTurns: 1), timeout.Token).ToArrayAsync(timeout.Token);
+            }
+            catch (Exception error) when (error is InvalidDataException or OperationCanceledException or HttpRequestException or IOException)
+            {
+                Console.Error.WriteLine(JsonSerializer.Serialize(new { alias, sliding, turn = i + 1, correct,
+                    failure = error.GetType().Name, measuredRequests = usage.Count }));
+                return 1;
+            }
             if (usage.Count != i + 1) throw new InvalidDataException("Missing or duplicate provider usage.");
             bool pass = string.Concat(result).Trim() == table[row].ToString();
             if (pass) correct++;

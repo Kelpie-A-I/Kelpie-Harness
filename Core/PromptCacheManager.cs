@@ -9,11 +9,19 @@ public enum CacheStrategy { ProviderManaged, SessionKey, ConversationHeader, Eph
 public sealed record CacheRates(decimal Input, decimal? Read, decimal? Write)
 {
     // Marginal input cost only. Unknown prices must not be interpreted as free.
-    public decimal? Discount(long tokens) => Read is decimal rate && tokens >= 0 && Input >= rate && rate >= 0
-        ? (Input - rate) / 1_000_000m * tokens : null;
+    public decimal? Discount(long tokens)
+    {
+        if (Read is not decimal rate || tokens < 0 || rate < 0 || rate > Input) return null;
+        try { return (Input - rate) / 1_000_000m * tokens; }
+        catch (OverflowException) { return null; }
+    }
 
-    public bool WorthWriting => Read is not decimal read || Write is not decimal write ||
-        (read < Input && write - Input <= Input - read);
+    // How much input would have to disappear for a completely cold projection to break even?
+    public long? BreakEvenTokens(long hits) => Input > 0 && Read is decimal rate && rate >= 0 && rate <= Input && hits >= 0
+        ? (long)decimal.Ceiling((1 - rate / Input) * hits) : null;
+
+    public bool WorthWriting => Read is not decimal read ||
+        (read < Input && (Write is not decimal write || write - Input <= Input - read));
 }
 
 public sealed record CachePolicy(CacheStrategy Strategy = CacheStrategy.ProviderManaged,
@@ -113,7 +121,8 @@ internal sealed class PromptCacheManager(TimeProvider? time = null)
             clock.GetElapsedTime(state.At) >= TimeSpan.FromMinutes(5)) return "";
         return "\nPrevious prefix reuse estimate (not guaranteed): " +
             JsonSerializer.Serialize(new { cachedInput = usage.CachedTokens, input = usage.InputTokens,
-                readDiscountUsd = rates?.Discount(usage.CachedTokens) });
+                readDiscountUsd = rates?.Discount(usage.CachedTokens),
+                minimumTokensToRemoveIfColdAtSameRate = rates?.BreakEvenTokens(usage.CachedTokens) });
     }
 
     public string SelectionAdvice(IReadOnlyDictionary<string, ModelProfile> models)
