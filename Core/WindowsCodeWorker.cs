@@ -36,8 +36,10 @@ internal sealed class WindowsCodeWorker : IDisposable
             // Drain stderr without forwarding diagnostics from the untrusted worker.
             _ = DrainErrorsAsync();
         }
-        catch
+        catch (Exception exception)
         {
+            Trace.TraceWarning("Windows Code Mode launch failed ({0}, HRESULT 0x{1:X8}): {2}",
+                exception.GetType().Name, exception.HResult, exception.Message);
             Dispose();
             throw;
         }
@@ -45,7 +47,14 @@ internal sealed class WindowsCodeWorker : IDisposable
 
     private async Task DrainErrorsAsync()
     {
-        try { await error.CopyToAsync(Stream.Null); }
+        try
+        {
+            using var reader = new StreamReader(error);
+            var buffer = new char[2048];
+            int count = await reader.ReadAsync(buffer);
+            if (count > 0) Trace.TraceWarning("Windows Code Mode worker wrote to stderr.");
+            while (await reader.ReadAsync(buffer) > 0) { }
+        }
         catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }
     }
 

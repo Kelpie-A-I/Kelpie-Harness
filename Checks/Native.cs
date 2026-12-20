@@ -26,7 +26,10 @@ internal static class Native
                     !(await Call("write", """{"path":"..\\outside","content":"bad"}""")).Success, "Windows blocks protected names, streams and traversal");
                 check((await Call("grep", """{"pattern":"updated"}""")).Text.Contains("test:1:updated"), "Windows native search");
                 check(!(await Call("bash", "echo confined")).Success, "Windows requires WSL for confined Bash");
+                using var listener = new System.Diagnostics.ConsoleTraceListener(useErrorStream: true);
+                System.Diagnostics.Trace.Listeners.Add(listener);
                 var native = await Call("codemode", "return await Tools.Read(\"test\");");
+                System.Diagnostics.Trace.Listeners.Remove(listener);
                 check(native.Success && native.Text == "updated", "Windows Code Mode uses the file broker without WSL");
                 string secret = JsonSerializer.Serialize(Path.Combine(folder, "outside"));
                 Environment.SetEnvironmentVariable("KELPIE_APP_CONTAINER_TEST", "synthetic");
