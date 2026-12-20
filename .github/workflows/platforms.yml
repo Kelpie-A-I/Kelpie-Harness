@@ -31,9 +31,4 @@ jobs:
         if: runner.os != 'Linux'
         env:
           KELPIE_RUNNER: native
-          KELPIE_TEST_DIAGNOSTICS: 1
         run: dotnet run --no-build -c Release --project Checks -- --native
-      - name: Inspect sandbox denials
-        if: failure() && runner.os == 'macOS'
-        run: |
-          /usr/bin/log show --last 60s --style compact --predicate 'eventMessage CONTAINS "Sandbox:" AND eventMessage CONTAINS "deny"' | tail -25

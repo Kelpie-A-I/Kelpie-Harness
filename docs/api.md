@@ -495,3 +495,7 @@ To restart work explicitly, post a fresh goal specification to
 `/sessions/goals?recover=<session-id>` before loading that session.
 The new job uses the restored chat, fresh criteria and a new attempt budget.
 Review prior side effects first. Live job handles expire on restart.
+
+A child that receives the same failure three consecutive times for the
+same tool and input ends with status `stalled`. Successful operations reset
+the counter. The coordinator receives a failed result and may revise its plan.

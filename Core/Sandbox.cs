@@ -175,9 +175,6 @@ public sealed class Sandbox
             var output = await stdout.WaitAsync(deadline.Token);
             var diagnostics = await stderr.WaitAsync(deadline.Token);
             if (name == "bash") output += diagnostics;
-            if (MacRunner.Enabled && process.ExitCode != 0 &&
-                Environment.GetEnvironmentVariable("KELPIE_TEST_DIAGNOSTICS") == "1")
-                Console.Error.WriteLine($"Sandbox {name} exited {process.ExitCode}: {diagnostics[..Math.Min(1024, diagnostics.Length)]}");
             deadline.Token.ThrowIfCancellationRequested();
             bool truncated = output.Length > 1048576;
             if (truncated) output = output[..524288] + "\n...\n" + output[^524288..];

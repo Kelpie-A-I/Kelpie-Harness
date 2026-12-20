@@ -52,3 +52,24 @@ This runs the core and integration fixtures without launching sandbox workers.
 The platform workflow runs this subset on Windows, macOS and Linux. Its Linux
 job also runs the complete suite in Docker. Desktop Docker integration still
 requires a full run on each target host.
+
+## Native execution
+
+Set `KELPIE_RUNNER=native` to opt in, then run
+`dotnet run --project Checks -c Release -- --native` on the host.
+
+* Linux uses bubblewrap and prlimit.
+* macOS uses the system sandbox-exec utility with separate profiles for
+  workspace operations and C# scripts. The script profile receives runtime
+  and worker paths only. The utility is deprecated and may be missing on
+  future OS releases. This profile permits file metadata queries and
+  runtime directory reads and does not provide container resource quotas.
+* Windows uses a managed broker with Windows file handles for read, write,
+  edit, ls, grep and find. Use a local drive with ordinary NTFS paths.
+  Reparse points, alternate streams and multiply linked files are rejected.
+  Text reads are limited to 8 MiB. Search uses non-backtracking .NET
+  regular expressions. Confined Bash and Code Mode still require Docker.
+
+Docker remains the default on macOS and Windows. A failed native call
+does not switch to an unrestricted process. The platform workflow tests
+native desktop operations and runs the full suite in Linux containers.

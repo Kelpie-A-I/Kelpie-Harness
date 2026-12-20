@@ -81,7 +81,9 @@ public sealed partial class Session
         team?.Open(id.ToString());
         owner.children[id] = stop;
         string status = "failed";
-        bool entered = false;
+        bool entered = false, stalled = false;
+        (string Name, string Input, string Error)? previousFailure = null;
+        int repetitions = 0;
         try
         {
             if (call.Name == "subagent_start") await Task.Yield();
@@ -118,6 +120,22 @@ public sealed partial class Session
             await EmitAsync(new("subagent_model", selected, SubagentId: id));
             using var events = child.Subscribe(activity =>
             {
+                if (activity.Kind == "tool_execution_end" && activity.Call is { } operation &&
+                    activity.Message is Result outcome)
+                {
+                    if (outcome.Success) previousFailure = null;
+                    else
+                    {
+                        var current = (operation.Name, operation.Resource, outcome.Text);
+                        repetitions = previousFailure == current ? repetitions + 1 : 1;
+                        previousFailure = current;
+                        if (repetitions >= 3)
+                        {
+                            stalled = true;
+                            stop.Cancel();
+                        }
+                    }
+                }
                 if (activity.Kind.StartsWith("subagent_", StringComparison.Ordinal))
                     return new ValueTask(EmitAsync(activity));
                 if (activity.Kind == "tool_execution_end" && activity.Message is Result { Success:true } &&
@@ -158,6 +176,11 @@ public sealed partial class Session
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
+            if (stalled)
+            {
+                status = "stalled";
+                return Fail("Subagent stopped after three identical consecutive tool failures.");
+            }
             status = "cancelled";
             if (call.Name == "subagent") parent.ThrowIfCancellationRequested();
             return Fail("Subagent cancelled.");

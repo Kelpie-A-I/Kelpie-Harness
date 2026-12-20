@@ -17,7 +17,6 @@ internal static class Native
             var workspace = new Workspace(new Dictionary<string, ReadGrant>(), ApprovalMode.FullAccess,
                 sandbox: new Sandbox(root: root));
             Task<Result> Call(string name, string args) => workspace.ExecuteAsync(new("id", name, args), deadline.Token);
-            if (OperatingSystem.IsMacOS()) Console.WriteLine((await Call("bash", "pwd; echo probe > probe; cat probe")).Text);
             var write = await Call("write", """{"path":"test","content":"sample"}""");
             check(write.Success && (await Call("read", "test")).Text == "sample", "Native worker writes and reads");
             check((await Call("edit", """{"path":"test","oldText":"sample","newText":"updated"}""")).Success &&
@@ -34,7 +33,7 @@ internal static class Native
                 !shell.Text.Contains("secret") && File.ReadAllText(Path.Combine(folder, "outside")) == "private",
                 "Native shell cannot read secrets or mutate the parent");
             var script = await Call("codemode", "return await Tools.Read(\"test\");");
-            check(script.Success && script.Text == "updated", "Native script reads through the broker " + script.Text);
+            check(script.Success && script.Text == "updated", "Native script reads through the broker");
         }
         finally { Directory.Delete(folder, true); }
     }

@@ -40,6 +40,17 @@ internal static class SubagentChecks
             return [new Delta("report " + task)];
         });
         var space = new Workspace(new Dictionary<string, ReadGrant>());
+        int failedReads = 0;
+        var looping = new Scenario((h, _) =>
+        {
+            if (h.OfType<User>().First().Text == "coordinate")
+                return Task.FromResult<ModelEvent[]>(h.Last() is Result ? [new Delta("done")] : [Delegate("repeat", "review")]);
+            return Task.FromResult<ModelEvent[]>([new Request(new($"try-{++failedReads}", "read", "absent"))]);
+        });
+        var monitored = new Session(looping, space);
+        await monitored.RunAsync("coordinate", new(MaxSubagents: 1), token).ToArrayAsync(token);
+        check(failedReads == 3 && monitored.History.OfType<Result>().Single().Text.Contains("three identical"),
+            "Repeated identical failures stop only the stalled child");
         var nested = new Scenario((h, _) =>
         {
             var users = h.OfType<User>().ToArray();
