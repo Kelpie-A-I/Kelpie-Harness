@@ -52,7 +52,7 @@ internal static class SessionApi
         api.MapGet("/{id:guid}", (Guid id, Shared state) =>
         {
             if (!state.TryGet(id, out var session)) return Results.NotFound();
-            return Results.Ok(new { session.Id, session.Project, session.Agent.History, session.Mode,
+            return Results.Ok(new { session.Id, session.Project, session.Agent.History, session.Mode, session.LastGoal,
                 session.Busy, session.Approval, sandbox = session.Permissions.Isolation.Scope,
                 session.ParentId, session.Agent.ActiveSubagents, session.Agent.TokensSpent, archiveId = session.Agent.ArchiveId, todos = session.Permissions.Todos.Snapshot });
         });
@@ -86,7 +86,7 @@ internal static class SessionApi
             { return Results.StatusCode(502); }
         });
 
-        api.MapPost("/goals", (Goal goal, Configuration config, Master master) =>
+        api.MapPost("/goals", (Goal goal, Configuration config, Master master, Shared state, Guid? recover) =>
         {
             if (goal.MaxAttempts is < 1 or > 16 || string.IsNullOrWhiteSpace(goal.Project) || string.IsNullOrWhiteSpace(goal.Objective)
                 || goal.Checks is not { Length: > 0 and <= 16 } || !Enum.IsDefined(goal.Approval) || !config.Allows(goal.Sandbox)
@@ -102,6 +102,17 @@ internal static class SessionApi
             var worker = config.Open(goal.Project, goal.Approval, goal.Snap, goal.Sandbox, goal.DecisionModel);
             var allowed = worker.Permissions.Catalog(true).ToHashSet();
             if (goal.Checks.Any(check => !allowed.Contains(check.Resource))) return Results.BadRequest();
+
+            if (recover is Guid id)
+            {
+                try { worker = state.Recover(id, worker); }
+                catch (FileNotFoundException) { return Results.NotFound(); }
+                catch (InvalidOperationException) { return Results.Conflict(); }
+                catch (Exception ex) when (ex is JsonException or InvalidDataException)
+                { return Results.UnprocessableEntity("Invalid checkpoint."); }
+                goal = goal with { Objective = goal.Objective +
+                    "\nReview prior session results and verify current state before acting. Do not repeat completed work." };
+            }
 
             // Evidence comes from independent read-only probes, never from assistant text.
             var criteria = goal.Checks.Select(check => new Criterion(check.Requirement, async token =>

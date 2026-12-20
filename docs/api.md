@@ -487,3 +487,11 @@ conservative check excludes ignored files and submodules. It cannot predict
 semantic conflicts. Inspect every diff before integrating. The host never
 merges or removes worktrees automatically, including on cancellation.
 Use Git worktree management commands after reviewing and preserving changes.
+
+A recovered conversation exposes its latest goal as `lastGoal`, including
+the objective, requirements, status and any final evaluation with evidence.
+A job that was running at the last checkpoint becomes `interrupted`.
+To restart work explicitly, post a fresh goal specification to
+`/sessions/goals?recover=<session-id>` before loading that session.
+The new job uses the restored chat, fresh criteria and a new attempt budget.
+Review prior side effects first. Live job handles expire on restart.

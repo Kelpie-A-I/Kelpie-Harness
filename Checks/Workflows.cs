@@ -65,6 +65,15 @@ internal static class Workflows
             check(resumed.Agent.History.Last() is Result { Success:true } &&
                 await resumed.ContinueAsync(new()) == "finished" && resumed.Permissions.Todos.Snapshot.Count == 1 &&
                 provider.Inputs.Count == 2, "Recovery continues from committed results without repeating tools");
+            var goalModel = new Stub([new Delta("checked")], [new Delta("complete")]);
+            var goalWorker = new Conversation("goals", new("test", new Dictionary<string, ModelProfile>
+                { ["test"] = new(goalModel, true) }), new Dictionary<string, ReadGrant>());
+            var job = new Master(restarted).Delegate(goalWorker, "verify", [new("match", _ =>
+                Task.FromResult(new Evidence(true, "match verified")))], new(), default);
+            await job.Completion;
+            var recoveredGoal = new Shared(new CheckpointStore(path)).Recover(goalWorker.Id, Fresh("goals"));
+            check(recoveredGoal.LastGoal is { Status: "complete", Outcome.Evaluation.Complete: true } saved &&
+                saved.Id == job.Id, "Goal evidence and final verdict survive restart");
         }
         finally { if (Directory.Exists(path)) Directory.Delete(path, true); }
     }

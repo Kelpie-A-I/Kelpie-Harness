@@ -2,8 +2,10 @@ using System.Text.Json;
 
 namespace Kelpie.Runtime;
 
+public sealed record GoalState(Guid Id, string Objective, string[] Requirements, string Status, Outcome? Outcome = null);
+
 public sealed record Checkpoint(int Version, Guid Id, string Project, string? Workspace,
-    SandboxScope Scope, ApprovalMode Approval, ActionMode Mode, TurnOptions? Options, SessionState State, Dictionary<string, Usage>? UsageByModel = null);
+    SandboxScope Scope, ApprovalMode Approval, ActionMode Mode, TurnOptions? Options, SessionState State, Dictionary<string, Usage>? UsageByModel = null, GoalState? Goal = null);
 
 public sealed class CheckpointStore
 {
@@ -69,6 +71,16 @@ public sealed class CheckpointStore
 public sealed partial class Conversation
 {
     private CheckpointStore? store;
+    public GoalState? LastGoal { get; private set; }
+
+    internal void RecordGoal(GoalState goal)
+    {
+        lock (sync)
+        {
+            LastGoal = goal;
+            Save();
+        }
+    }
 
     internal void Attach(CheckpointStore disk)
     {
@@ -89,7 +101,7 @@ public sealed partial class Conversation
     }
 
     private void Commit(SessionState state) => store?.Save(new(1, Id, Project, Permissions.Isolation.Root,
-        Permissions.Isolation.Scope, Approval, Mode, interrupted, state, ReportedUsage));
+        Permissions.Isolation.Scope, Approval, Mode, interrupted, state, ReportedUsage, LastGoal));
 
     internal void Recover(Checkpoint data)
     {
@@ -99,6 +111,7 @@ public sealed partial class Conversation
         Agent.Restore(data.State);
         foreach (var (model, usage) in data.UsageByModel ?? []) Accumulate(totals, model, usage);
         interrupted = data.Options;
+        LastGoal = data.Goal is { Status: "running" } pending ? pending with { Status = "interrupted" } : data.Goal;
         Mode = data.Mode;
         Id = data.Id;
         Notify("recovered", data.State.Messages.Length.ToString());

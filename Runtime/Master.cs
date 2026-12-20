@@ -26,8 +26,24 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
             throw new ArgumentException("Explicit criteria are required.");
         shared.Open(worker);
         var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
-        var task = Task.Run(() => Execute(worker, objective, checks, options, stop.Token, cost, maxAttempts), stop.Token);
-        var job = new Job(Guid.NewGuid(), worker, task, () =>
+        var state = new GoalState(Guid.NewGuid(), objective, checks.Select(x => x.Requirement).ToArray(), "running");
+        worker.RecordGoal(state);
+        var task = Task.Run(async () =>
+        {
+            try
+            {
+                stop.Token.ThrowIfCancellationRequested();
+                var outcome = await Execute(worker, objective, checks, options, stop.Token, cost, maxAttempts);
+                worker.RecordGoal(state with { Status = outcome.Evaluation.Complete ? "complete" : "pending", Outcome = outcome });
+                return outcome;
+            }
+            catch
+            {
+                worker.RecordGoal(state with { Status = stop.IsCancellationRequested ? "cancelled" : "failed" });
+                throw;
+            }
+        });
+        var job = new Job(state.Id, worker, task, () =>
         {
             try { stop.Cancel(); }
             catch (ObjectDisposedException) when (task.IsCompleted) { }
