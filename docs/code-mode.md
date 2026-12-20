@@ -36,7 +36,7 @@ return new { note, previous = Load<int>("matchCount") };
 | `Store(key, value)`, `Load<T>(key)`, `Delete(key)` | Session-scoped JSON state committed only on success |
 | `AllTools`, `SearchTools(query, limit)`, `DescribeTool(name)`, `DescribeNamespace(name)` | Inspect the permitted catalog |
 | `Tools.Read(keyOrPath)`, `Tools.Find(pattern, path)`, `Tools.Grep(pattern, path)`, `Tools.Ls(path)` | Read or discover resources |
-| `Tools.Write(path, content)`, `Tools.Edit(path, oldText, newText)`, `Tools.Bash(command, timeout)` | Request workspace operations subject to approval and scope |
+| `Tools.Write(path, content)`, `Tools.Edit(path, oldText, newText)`, `Tools.Shell(command, timeout)`, `Tools.Bash(command, timeout)`, `Tools.PowerShell(command, timeout)` | Request workspace operations subject to approval and scope |
 | `Tools.Todo(new { action = "list" })`, `Tools.AskUser(question)` | Access session tasks or wait for clarification |
 | `Tools.Call(name, args)` | Call a named operation and return a JsonElement |
 | `Models.All`, `Models.Classify(model, context)`, `Models.GenerateImages(model, context)` | Use explicitly registered SDK model callbacks with at most four concurrent calls |
@@ -75,7 +75,7 @@ binaries, bindings, API credentials and model caches outside that directory.
 A workspace is a shared trust boundary. Do not mount untrusted host sockets,
 hard links to private data, secrets or additional filesystems inside it.
 
-- **ReadOnly** excludes mutations and Bash for both direct and nested calls.
+- **ReadOnly** excludes mutations and shell commands for both direct and nested calls.
 - **Workspace** mounts the project into Linux tool workers, isolates networking
   and masks existing top-level .git, .env, .ssh and .kelpie entries. Native reads
   use read-only mounts. A workspace shell can write project files.

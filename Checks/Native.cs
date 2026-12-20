@@ -27,6 +27,7 @@ internal static class Native
                 check((await Call("grep", """{"pattern":"updated"}""")).Text.Contains("test:1:updated"), "Windows native search");
                 using var listener = new System.Diagnostics.ConsoleTraceListener(useErrorStream: true);
                 System.Diagnostics.Trace.Listeners.Add(listener);
+                Environment.SetEnvironmentVariable("KELPIE_TEST_PROBES", "1");
                 var tools = workspace.Tools(false);
                 check(!workspace.Tools(true).Keys.Intersect(["shell", "powershell", "bash"]).Any(),
                     "Read-only sessions hide all shells");

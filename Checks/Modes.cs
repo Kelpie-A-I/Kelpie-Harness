@@ -67,6 +67,10 @@ internal static class Modes
                 shellResult.RootElement.GetProperty("output").GetString()?.Trim() == "two" &&
                 !(await trusted.ExecuteAsync(new("id", "bash", "pwd"), token, true)).Success,
                 "Explicit host shell uses the project directory and respects per-turn restrictions");
+            var universal = await Call("shell", """{"command":"echo kelpie","timeout":10}""");
+            check(universal.Success && universal.Text.Contains("kelpie") &&
+                !(await Call("shell", "echo hello", true)).Success &&
+                !(await Call("powershell", "echo hello", true)).Success, "Shell aliases honor confinement and read-only mode");
             var shell = await Call("bash", "test ! -s .env && test ! -e /workspace/.git/secret && echo confined");
             check(shell.Success && shell.Text.Contains("confined"), "Shell sees only the sandbox");
             check((await Call("codemode", "return await Tools.Read(\"src/test.txt\");")).Text == "two",

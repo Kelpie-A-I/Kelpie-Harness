@@ -174,6 +174,8 @@ public static class Tools
     public static Task<JsonElement> Write(string path, string content) => Call("write", new { path, content });
     public static Task<JsonElement> Edit(string path, string oldText, string newText) =>
         Call("edit", new { path, oldText, newText });
+    public static Task<JsonElement> Shell(string command, int timeout = 30) => Call("shell", new { command, timeout });
+    public static Task<JsonElement> PowerShell(string command, int timeout = 30) => Call("powershell", new { command, timeout });
     public static Task<JsonElement> Bash(string command, int timeout = 30) => Call("bash", new { command, timeout });
     public static async Task<string> AskUser(string question) => (await Call("ask_user", question)).ToString();
     public static Task<JsonElement> Todo(object args) => Call("todo", args);

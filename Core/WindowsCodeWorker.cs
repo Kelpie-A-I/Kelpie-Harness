@@ -131,6 +131,11 @@ internal sealed class WindowsCodeWorker : IDisposable
         };
         if (shell != null)
         {
+            environment.Remove("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT");
+            environment["COMSPEC"] = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+            environment["SystemDrive"] = Path.GetPathRoot(windows)!.TrimEnd('\\');
+            environment["ProgramFiles"] = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            environment["PSModulePath"] = Path.Combine(bundle, "Modules");
             environment["PATH"] = bundle + ";" + Environment.SystemDirectory;
             environment["HOME"] = home;
             environment["POWERSHELL_TELEMETRY_OPTOUT"] = "1";

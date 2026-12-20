@@ -7,14 +7,13 @@ the agent loop can run without local execution tools.
 | --- | --- | --- | --- |
 | Linux | bubblewrap | bubblewrap and util-linux | /bin/bash |
 | macOS | sandbox-exec | sandbox-exec | /bin/bash |
-| Windows | Windows file broker | WSL 2 for Bash, AppContainer for Code Mode | Git for Windows in Program Files |
+| Windows | Windows file broker | AppContainer or explicitly configured WSL 2 | Git for Windows in Program Files |
 
 Isolated operations fail if the required backend is unavailable. The harness
 never switches an isolated operation to a host shell. Remove
 `KELPIE_RUNNER=docker` and `KELPIE_CONTAINER_USER` from older configurations.
 Linux and macOS select their sandbox automatically. Windows selects the file
-broker and Windows Code Mode worker automatically. Confined Bash requires an
-explicit WSL distribution.
+broker and Windows Code Mode worker automatically.
 
 ## Linux
 
@@ -44,7 +43,32 @@ only through the broker. A Job Object caps worker memory and process count
 and ends the worker on cancellation. If the native isolation setup fails,
 the call fails without launching an unrestricted worker.
 
-For confined Bash, or to opt into the WSL Code Mode worker, set `KELPIE_RUNNER=wsl` and set
+### Shell discovery
+
+The `shell` tool accepts `{command, timeout?}`. On Linux and macOS it runs
+Bash. On Windows in workspace scope, the first writable tool catalog probes
+PowerShell 7, Windows PowerShell and Bash inside AppContainer. Results are
+cached for the host process. Restart after changing installations or settings.
+The catalog describes the default shell and exposes working interpreters
+individually through `powershell` and `bash`. Read-only turns hide and reject
+all three tools. FullAccess keeps the existing host Git Bash policy for
+`shell` and `bash`.
+
+Set `KELPIE_BASH_PATH` to an absolute local executable to pin a native Bash.
+Otherwise discovery checks Git for Windows installations and the host PATH.
+Use trusted shell installation directories. A successful probe checks basic
+execution. External SDKs, installed modules and build tools may be absent.
+
+Each native shell runs on a disposable snapshot. The broker skips protected
+names and reparse points, rejects hard-linked files and bounds the copy to
+10,000 entries and 256 MiB. Changes disappear after the command. Use
+`write` or `edit` for persistent updates. A job limits the process tree to
+16 processes, 768 MiB per process and 1 GiB overall. Shell commands use
+the same approval checks as Bash.
+
+### Optional Linux environment
+
+For Linux Bash and the WSL Code Mode worker, set `KELPIE_RUNNER=wsl` and set
 `KELPIE_WSL_DISTRO` to the exact name of a trusted WSL 2 distribution.
 Install a bubblewrap release that supports `--size`, plus GNU coreutils,
 util-linux and Bash in that distribution.

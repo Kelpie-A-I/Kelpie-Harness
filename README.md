@@ -28,7 +28,7 @@ the product interface. A development console is available for local testing.
 
 Install the .NET 10 SDK. For the full suite, prepare an isolated worker
 using the [platform guide](docs/platforms.md). Linux uses bubblewrap and macOS
-uses sandbox-exec. Windows uses WSL 2 for confined Bash and AppContainer for Code Mode.
+uses sandbox-exec. Windows uses AppContainer for native shell commands and Code Mode. WSL 2 is optional.
 Start in the repository root.
 
 ```sh

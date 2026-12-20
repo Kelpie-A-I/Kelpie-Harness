@@ -49,6 +49,8 @@ internal sealed record WindowsShell(string PathName, bool PowerShell)
                 var result = shell.Run(null, ps ? "Write-Output kelpie_ready" : "echo kelpie_ready", 20, default)
                     .GetAwaiter().GetResult();
                 using var json = JsonDocument.Parse(result);
+                if (Environment.GetEnvironmentVariable("KELPIE_TEST_PROBES") == "1")
+                    System.Diagnostics.Trace.TraceInformation("Synthetic probe: {0}", result[..Math.Min(1800, result.Length)]);
                 System.Diagnostics.Trace.TraceInformation("Shell probe {0} returned {1}", shell.Name,
                     json.RootElement.GetProperty("exit_code").GetInt32());
                 if (json.RootElement.GetProperty("exit_code").GetInt32() == 0 &&
