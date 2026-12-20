@@ -1,0 +1,121 @@
+using System.ComponentModel;
+using System.Text;
+using System.Text.Json;
+
+namespace Kelpie;
+
+internal sealed record WindowsShell(string PathName, bool PowerShell)
+{
+    public string Name => Path.GetFileName(PathName);
+    internal static readonly Lazy<WindowsShell?> PS = new(() => Discover(true));
+    internal static readonly Lazy<WindowsShell?> Bash = new(() => Discover(false));
+
+    private static IEnumerable<string> Candidates(bool ps)
+    {
+        var program = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        var system = Environment.GetFolderPath(Environment.SpecialFolder.System);
+        if (!ps && Environment.GetEnvironmentVariable("KELPIE_BASH_PATH") is { Length: > 0 } configured)
+        {
+            yield return configured;
+            yield break;
+        }
+        if (ps) yield return Path.Combine(program, "PowerShell", "7", "pwsh.exe");
+        else
+        {
+            yield return Path.Combine(program, "Git", "usr", "bin", "bash.exe");
+            yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Git", "usr", "bin", "bash.exe");
+        }
+        var directories = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';')
+            .Select(x => x.Trim('"')).Where(x => Path.IsPathFullyQualified(x) && Path.GetPathRoot(x)?.Length == 3);
+        foreach (string directory in directories)
+        {
+            if (directory.Contains("WindowsApps", StringComparison.OrdinalIgnoreCase) ||
+                directory.StartsWith(system, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!ps && File.Exists(Path.Combine(directory, "git.exe")))
+                yield return Path.GetFullPath(Path.Combine(directory, "..", "usr", "bin", "bash.exe"));
+            yield return Path.Combine(directory, ps ? "pwsh.exe" : "bash.exe");
+        }
+        if (ps) yield return Path.Combine(system, "WindowsPowerShell", "v1.0", "powershell.exe");
+    }
+
+    private static WindowsShell? Discover(bool ps)
+    {
+        foreach (string candidate in Candidates(ps).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!File.Exists(candidate) || !Path.IsPathFullyQualified(candidate) || Path.GetPathRoot(candidate)?.Length != 3) continue;
+            var shell = new WindowsShell(candidate, ps);
+            try
+            {
+                var result = shell.Run(null, ps ? "Write-Output kelpie_ready" : "echo kelpie_ready", 20, default)
+                    .GetAwaiter().GetResult();
+                using var json = JsonDocument.Parse(result);
+                if (json.RootElement.GetProperty("exit_code").GetInt32() == 0 &&
+                    json.RootElement.GetProperty("output").GetString()?.Trim() == "kelpie_ready") return shell;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or
+                OperationCanceledException or System.Runtime.InteropServices.COMException)
+            {
+                System.Diagnostics.Trace.TraceWarning("Shell probe failed for {0}: {1}", shell.Name, ex.GetType().Name);
+            }
+        }
+        return null;
+    }
+
+    internal (string Exe, string Arguments) Prepare(string bundle, string command, CancellationToken token)
+    {
+        string exe = PathName;
+        if (!Name.Equals("powershell.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            string source = Path.GetDirectoryName(PathName)!;
+            if (!PowerShell && File.Exists(Path.Combine(source, "..", "usr", "bin", "bash.exe")))
+                source = Path.GetFullPath(Path.Combine(source, "..", "usr", "bin"));
+            foreach (string file in Directory.EnumerateFiles(source))
+            {
+                token.ThrowIfCancellationRequested();
+                if (Path.GetExtension(file).ToLowerInvariant() is ".dll" or ".exe" or ".json" or ".ps1xml")
+                    File.Copy(file, Path.Combine(bundle, Path.GetFileName(file)));
+            }
+            exe = Path.Combine(bundle, Name);
+        }
+        if (PowerShell)
+        {
+            string script = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n" + command;
+            return (exe, "-NoLogo -NoProfile -NonInteractive -EncodedCommand " +
+                Convert.ToBase64String(Encoding.Unicode.GetBytes(script)));
+        }
+        File.WriteAllText(Path.Combine(bundle, "command.sh"), command.Replace("\r\n", "\n"));
+        return (exe, "--noprofile --norc ../Worker/command.sh");
+    }
+
+    public async Task<string> Run(string? root, string text, int timeout, CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(timeout));
+        try
+        {
+            using var child = new WindowsCodeWorker(null, text, deadline.Token, this, root);
+            using var stop = deadline.Token.Register(child.Stop);
+            child.Input.Close();
+            var stdout = Read(child.Output);
+            var stderr = Read(child.Error);
+            await child.Process.WaitForExitAsync(deadline.Token);
+            child.Stop();
+            var output = await stdout + await stderr;
+            deadline.Token.ThrowIfCancellationRequested();
+            bool truncated = output.Length > 1048576;
+            return JsonSerializer.Serialize(new { output = truncated ? output[..1048576] : output,
+                truncated, exit_code = child.Process.ExitCode });
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested) { throw new IOException("Shell timed out."); }
+    }
+
+    private static async Task<string> Read(StreamReader reader)
+    {
+        var result = new StringBuilder();
+        char[] buffer = new char[4096];
+        int count;
+        while ((count = await reader.ReadAsync(buffer)) > 0)
+            result.Append(buffer, 0, Math.Min(count, 1048577 - result.Length));
+        return result.ToString();
+    }
+}

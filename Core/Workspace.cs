@@ -36,7 +36,14 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             {
                 tools["write"] = "Write a file using {path,content}.";
                 tools["edit"] = "Replace a unique literal using {path,oldText,newText}.";
-                tools["bash"] = "Run {command,timeout?} in the configured sandbox.";
+                const string isolated = "Run {command,timeout?} in a disposable workspace copy. Use write or edit to persist changes.";
+                if (OperatingSystem.IsWindows() && WindowsShell.PS.Value is { } ps)
+                    tools["powershell"] = ps.Name + ". " + isolated;
+                if (!OperatingSystem.IsWindows() || WslRunner.Enabled || Isolation.Scope == SandboxScope.FullAccess)
+                    tools["bash"] = "Run {command,timeout?} in the configured Bash environment.";
+                else if (WindowsShell.Bash.Value != null) tools["bash"] = isolated;
+                if (tools.TryGetValue(Isolation.DefaultShell, out var description))
+                    tools["shell"] = Isolation.DefaultShell + ". " + description;
             }
         }
         foreach (var key in Catalog(readOnly))

@@ -25,7 +25,13 @@ internal static class Native
                 check(!(await Call("read", ".ENV")).Success && !(await Call("read", "test:stream")).Success &&
                     !(await Call("write", """{"path":"..\\outside","content":"bad"}""")).Success, "Windows blocks protected names, streams and traversal");
                 check((await Call("grep", """{"pattern":"updated"}""")).Text.Contains("test:1:updated"), "Windows native search");
-                check(!(await Call("bash", "echo confined")).Success, "Windows requires WSL for confined Bash");
+                var tools = workspace.Tools(false);
+                foreach (string tool in new[] { "shell", "powershell", "bash" })
+                {
+                    Console.WriteLine($"{tool}: {tools.GetValueOrDefault(tool)}");
+                    var response = await Call(tool, "echo confined");
+                    check(response.Success && response.Text.Contains("confined"), "Windows confined " + tool);
+                }
                 using var listener = new System.Diagnostics.ConsoleTraceListener(useErrorStream: true);
                 System.Diagnostics.Trace.Listeners.Add(listener);
                 var native = await Call("codemode", "return await Tools.Read(\"test\");");

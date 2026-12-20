@@ -23,18 +23,22 @@ internal sealed class WindowsCodeWorker : IDisposable
     public StreamWriter Input { get; private set; } = null!;
     public StreamReader Output { get; private set; } = null!;
 
-    public WindowsCodeWorker(DirectoryInfo runtime, string worker, CancellationToken token)
+    public StreamReader Error { get; private set; } = null!;
+
+    public WindowsCodeWorker(DirectoryInfo? runtime, string worker, CancellationToken token,
+        WindowsShell? shell = null, string? root = null)
     {
         try
         {
             Marshal.ThrowExceptionForHR(CreateAppContainerProfile(profile, profile, "Kelpie Code Mode", 0, 0, out var sid));
             created = true;
-            try { Launch(sid, runtime, worker, token); }
+            try { Launch(sid, runtime, worker, token, shell, root); }
             finally { FreeSid(sid); }
             Input = new StreamWriter(input, new UTF8Encoding(false)) { AutoFlush = true };
             Output = new StreamReader(output, Encoding.UTF8);
             // Drain stderr without forwarding diagnostics from the untrusted worker.
-            _ = DrainErrorsAsync();
+            if (shell == null) _ = DrainErrorsAsync();
+            else Error = new StreamReader(error, Encoding.UTF8);
         }
         catch (Exception exception)
         {
@@ -58,7 +62,7 @@ internal sealed class WindowsCodeWorker : IDisposable
         catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }
     }
 
-    private void Launch(nint sid, DirectoryInfo runtime, string worker, CancellationToken token)
+    private void Launch(nint sid, DirectoryInfo? runtime, string worker, CancellationToken token, WindowsShell? shell, string? root)
     {
         Check(ConvertSidToStringSidW(sid, out var sidText));
         string home;
@@ -72,21 +76,33 @@ internal sealed class WindowsCodeWorker : IDisposable
 
         string scratch = Directory.CreateDirectory(Path.Combine(home, "Temp")).FullName;
         string bundle = Directory.CreateDirectory(Path.Combine(home, "Worker")).FullName;
-        CopyFiles(worker, bundle, token);
-        // Stage the selected framework so the restricted token needs no access
-        // to a developer's SDK or private application installation directory.
-        string dotnet = runtime.Parent!.Parent!.Parent!.FullName;
-        string stagedRuntime = Directory.CreateDirectory(Path.Combine(home, "Runtime")).FullName;
-        File.Copy(Path.Combine(dotnet, "dotnet.exe"), Path.Combine(stagedRuntime, "dotnet.exe"));
-        string fxr = Path.Combine(dotnet, "host", "fxr", runtime.Name);
-        CopyFiles(fxr, Path.Combine(stagedRuntime, "host", "fxr", runtime.Name), token);
-        CopyFiles(runtime.FullName, Path.Combine(stagedRuntime, "shared", "Microsoft.NETCore.App", runtime.Name), token);
+        string exe, arguments;
+        if (shell != null)
+        {
+            (exe, arguments) = shell.Prepare(bundle, worker, token);
+            if (root != null) WindowsFiles.Snapshot(root, scratch, token);
+        }
+        else
+        {
+            CopyFiles(worker, bundle, token);
+            // Stage the selected framework so the restricted token needs no access
+            // to a developer's SDK or private application installation directory.
+            string dotnet = runtime!.Parent!.Parent!.Parent!.FullName;
+            string stagedRuntime = Directory.CreateDirectory(Path.Combine(home, "Runtime")).FullName;
+            File.Copy(Path.Combine(dotnet, "dotnet.exe"), Path.Combine(stagedRuntime, "dotnet.exe"));
+            string fxr = Path.Combine(dotnet, "host", "fxr", runtime.Name);
+            CopyFiles(fxr, Path.Combine(stagedRuntime, "host", "fxr", runtime.Name), token);
+            CopyFiles(runtime.FullName, Path.Combine(stagedRuntime, "shared", "Microsoft.NETCore.App", runtime.Name), token);
+            exe = Path.Combine(stagedRuntime, "dotnet.exe");
+            arguments = $"\"{Path.Combine(bundle, "ScriptWorker.dll")}\"";
+        }
 
         job = CreateJobObjectW(0, null);
         Check(!job.IsInvalid);
         var limits = new JobLimits
         {
-            Basic = new() { Flags = 0x2000 | 0x8 | 0x100, ActiveProcesses = 1 },
+            Basic = new() { Flags = 0x2000 | 0x8 | 0x100 | 0x200, ActiveProcesses = shell == null ? 1u : 16u },
+            JobMemory = 1073741824,
             ProcessMemory = (nuint)(768 * 1024 * 1024)
         };
         Check(SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf<JobLimits>()));
@@ -113,6 +129,13 @@ internal sealed class WindowsCodeWorker : IDisposable
             ["USERPROFILE"] = home,
             ["WINDIR"] = windows
         };
+        if (shell != null)
+        {
+            environment["PATH"] = bundle + ";" + Environment.SystemDirectory;
+            environment["HOME"] = home;
+            environment["POWERSHELL_TELEMETRY_OPTOUT"] = "1";
+            environment["POWERSHELL_UPDATECHECK"] = "Off";
+        }
         var env = Marshal.StringToHGlobalUni(string.Join("\0", environment.Select(pair => pair.Key + "=" + pair.Value)) + "\0");
         bool initialized = false;
         try
@@ -133,8 +156,8 @@ internal sealed class WindowsCodeWorker : IDisposable
                 Info = new() { Size = Marshal.SizeOf<StartupEx>(), Flags = 0x100, Input = stdin, Output = stdout, Error = stderr },
                 Attributes = list
             };
-            string exe = Path.Combine(stagedRuntime, "dotnet.exe");
-            var command = new StringBuilder($"\"{exe}\" \"{Path.Combine(bundle, "ScriptWorker.dll")}\"");
+            var command = new StringBuilder($"\"{exe}\" {arguments}");
+            token.ThrowIfCancellationRequested();
             Check(CreateProcessW(exe, command, 0, 0, true, ExtendedStartup | UnicodeEnvironment | Suspended | NoWindow,
                 env, scratch, ref startup, out var child));
             using var process = new SafeFileHandle(child.Process, true);

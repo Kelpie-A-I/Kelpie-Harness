@@ -160,7 +160,7 @@ internal sealed class CodeMode
                     var result = await invoke(new($"{call.Id}.{id}", name, resource), ct);
                     ok = result.Success;
                     value = result.Text;
-                    if (ok && name is "bash" or "tool_search" or "todo" || ok && name.StartsWith("mcp__"))
+                    if (ok && name is "bash" or "shell" or "powershell" or "tool_search" or "todo" || ok && name.StartsWith("mcp__"))
                         value = JsonSerializer.Deserialize<JsonElement>(result.Text);
                 }
             }
