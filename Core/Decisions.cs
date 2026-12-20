@@ -49,12 +49,12 @@ public sealed record TurnOptions(string? Model = null, string[]? Skills = null,
     int MaxCalls = 64, int MaxTurns = 64, bool ParallelReads = false, string? SystemPrompt = null,
     bool EvaluationOnly = false, string[]? Images = null, bool ExtractContext = false,
     int ContextTokenBudget = 24000, bool SummarizeOverflow = false,
-    int? KeepRecentTokens = null, int ReserveTokens = 0);
+    int? KeepRecentTokens = null, int ReserveTokens = 0, int MaxSubagents = 0, bool AllowSubagentWrites = false);
 public sealed record Instructions(string Text, string? Effort = null,
     IReadOnlyDictionary<string, string>? Tools = null,
     int? ThinkingTokens = null, string? CacheId = null) : Message;
 public sealed record Activity(string Kind, string Detail = "", Message? Message = null, ReadCall? Call = null,
-    IReadOnlyList<Result>? ToolResults = null);
+    IReadOnlyList<Result>? ToolResults = null, Guid? SubagentId = null);
 
 public sealed class ModelCatalog(string projectDefault, IReadOnlyDictionary<string, ModelProfile> models)
 {

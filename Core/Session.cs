@@ -4,7 +4,7 @@ using System.Text;
 
 namespace Kelpie;
 
-public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionModel? advisor = null,
+public sealed partial class Session(ModelCatalog models, Workspace workspace, IDecisionModel? advisor = null,
     IReadOnlyDictionary<string, Skill>? enabled = null, Action<Activity>? report = null, AgentHooks? hooks = null, ToolArchive? archive = null)
 {
     public Session(ILanguageModel model, Workspace workspace)
@@ -121,6 +121,8 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
             };
             if (options.EvaluationOnly || blocked || hooks?.BeforeTool != null && !await hooks.BeforeTool(call, token))
                 result = new(call.Id, false, "Tool disabled by session policy.");
+            else if (call.Name == "subagent")
+                result = await DelegateAsync(call, options, token);
             else if (call.Name == "skill" && options.Skills == null &&
                 skills.TryGetValue(call.Resource, out var skill))
                 result = new(call.Id, true, await skill.Load(token));
@@ -129,6 +131,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
             else
             {
                 Dictionary<string, string> extras = [];
+                if (options.MaxSubagents > 0) extras["subagent"] = DelegationHelp;
                 if (history.Length > 0) extras["recall"] = OutputDigest.Help;
                 if (skills.Count > 0 && options.Skills == null) extras["skill"] = "Load an enabled skill by name.";
                 result = await workspace.ExecuteAsync(call, token, options.ReadOnly, advisor, report,
@@ -199,7 +202,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
         [EnumeratorCancellation] CancellationToken token = default)
     {
         User? next = input == null ? null : new(input) { Images = options.Images };
-        if (options.ReserveTokens < 0 || options.ContextTokenBudget < 256 ||
+        if (options.MaxSubagents is < 0 or > 8 || options.ReserveTokens < 0 || options.ContextTokenBudget < 256 ||
             options.ReserveTokens > options.ContextTokenBudget - 256 ||
             options.KeepRecentTokens is < 1 || options.KeepRecentTokens >= options.ContextTokenBudget - options.ReserveTokens || !Enum.IsDefined(options.Mode) || !Enum.IsDefined(options.CodeMode) ||
             options.MaxCalls is < 1 or > 1024 || options.MaxTurns is < 1 or > 1024)
@@ -210,6 +213,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
         lock (lifecycle)
         {
             if (active != null) throw new InvalidOperationException("This session is busy.");
+            delegated = 0;
             active = stop;
             idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
         }
@@ -232,6 +236,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
             var prompt = input ?? history.OfType<User>().Last().Text;
             await EmitAsync(new("agent_start"));
             var (name, profile) = await models.SelectAsync(options.Model, prompt, advisor, token);
+            options = options with { Model = name };
             await EmitAsync(new("model", name));
             bool compact = (options.ExtractContext || options.SummarizeOverflow) && !options.EvaluationOnly;
             var context = compact ? history : await Turn.ContextAsync(history, options, advisor, token);
@@ -320,7 +325,8 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
                     await AddAsync(result);
                 }
 
-                if (options.ParallelReads && calls.Count > 1 && calls.All(workspace.CanRunInParallel))
+                if (options.ParallelReads && calls.Count > 1 && (calls.All(workspace.CanRunInParallel) ||
+                    !options.AllowSubagentWrites && calls.All(c => c.Name == "subagent")))
                 {
                     var results = await Task.WhenAll(calls.Select(call => Dispatch(call, options, token)));
                     foreach (var result in results) await AddResultAsync(result);

@@ -18,6 +18,7 @@ internal static class Functions
                 "grep" or "find" => "pattern path?",
                 "ls" => "path?",
                 "todo" => "action id? text? status?",
+                "subagent" => "task role?",
                 "ask_user" => "question",
                 "codemode" => "code",
                 "tool_search" => "query",
@@ -47,7 +48,7 @@ internal static class Functions
         "codemode" => new { code = call.Resource },
         "ask_user" => new { question = call.Resource },
         "tool_search" => new { query = call.Resource },
-        "bash" or "write" or "edit" or "todo" or "ls" or "find" or "grep" when call.Resource.StartsWith('{')
+        "subagent" or "bash" or "write" or "edit" or "todo" or "ls" or "find" or "grep" when call.Resource.StartsWith('{')
             => JsonSerializer.Deserialize<JsonElement>(call.Resource),
         "read" when call.Resource.StartsWith('{') && IsFileRequest(call.Resource)
             => JsonSerializer.Deserialize<JsonElement>(call.Resource),
