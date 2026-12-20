@@ -8,6 +8,10 @@ public sealed class Ollama(HttpClient client, string model) : ILanguageModel
     private static object Encode(Message message) => message switch
     {
         Instructions instructions => new { role = "system", content = instructions.Text },
+        User { Images: { } images } user => new
+        {
+            role = "user", content = user.Text, images = images.Select(url => url[(url.IndexOf(',') + 1)..])
+        },
         User user => new { role = "user", content = user.Text },
         Assistant { Calls.Count: > 0 } answer => new
         {

@@ -82,6 +82,22 @@ internal static class Integration
             "A consumer observes and answers questions separately from approvals");
 
         using var http = new HttpClient(new Transport());
+        http.BaseAddress = new Uri("https://fixture.invalid/");
+        string[] images = ["data:image/png;base64,iVBORw=="];
+        var picture = new User("describe") { Images = images };
+        images[0] = "https://fixture.invalid/image";
+        try
+        {
+            _ = new User("invalid") { Images = images };
+            throw new InvalidOperationException("Remote image accepted.");
+        }
+        catch (ArgumentException) { check(true, "Remote image URLs are rejected"); }
+        foreach (ILanguageModel model in new ILanguageModel[]
+            { new Chat(http, new Uri(http.BaseAddress, "vision"), "vision"), new Ollama(http, "vision") })
+        {
+            var visionEvents = await model.StreamAsync([picture], token).ToListAsync(token);
+            check(visionEvents.OfType<Delta>().Single().Text == "ok", $"{model.GetType().Name} preserves inline image input");
+        }
         var snap = new Snap(http, "fixture");
         check(await snap.Suggest(Decision.Goal, "test", ["pending", "complete"], token) == "complete",
             "Snap maps typed choice responses to allowed options");
@@ -291,6 +307,13 @@ internal static class Integration
             }
             string result = request.RequestUri!.AbsolutePath switch
             {
+                "/vision" when json.RootElement.GetProperty("messages")[0].GetProperty("content")[1]
+                    .GetProperty("image_url").GetProperty("url").GetString() == "data:image/png;base64,iVBORw==" => """
+                    data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}
+                    data: [DONE]
+                    """,
+                "/api/chat" when json.RootElement.GetProperty("messages")[0].GetProperty("images")[0]
+                    .GetString() == "iVBORw==" => """{"message":{"content":"ok"},"done":true}""",
                 "/v1/systemone" when body.Contains("criteria") && request.Headers.Authorization?.Parameter == "fixture" =>
                     """{"answers":{"selection":{"choice":"option_1","confidence":0.98}}}""",
                 "/mcp" or "/mcp-events" => json.RootElement.GetProperty("method").GetString() switch

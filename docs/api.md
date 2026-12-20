@@ -155,3 +155,12 @@ Set `"VerifyDiscovery": true` on a tool or control binding to check the configur
 name against the current catalog before each invocation. This costs additional
 round trips. Discovery never grants permissions or changes fixed arguments.
 Duplicate names, repeated cursors and catalogs exceeding 64 pages or 4096 tools fail closed.
+
+### Image input
+
+For a new prompt, set `options.images` to up to four inline base64 data URLs
+(PNG, JPEG, GIF or WebP, 8 MiB total including encoding). Supply a text prompt
+and select a vision-capable model. The harness checks the envelope and base64.
+The provider decodes the image. Chat uses image_url parts and Ollama receives
+raw base64. Images remain in user messages, including events and snapshots.
+A later model switch can send retained images to the new provider.

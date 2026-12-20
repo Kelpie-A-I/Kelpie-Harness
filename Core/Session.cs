@@ -166,6 +166,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
     private async IAsyncEnumerable<string> LoopAsync(string? input, TurnOptions options,
         [EnumeratorCancellation] CancellationToken token = default)
     {
+        User? next = input == null ? null : new(input) { Images = options.Images };
         if (!Enum.IsDefined(options.Mode) || !Enum.IsDefined(options.CodeMode) ||
             options.MaxCalls is < 1 or > 1024 || options.MaxTurns is < 1 or > 1024)
             throw new ArgumentException("Invalid mode or budget.");
@@ -214,7 +215,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
                 await EmitAsync(new("context_compacted", history.Length.ToString()));
             }
             var ids = new HashSet<string>();
-            User? next = input == null ? null : new(input);
+
             while (true)
             {
                 token.ThrowIfCancellationRequested();
