@@ -79,5 +79,5 @@ A verifier is a trusted host function. A failed mandatory check cannot be
 overridden by either model. Jobs do not create permanent bots. The session
 API is a single-user integration boundary. A project label is organizational
 and does not provide tenant isolation. Sessions, subscriptions and job logs
-are held in memory. Production deployments need retention limits and
+are held in memory by default. Optional session checkpoints support restart recovery. Production deployments need retention limits and
 persistent recovery appropriate to their threat model.

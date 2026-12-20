@@ -31,6 +31,38 @@ internal static class Workflows
         }
     }
 
+    public static async Task Recovery(Action<bool,string> check)
+    {
+        string path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        try
+        {
+            var provider = new Stub([new Request(new("add", "todo", """{"action":"add","id":"1","text":"Confirm"}"""))],
+                [new Delta("finished")]);
+            var models = new ModelCatalog("test", new Dictionary<string, ModelProfile> { ["test"] = new(provider, true) });
+            Conversation Fresh(string project) => new(project, models, new Dictionary<string, ReadGrant>());
+            var first = new Shared(new CheckpointStore(path));
+            var original = first.Open(Fresh("one"));
+            using var stop = new CancellationTokenSource();
+            original.Agent.TurnCommitted += _ => stop.Cancel();
+            try { await original.RunAsync("track", new(), stop.Token); }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            var restarted = new Shared(new CheckpointStore(path));
+            check(restarted.Saved("one").Single() == original.Id && !restarted.Saved("two").Any(),
+                "Disk checkpoints survive registry replacement and filter by project");
+            try
+            {
+                restarted.Recover(original.Id, Fresh("two"));
+                check(false, "Cross-project restore must fail");
+            }
+            catch (InvalidOperationException) { check(true, "A different project cannot restore the checkpoint"); }
+            var resumed = restarted.Recover(original.Id, Fresh("one"));
+            check(resumed.Agent.History.Last() is Result { Success:true } &&
+                await resumed.ContinueAsync(new()) == "finished" && resumed.Permissions.Todos.Snapshot.Count == 1 &&
+                provider.Inputs.Count == 2, "Recovery continues from committed results without repeating tools");
+        }
+        finally { if (Directory.Exists(path)) Directory.Delete(path, true); }
+    }
+
     public static async Task Run(Action<bool,string> check)
     {
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(180));

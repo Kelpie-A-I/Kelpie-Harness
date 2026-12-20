@@ -16,7 +16,7 @@ public sealed partial class Conversation
     private readonly List<Channel<Event>> subscribers = [];
     private CancellationTokenSource? current;
     public Session Agent { get; }
-    public Guid Id { get; } = Guid.NewGuid();
+    public Guid Id { get; private set; } = Guid.NewGuid();
     public string Project { get; }
     public Workspace Permissions { get; }
     public ApprovalMode Approval { get; }
@@ -113,6 +113,7 @@ public sealed partial class Conversation
             if (mode is not (ActionMode.Build or ActionMode.Plan or ActionMode.Ask))
                 throw new ArgumentException("Use the goal endpoint to start a goal.");
             Mode = mode;
+            Save();
             Publish(new("mode", mode.ToString()), null);
         }
     }
@@ -152,7 +153,7 @@ public sealed partial class Conversation
             await foreach (var chunk in stream) text.Append(chunk);
             return text.ToString();
         }
-        finally { lock (sync) current = null; }
+        finally { lock (sync) { current = null; Save(); } }
     }
 
     public Task<string> AskAsync(string task, TurnOptions options, CancellationToken token = default)
@@ -163,11 +164,31 @@ public sealed partial class Conversation
             options with { ReadOnly = true, Mode = ActionMode.Plan }, token);
 }
 
-public sealed class Shared
+public sealed class Shared(CheckpointStore? disk = null)
 {
+    private readonly object registration = new();
+    public IEnumerable<Guid> Saved(string project) => disk?.List(project) ?? [];
+
+    public Conversation Recover(Guid id, Conversation fresh)
+    {
+        lock (registration)
+        {
+            if (disk == null || conversations.ContainsKey(id) || fresh.Busy || conversations.ContainsKey(fresh.Id))
+                throw new InvalidOperationException("Recovery unavailable.");
+            fresh.Recover(disk.Read(id));
+            return Open(fresh);
+        }
+    }
     private readonly ConcurrentDictionary<Guid, Conversation> conversations = new();
     public Conversation Open(Conversation conversation)
-        => conversations.GetOrAdd(conversation.Id, conversation);
+    {
+        lock (registration)
+        {
+            if (conversations.TryGetValue(conversation.Id, out var existing)) return existing;
+            if (disk != null) conversation.Attach(disk);
+            return conversations.GetOrAdd(conversation.Id, conversation);
+        }
+    }
     public bool TryGet(Guid id, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Conversation? session)
         => conversations.TryGetValue(id, out session);
     public Conversation Get(Guid id) => conversations[id];

@@ -72,10 +72,15 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         lock (lifecycle)
         {
             if (active != null) throw new InvalidOperationException("Cannot checkpoint an active run.");
-            return new(history.ToArray(), workspace.Todos.Snapshot.ToArray(), workspace.Scripts.Snapshot(),
-                workspace.Scripts.SavedOutputs(), steering.ToArray(), followUps.ToArray(), SteeringMode, FollowUpMode);
+            return Snapshot();
         }
     }
+
+    private SessionState Snapshot() =>
+        new(history.ToArray(), workspace.Todos.Snapshot.ToArray(), workspace.Scripts.Snapshot(),
+                workspace.Scripts.SavedOutputs(), steering.ToArray(), followUps.ToArray(), SteeringMode, FollowUpMode);
+
+    public event Action<SessionState>? TurnCommitted;
 
     public void Restore(SessionState snapshot)
     {
@@ -354,6 +359,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 Volatile.Write(ref history, (Message[])[.. history, .. pending]);
                 context = [.. context, .. pending];
                 pending.Clear();
+                TurnCommitted?.Invoke(Snapshot());
                 var decision = hooks?.FinishTurn == null ? TurnDecision.Default :
                     await hooks.FinishTurn(History, token);
                 await EmitAsync(new("turn_end", Message: answer, ToolResults: toolResults.AsReadOnly()));

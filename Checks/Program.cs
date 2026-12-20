@@ -86,6 +86,7 @@ catch (OperationCanceledException)
 await Integration.Run(Check);
 await WindowChecks.Run(Check);
 await SubagentChecks.Run(Check);
+await Workflows.Recovery(Check);
 if (args is ["--portable"]) return;
 await Modes.Run(Check);
 await Workflows.Run(Check);

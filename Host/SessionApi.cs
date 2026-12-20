@@ -127,15 +127,25 @@ internal static class SessionApi
             return Results.Ok(LocalCatalog.Model);
         });
 
-        api.MapPost("/", (Start start, Shared state, Configuration config) =>
+        api.MapGet("/saved", (string project, Shared state) => Results.Ok(state.Saved(project).ToArray()));
+
+        api.MapPost("/", (Start start, Shared state, Configuration config, Guid? recover) =>
         {
             if (string.IsNullOrWhiteSpace(start.Project) || !Enum.IsDefined(start.Approval) || !config.Allows(start.Sandbox))
                 return Results.BadRequest();
             var profiles = config.Models();
             if (profiles.Count == 0) return Results.Conflict("Install or configure a model first.");
             if (!config.Supports(start.Snap, start.DecisionModel)) return Results.Conflict("Decision model unavailable or conflicting.");
-            var conversation = state.Open(config.Open(start.Project, start.Approval, start.Snap, start.Sandbox, start.DecisionModel));
-            return Results.Ok(new { conversation.Id, Models = profiles.Keys });
+            var fresh = config.Open(start.Project, start.Approval, start.Snap, start.Sandbox, start.DecisionModel);
+            try
+            {
+                var conversation = recover is Guid id ? state.Recover(id, fresh) : state.Open(fresh);
+                return Results.Ok(new { conversation.Id, Models = profiles.Keys });
+            }
+            catch (FileNotFoundException) { return Results.NotFound(); }
+            catch (InvalidOperationException) { return Results.Conflict(); }
+            catch (Exception ex) when (ex is JsonException or InvalidDataException)
+            { return Results.UnprocessableEntity("Invalid checkpoint."); }
         });
 
         api.MapGet("/{id:guid}/events", (Guid id, long? after, Shared state, CancellationToken token) =>
@@ -165,6 +175,7 @@ internal static class SessionApi
                     case "ask": return Results.Ok(await session.AskAsync(command.Text, options, token));
                     case "todo":
                         var update = await session.UpdateTodoAsync(command.Text, token);
+                        session.Save();
                         return update.Success ? Results.Ok(session.Permissions.Todos.Snapshot) : Results.BadRequest();
                     case "mode":
                         if (!Enum.TryParse<ActionMode>(command.Text, true, out var mode)) return Results.BadRequest();
@@ -181,6 +192,7 @@ internal static class SessionApi
                         break;
                     default: return Results.BadRequest();
                 }
+                session.Save();
                 return Results.NoContent();
             }
             catch (InvalidOperationException) { return Results.Conflict(); }

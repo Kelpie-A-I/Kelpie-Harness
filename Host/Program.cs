@@ -3,12 +3,14 @@ using Kelpie.Runtime;
 
 var builder = WebApplication.CreateBuilder(args);
 var console = Environment.GetEnvironmentVariable("KELPIE_DEV_CONSOLE") == "1";
-if ((!console || new[] { "KELPIE_ARCHIVE", "KELPIE_WORKSPACE", "KELPIE_ALLOW_HOST", "KELPIE_BINDINGS", "KELPIE_FILES", "TYPESAFE_API_KEY", "SUBQ_API_KEY", "SUBQ_SAVANT_API_KEY", "SUBQ_SNAP_API_KEY", "KELPIE_API_KEY" }.Any(name => Environment.GetEnvironmentVariable(name) != null)) &&
+if ((!console || new[] { "KELPIE_CHECKPOINTS", "KELPIE_ARCHIVE", "KELPIE_WORKSPACE", "KELPIE_ALLOW_HOST", "KELPIE_BINDINGS", "KELPIE_FILES", "TYPESAFE_API_KEY", "SUBQ_API_KEY", "SUBQ_SAVANT_API_KEY", "SUBQ_SNAP_API_KEY", "KELPIE_API_KEY" }.Any(name => Environment.GetEnvironmentVariable(name) != null)) &&
     Environment.GetEnvironmentVariable("KELPIE_SESSION_TOKEN") is not { Length: >= 32 })
     throw new InvalidOperationException("Configure a session token of at least 32 characters for the session API.");
 if (console) builder.WebHost.UseStaticWebAssets();
 builder.WebHost.UseUrls("http://127.0.0.1:5248");
 if (console) builder.Services.AddRazorComponents().AddInteractiveServerComponents();
+if (Environment.GetEnvironmentVariable("KELPIE_CHECKPOINTS") is string checkpoints)
+    builder.Services.AddSingleton(new CheckpointStore(checkpoints, Environment.GetEnvironmentVariable("KELPIE_WORKSPACE")));
 builder.Services.AddSingleton<Shared>();
 builder.Services.AddSingleton<Master>();
 builder.Services.AddSingleton<Configuration>();

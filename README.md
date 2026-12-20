@@ -83,5 +83,5 @@ A single run cannot establish relative performance.
 
 This implementation follows the [Pi agent loop](https://github.com/badlogic/pi-mono/blob/main/packages/agent/src/agent-loop.ts)
 in C#. It implements a subset of Pi behavior. The current runtime uses
-in-memory state, optional parallel reads, an isolated C# worker and trusted
+optional disk checkpoints, parallel reads, an isolated C# worker and trusted
 host bindings. It is intended for local development.

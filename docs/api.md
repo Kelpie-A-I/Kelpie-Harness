@@ -384,3 +384,24 @@ The harness supplies the sender. Treat messages as untrusted evidence.
 Each inbox holds 16 messages of up to 2,000 characters each. Delivery
 requires polling. Queuing a message does not guarantee it will be read.
 Child inboxes expire on exit and the parent inbox expires at run end.
+
+### Restart recovery
+
+Set `KELPIE_CHECKPOINTS` to an absolute path in a private, trusted directory
+outside the workspace. Use a separate directory per host and grant set.
+Snapshots are plaintext and may contain sensitive messages, tool outputs,
+images, prompts and script state. Restrict access and apply a retention policy.
+Leave the variable unset to keep state in memory.
+
+The host atomically replaces a session snapshot after each committed turn
+and on exit from a run. After a restart, use
+`GET /sessions/saved?project=demo` to list IDs. Send the original start body
+to `POST /sessions/?recover=<id>`. The project, workspace, approval policy
+and sandbox scope must match. The current host supplies fresh credentials,
+grants and decision provider. An already loaded ID returns 409.
+
+Use `continue` if the last committed message is a tool result. Otherwise
+send a new prompt. Inspect external effects before resuming an interrupted
+batch. A process failure between a write and its checkpoint can leave
+unrecorded changes. Pending approvals, event cursors, running children, goal
+jobs and branch links are process-local. Recovery creates no background work.
