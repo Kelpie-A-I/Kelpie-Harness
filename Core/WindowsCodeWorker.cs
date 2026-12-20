@@ -108,7 +108,8 @@ internal sealed class WindowsCodeWorker : IDisposable
         Check(SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf<JobLimits>()));
 
         nuint size = 0;
-        InitializeProcThreadAttributeList(0, 3, 0, ref size);
+        int attributes = shell == null ? 3 : 2;
+        InitializeProcThreadAttributeList(0, attributes, 0, ref size);
         if (size == 0) Check(false);
         var list = Marshal.AllocHGlobal(checked((nint)size));
         var caps = Marshal.AllocHGlobal(Marshal.SizeOf<Capabilities>());
@@ -145,12 +146,12 @@ internal sealed class WindowsCodeWorker : IDisposable
         bool initialized = false;
         try
         {
-            Check(InitializeProcThreadAttributeList(list, 3, 0, ref size));
+            Check(InitializeProcThreadAttributeList(list, attributes, 0, ref size));
             initialized = true;
             Marshal.StructureToPtr(new Capabilities { Sid = sid }, caps, false);
             Check(UpdateProcThreadAttribute(list, 0, SecurityCapabilities, caps, (nuint)Marshal.SizeOf<Capabilities>(), 0, 0));
             Marshal.WriteInt32(policy, 1); // PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT
-            Check(UpdateProcThreadAttribute(list, 0, PackagePolicy, policy, sizeof(uint), 0, 0));
+            if (shell == null) Check(UpdateProcThreadAttribute(list, 0, PackagePolicy, policy, sizeof(uint), 0, 0));
             nint stdin = input.ClientSafePipeHandle.DangerousGetHandle();
             nint stdout = output.ClientSafePipeHandle.DangerousGetHandle();
             nint stderr = error.ClientSafePipeHandle.DangerousGetHandle();
