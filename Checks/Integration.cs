@@ -196,7 +196,7 @@ internal static class Integration
             allowed, snap);
         Message[] transcript = [new User("protect this constraint"),
             new Assistant("original prose", [new("a","read","one"),new("b","read","two"),new("c","read","three"),new("d","read","four")]),
-            new Result("a",true,original), new Result("b",true,original), new Result("c",true,original), new Result("d",true,"small"),
+            new Result("a",true,original.Replace("evidence", "extra")), new Result("b",true,original), new Result("c",true,original), new Result("d",true,"small"),
             new User("next"), new Assistant("answer", []), new User("next"), new Assistant("answer", []),
             new User("recent"), new Assistant("recent", [])];
         extraction.Restore(extraction.Capture() with { Messages = transcript });
@@ -209,12 +209,29 @@ internal static class Integration
             "Pair decisions archive, truncate and retain matched operations in order");
         check(view.OfType<User>().First().Text == "protect this constraint" &&
             view.OfType<Assistant>().First().Text == "original prose" &&
-            extracting.Inputs[1].OfType<Result>().Last().Text.Contains(original) &&
-            extraction.History[2] is Result prior && prior.Text == original,
+            extracting.Inputs[1].OfType<Result>().Last().Text.Contains(original.Replace("evidence", "extra")) &&
+            extraction.History[2] is Result prior && prior.Text == original.Replace("evidence", "extra"),
             "Conversation prose and canonical recall survive pair compaction");
         check(transport.Batches == 1, "Continued tool execution reuses decisions for the same objective");
         var uncertain = await snap.SelectAsync("uncertain", [new(1, "read", "one", true, 2000, "old")], token);
         check(uncertain.Single() == null, "Ambiguous extraction scores abstain");
+
+        var log = string.Join("\n", Enumerable.Range(1, 120).Select(n =>
+            n == 63 ? "migration blocked by lock ZX-129" : $"worker {n} running normally"));
+        var range = new Fake([new Request(new("slice", "recall", "2:63:1"))], [new Delta("done")]);
+        var partialSession = new Session(new("m", new Dictionary<string, ModelProfile> { ["m"] = new(range, true) }),
+            allowed, snap);
+        partialSession.Restore(partialSession.Capture() with { Messages = [
+            new User("goal"), new Assistant("", [new("log","read","job")]), new Result("log",true,log),
+            .. transcript[^6..]] });
+        int batchesBefore = transport.Batches;
+        await partialSession.RunAsync("uncertain migration", new(ExtractContext:true, ContextTokenBudget:512), token)
+            .ToArrayAsync(token);
+        var excerpt = range.Inputs[0].OfType<Result>().Single().Text;
+        check(excerpt.Contains("L63: migration blocked by lock ZX-129") && excerpt.Length < log.Length / 2 &&
+            range.Inputs[1].OfType<Result>().Last().Text == "migration blocked by lock ZX-129",
+            "Middle evidence survives compaction and range recall returns only the selected line");
+        check(transport.Batches == batchesBefore + 1, "An uncertain verdict is cached across tool iterations");
 
         var folder = Directory.CreateTempSubdirectory("kelpie-archive-");
         try
@@ -230,7 +247,7 @@ internal static class Integration
             await saved.RunAsync("local only", new(ExtractContext:true, ContextTokenBudget:512), token).ToArrayAsync(token);
             saved.Reset();
             var recovered = await new ToolArchive(path).ReadAsync(archiveId, 2, token);
-            check(saved.ArchiveId != archiveId && recovered.Call.Id == "a" && recovered.Result.Text == original &&
+            check(saved.ArchiveId != archiveId && recovered.Call.Id == "a" && recovered.Result.Text == original.Replace("evidence", "extra") &&
                 Directory.GetFiles(path, "*.json", SearchOption.AllDirectories).Length == 3,
                 "Durable pair archive survives reset and excludes protected small results");
             try

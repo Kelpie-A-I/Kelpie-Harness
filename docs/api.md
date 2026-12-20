@@ -187,7 +187,12 @@ operation gets two yes/no questions, about the call and its full output.
 Batches contain up to 16 operations with 240-character input and 600-character
 output previews plus ellipses. Retaining output implies retaining the call.
 A call alone gets a preview with a recall index. Dropped pairs leave an index.
-Missing providers, timeouts and uncertain answers use reversible previews.
+The harness ranks numbered fragments across the entire output using query
+overlap and line frequency. Matching excerpts survive an archive vote.
+Uncertain answers keep dense outputs intact and compress repetitive logs.
+Without a decision provider the harness selects excerpts locally. Failed
+operations and previous recall results are protected. Use a resource such as
+`2:63:4` for four lines starting at line 63 of result 2, or `2` for the whole message.
 Decisions are cached within the session for the same objective until a change,
 reset or restore. Recall reads canonical history by message index.
 

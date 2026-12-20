@@ -98,3 +98,15 @@ records use recovery. Preliminary transport and instrumentation retries
 are excluded. The harness retries uncertain decisions between tool turns.
 Avoid enabling this policy by default for exact log retrieval until it can
 protect relevant evidence beyond preview boundaries.
+
+### Rerun after line selection
+
+The [nine new measurements](context-rerun.jsonl) repeat the same seeds and
+placement, with tool recovery disabled. The preview and Snap arms each
+recovered 18/18 codes, as did full history. Mean Savant input fell from
+13,906 to 1,342 tokens in both compact arms. Snap used another 2,144 input
+tokens per task, so combined input fell 74.9% with Snap and 90.3% without.
+Median elapsed times were 1,646 ms full, 1,739 ms preview and 1,452 ms with
+Snap. Three trials with unequal cache hits cannot establish a speed advantage.
+Local selection accounts for the improvement on these repetitive logs.
+This benchmark does not measure generated summaries or live TypeSafe inference.

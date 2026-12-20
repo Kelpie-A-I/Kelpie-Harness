@@ -6,7 +6,8 @@ namespace Kelpie;
 internal sealed class Compaction(ToolArchive? archive)
 {
     public Guid Id { get; } = Guid.NewGuid();
-    private readonly Dictionary<int, Retention> cache = [];
+    private readonly Dictionary<int, Retention?> cache = [];
+    private readonly Dictionary<int, OutputDigest> digests = [];
     private string? lastObjective;
 
     private static string Preview(string text, int limit)
@@ -27,6 +28,7 @@ internal sealed class Compaction(ToolArchive? archive)
         if (lastObjective != objective)
         {
             cache.Clear();
+            digests.Clear();
             lastObjective = objective;
         }
         int cut = history.Length - 6;
@@ -43,13 +45,15 @@ internal sealed class Compaction(ToolArchive? archive)
             for (int j = 0; j < results.Length; j++)
             {
                 var result = results[j];
-                if (result.Text.Length < 1500) continue;
+                if (!result.Success || result.Tool == "recall" || result.Text.Length < 1500) continue;
                 int index = i + j + 1;
                 owners[index] = i;
                 var call = a.Calls[j];
-                if (!cache.ContainsKey(index))
+                if (!digests.TryGetValue(index, out var digest))
+                    digests[index] = digest = OutputDigest.Create(result.Text, objective);
+                if (digest.Text.Length > 0 && !cache.ContainsKey(index))
                     pending.Add(new(index, call.Name, Preview(call.Resource, 240), result.Success,
-                        result.Text.Length, Preview(result.Text, 600)));
+                        result.Text.Length, digest.Text));
             }
         }
         if (selector != null)
@@ -64,7 +68,7 @@ internal sealed class Compaction(ToolArchive? archive)
                         .WaitAsync(timeout.Token);
                     if (picks.Length != batch.Length) continue;
                     for (int j = 0; j < picks.Length; j++)
-                        if (picks[j] is { } decision) cache[batch[j].Index] = decision;
+                        cache[batch[j].Index] = picks[j];
                 }
                 catch (Exception) when (!token.IsCancellationRequested) { break; }
             }
@@ -77,9 +81,14 @@ internal sealed class Compaction(ToolArchive? archive)
         foreach (var (index, owner) in owners)
         {
             var result = (Result)history[index];
-            // Uncertain decisions and outages keep both the call and a reversible preview.
-            var pick = cache.GetValueOrDefault(index) ?? new Retention(true, false);
+            var digest = digests[index];
+            if (digest.Text.Length == 0) continue;
+            var pick = cache.GetValueOrDefault(index);
+            if (pick == null && selector != null && !digest.Repetitive) continue;
+            pick ??= new Retention(true, false);
+            // Keep matching evidence even when the provider votes to drop the pair.
             if (pick.KeepResult) continue;
+            if (digest.Relevant) pick = new Retention(true, false);
             var original = (Assistant)history[owner];
             if (archive != null)
             {
@@ -95,7 +104,7 @@ internal sealed class Compaction(ToolArchive? archive)
             }
             if (pick.KeepCall)
             {
-                projected[index] = result with { Text = $"[Partial output. Recall {index} for full data.]\n" + Preview(result.Text, 600) };
+                projected[index] = result with { Text = $"[Partial output. Recall {index} for full data.]\n" + digest.Text };
                 continue;
             }
             removed.Add(index);

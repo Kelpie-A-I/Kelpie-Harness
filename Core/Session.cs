@@ -125,15 +125,11 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
                 skills.TryGetValue(call.Resource, out var skill))
                 result = new(call.Id, true, await skill.Load(token));
             else if (call.Name == "recall")
-            {
-                if (int.TryParse(call.Resource, out var index) && index >= 0 && index < history.Length)
-                    result = new(call.Id, true, System.Text.Json.JsonSerializer.Serialize<Message>(history[index]));
-                else result = new(call.Id, false, "Unknown history index.");
-            }
+                result = OutputDigest.Recall(call, history);
             else
             {
                 Dictionary<string, string> extras = [];
-                if (history.Length > 0) extras["recall"] = "Retrieve a message by zero-based index.";
+                if (history.Length > 0) extras["recall"] = OutputDigest.Help;
                 if (skills.Count > 0 && options.Skills == null) extras["skill"] = "Load an enabled skill by name.";
                 result = await workspace.ExecuteAsync(call, token, options.ReadOnly, advisor, report,
                     (child, ct) => Dispatch(child, options, ct, true), extras, EmitAsync);
@@ -214,7 +210,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
                 options.CodeMode != CodeExposure.Only)
             {
                 var withRecall = new Dictionary<string, string>(guidance.Tools)
-                    { ["recall"] = "Read an earlier message by zero-based resource index." };
+                    { ["recall"] = OutputDigest.Help };
                 guidance = guidance with { Tools = withRecall };
                 if (!extract) await EmitAsync(new("context_compacted", history.Length.ToString()));
             }
