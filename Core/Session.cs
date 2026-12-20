@@ -198,21 +198,21 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
             await EmitAsync(new("agent_start"));
             var (name, profile) = await models.SelectAsync(options.Model, prompt, advisor, token);
             await EmitAsync(new("model", name));
-            bool extract = options.ExtractContext && !options.EvaluationOnly;
-            var context = extract ? history : await Turn.ContextAsync(history, options, advisor, token);
+            bool compact = (options.ExtractContext || options.SummarizeOverflow) && !options.EvaluationOnly;
+            var context = compact ? history : await Turn.ContextAsync(history, options, advisor, token);
             var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, advisor, profile, token);
             await EmitAsync(new("mode", options.Mode.ToString()));
             if (!cacheIds.TryGetValue(name, out var cacheId))
                 cacheIds[name] = cacheId = Guid.NewGuid().ToString("N");
             guidance = guidance with { CacheId = cacheId };
             var iterations = 0;
-            if (!options.EvaluationOnly && (extract || context.FirstOrDefault() is Instructions) && guidance.Tools != null &&
+            if (!options.EvaluationOnly && (compact || context.FirstOrDefault() is Instructions) && guidance.Tools != null &&
                 options.CodeMode != CodeExposure.Only)
             {
                 var withRecall = new Dictionary<string, string>(guidance.Tools)
                     { ["recall"] = OutputDigest.Help };
                 guidance = guidance with { Tools = withRecall };
-                if (!extract) await EmitAsync(new("context_compacted", history.Length.ToString()));
+                if (!compact) await EmitAsync(new("context_compacted", history.Length.ToString()));
             }
             var ids = new HashSet<string>();
 
@@ -233,11 +233,11 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
                     if (SteeringMode == QueueMode.OneAtATime) break;
                 }
 
-                if (extract)
+                if (compact)
                 {
                     prompt = pending.OfType<User>().LastOrDefault()?.Text ?? prompt;
                     context = await compaction.ProjectAsync(history, prompt, options, advisor as IContextSelector,
-                        profile.Provider, token);
+                        profile.Provider, u => EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(u))), token);
                     if (!ReferenceEquals(context, history))
                         await EmitAsync(new("context_compacted", history.Length.ToString()));
                 }

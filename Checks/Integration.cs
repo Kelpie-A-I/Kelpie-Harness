@@ -105,6 +105,9 @@ internal static class Integration
         var jev = new Jev(http, "jev-fixture");
         check(await jev.Suggest(Decision.Model, "test", ["a", "b"], token) == "b",
             "Jev uses its own endpoint, model and bearer credential");
+        var votes = await jev.SelectAsync("diagnose", [new(2, "read", "report", true, 1800, "L25: cause")], token);
+        check(votes.Single() is { KeepCall:true, KeepResult:true },
+            "Jev retention uses independent paired questions and preserves referenced calls");
         var mcp = new Mcp(http, new Uri("https://fixture.invalid/mcp"));
         var scope = new Workspace(new Dictionary<string, ReadGrant>
             { ["docs"] = mcp.Bind("lookup", new { folder = "docs" }, true) }, ApprovalMode.FullAccess);
@@ -191,6 +194,7 @@ internal static class Integration
             "Context advice preserves complete canonical history");
 
         var original = "obsolete".PadRight(2500, 'x') + "retain this evidence";
+        int initialBatches = transport.Batches;
         var extracting = new Fake([new Request(new("recover", "recall", "2"))], [new Delta("done")]);
         var extraction = new Session(new("m", new Dictionary<string, ModelProfile> { ["m"] = new(extracting, true) }),
             allowed, snap);
@@ -212,7 +216,7 @@ internal static class Integration
             extracting.Inputs[1].OfType<Result>().Last().Text.Contains(original.Replace("evidence", "extra")) &&
             extraction.History[2] is Result prior && prior.Text == original.Replace("evidence", "extra"),
             "Conversation prose and canonical recall survive pair compaction");
-        check(transport.Batches == 1, "Continued tool execution reuses decisions for the same objective");
+        check(transport.Batches == initialBatches + 1, "Continued tool execution reuses decisions for the same objective");
         var uncertain = await snap.SelectAsync("uncertain", [new(1, "read", "one", true, 2000, "old")], token);
         check(uncertain.Single() == null, "Ambiguous extraction scores abstain");
 
@@ -258,6 +262,19 @@ internal static class Integration
             catch (ArgumentException) { check(true, "Archive rejects workspace storage"); }
         }
         finally { folder.Delete(true); }
+
+        var summaries = new Fake([new Delta("remember issue 76")], [new Delta("ready")], [new Delta("reused")]);
+        var conventional = new Session(summaries, allowed);
+        conventional.Restore(conventional.Capture() with { Messages = transcript });
+        var standard = new TurnOptions(SummarizeOverflow:true, ContextTokenBudget:1200);
+        await conventional.RunAsync("continue", standard, token).ToArrayAsync(token);
+        await conventional.RunAsync("again", standard, token).ToArrayAsync(token);
+        check(summaries.Inputs.Count == 3 && summaries.Inputs[0][0] is Instructions { Tools.Count: 0 } &&
+            summaries.Inputs[0].OfType<User>().Single().Text.Contains("retain this evidence") &&
+            summaries.Inputs[2].OfType<Assistant>().First().Text.Contains("remember issue 76") &&
+            summaries.Inputs[2].OfType<User>().First().Text == "protect this constraint" &&
+            !summaries.Inputs[1].OfType<Result>().Any() && conventional.History.OfType<Result>().Count() == 4,
+            "Rolling summary reuses an intact turn boundary and leaves canonical results unchanged");
 
         var fallback = new Fake([new Delta("summary")], [new Delta("done")]);
         var overflowing = new Session(fallback, allowed);
@@ -400,6 +417,9 @@ internal static class Integration
                     """,
                 "/api/chat" when json.RootElement.GetProperty("messages")[0].GetProperty("images")[0]
                     .GetString() == "iVBORw==" => """{"message":{"content":"ok"},"done":true}""",
+                "/v1/systemone" when request.RequestUri.Host == "api.typesafe.ai" && body.Contains("call_0") &&
+                    body.Contains("result_0") && body.Contains("L25: cause") && body.Contains("jev-latest") =>
+                    """{"answers":{"call_0":{"noul":0.03},"result_0":{"noul":0.99}}}""",
                 "/v1/systemone" when request.RequestUri.Host == "api.typesafe.ai" &&
                     request.Headers.Authorization?.Parameter == "jev-fixture" && body.Contains("jev-latest") =>
                     """{"answers":{"selection":{"type":"choice","choice":"option_1","confidence":0.97}}}""",

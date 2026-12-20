@@ -165,6 +165,25 @@ The provider decodes the image. Chat uses image_url parts and Ollama receives
 raw base64. Images remain in user messages, including events and snapshots.
 A later model switch can send retained images to the new provider.
 
+### Rolling summary
+
+Use the following options for conventional compaction with the active language model.
+
+```json
+{"kind":"send","text":"Continue the investigation","options":{"summarizeOverflow":true,"contextTokenBudget":24000}}
+```
+
+With extraction off, this authorizes an additional inference over older
+complete turns when estimated history exceeds the budget. The harness keeps
+user messages and at least six recent messages. It updates earlier notes
+with newly eligible turns, including tool inputs and results, using selected
+lines for repetitive logs. Inputs are bounded to roughly 32,000 characters
+of new material per update. Oversized turns can remain uncompressed.
+A summary cannot execute tools. Timeouts (45 seconds), invalid output and
+non-shrinking summaries fall back to local selection or the previous view.
+Reset, restore and model changes invalidate summary state. A summary may omit
+details. Use recall with original indices for verification.
+
 ### Tool context compaction
 
 Enable a decision provider on the session and opt in per request. The provider
@@ -179,7 +198,7 @@ Before each inference the harness estimates committed history size using
 serialized UTF-8 bytes divided by four plus message overhead. The budget
 triggers compaction and does not guarantee a hard limit. New input, system
 instructions, image token costs and tool schemas can change actual usage.
-Without extraction the original turn-window policy applies.
+With both options off the original turn-window policy applies.
 
 The first message, last six messages, incomplete batches, user text, assistant
 prose and results shorter than 1,500 characters are protected. Each eligible
@@ -196,7 +215,7 @@ operations and previous recall results are protected. Use a resource such as
 Decisions are cached within the session for the same objective until a change,
 reset or restore. Recall reads canonical history by message index.
 
-Set `summarizeOverflow` to true only to authorize extra inference with the
+When extraction is on, set `summarizeOverflow` to true to authorize extra inference with the
 selected language model when older assistant prose alone exceeds the budget.
 Only older standalone assistant text sent to that model can be replaced.
 User messages and recent turns remain intact. Canonical history is unchanged.

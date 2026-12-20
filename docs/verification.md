@@ -110,3 +110,10 @@ Median elapsed times were 1,646 ms full, 1,739 ms preview and 1,452 ms with
 Snap. Three trials with unequal cache hits cannot establish a speed advantage.
 Local selection accounts for the improvement on these repetitive logs.
 This benchmark does not measure generated summaries or live TypeSafe inference.
+
+The separate `--measure-summary` run used the same synthetic logs and
+Savant for both the rolling summary and final response. The [three runs](context-summary.jsonl)
+recovered 18/18 codes. Mean combined input was 1,956 tokens per task.
+Median time was 8,866 ms and the slowest run took 31,939 ms. Each trial used
+a fresh session so these numbers include initial summary generation and no
+summary reuse. The repeating log format is favorable to line selection.

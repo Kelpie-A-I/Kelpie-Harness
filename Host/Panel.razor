@@ -46,8 +46,13 @@
                 @if (Config.CanUseSnap) { <option value="snap">SubQ Snap</option> }
             </select>
         </label>
-        <label><input type="checkbox" @bind="extract" />
-            Compact tool history (shares previews with the selected decision provider)</label>
+        <label>Context management
+            <select @bind="contextMode" disabled="@busy">
+                <option value="window">Turn window</option>
+                <option value="summary">Rolling summary (extra language model requests)</option>
+                <option value="tools">Tool selection (shares previews with the decision provider)</option>
+            </select>
+        </label>
         <button disabled="@busy" @onclick="Reset">New session</button>
         <small>Remote inference sends conversation history to the selected provider and may incur charges.</small>
     </section>
@@ -87,7 +92,8 @@
 @code {
     string status = "Linux x64 · 634 MiB", prompt = "Read the resource note. When does the lighthouse open?";
     string model = "", phase = "", stream = "", reply = "", error = "";
-    bool busy, extract;
+    bool busy;
+    string contextMode = "window";
     string decision = "";
     string secret = "";
     bool unlocked = string.IsNullOrEmpty(Environment.GetEnvironmentVariable("KELPIE_SESSION_TOKEN"));
@@ -166,7 +172,7 @@
         var text = prompt;
         transcript.Add(("You", text));
         prompt = "";
-        var options = new TurnOptions(model == "" ? null : model, ExtractContext: extract);
+        var options = new TurnOptions(model == "" ? null : model, ExtractContext: contextMode == "tools", SummarizeOverflow: contextMode == "summary");
         var answer = plan ? await session.PlanAsync(text, options, token) : await session.RunAsync(text, options, token);
         transcript.Add(("Kelpie", answer));
     });

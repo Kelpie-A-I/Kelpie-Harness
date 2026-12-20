@@ -1,8 +1,8 @@
 using Kelpie;
 
-if (args is ["--measure-context" or "--measure-recall"])
+if (args is ["--measure-context" or "--measure-recall" or "--measure-summary"])
 {
-    await MeasureContext.Run(args[0] == "--measure-recall");
+    await MeasureContext.Run(args[0] == "--measure-recall", args[0] == "--measure-summary");
     return;
 }
 if (args is ["--switch"])

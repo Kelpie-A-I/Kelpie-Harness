@@ -5,6 +5,7 @@ namespace Kelpie;
 
 internal sealed class Compaction(ToolArchive? archive)
 {
+    private readonly RollingSummary rolling = new();
     public Guid Id { get; } = Guid.NewGuid();
     private readonly Dictionary<int, Retention?> cache = [];
     private readonly Dictionary<int, OutputDigest> digests = [];
@@ -19,12 +20,19 @@ internal sealed class Compaction(ToolArchive? archive)
         return text[..left] + "…" + text[right..];
     }
 
-    private static long Estimate(IEnumerable<Message> messages) =>
+    internal static long Estimate(IEnumerable<Message> messages) =>
         messages.Sum(m => 8L + (JsonSerializer.SerializeToUtf8Bytes<Message>(m).LongLength + 3) / 4);
 
     public async Task<Message[]> ProjectAsync(Message[] history, string objective, TurnOptions options,
-        IContextSelector? selector, ILanguageModel model, CancellationToken token)
+        IContextSelector? selector, ILanguageModel model, Func<Usage, Task> usage, CancellationToken token)
     {
+        if (!options.ExtractContext)
+        {
+            var standard = await rolling.ProjectAsync(history, options.ContextTokenBudget, model, usage, token);
+            if (standard != null) return standard;
+            selector = null;
+            options = options with { SummarizeOverflow = false };
+        }
         if (lastObjective != objective)
         {
             cache.Clear();
@@ -141,6 +149,7 @@ internal sealed class Compaction(ToolArchive? archive)
             await foreach (var item in model.StreamAsync(input, token))
             {
                 if (item is Request) return view;
+                if (item is Usage measured) await usage(measured);
                 if (item is Delta delta) summary.Append(delta.Text);
                 if (summary.Length > 4000) return view;
             }

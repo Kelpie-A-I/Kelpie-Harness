@@ -72,7 +72,7 @@ internal static class MeasureContext
         }
     }
 
-    public static async Task Run(bool recall)
+    public static async Task Run(bool recall, bool summary)
     {
         if (SubQ.SavantKey is not string key || SubQ.SnapKey is not string snapKey)
             throw new InvalidOperationException("SubQ credentials required.");
@@ -80,7 +80,7 @@ internal static class MeasureContext
         var token = stop.Token;
         var meter = new Meter(recall);
         using var client = new HttpClient(meter);
-        string[] modes = ["full", "preview", "snap"];
+        string[] modes = summary ? ["summary"] : ["full", "preview", "snap"];
         for (int round = 0; round < 3; round++)
         {
             var random = new Random(71 + round);
@@ -104,9 +104,9 @@ internal static class MeasureContext
                 history.Add(new Assistant("Reviewing incident logs.", []));
             }
             const string prompt = "From production logs only, return the six numeric codes for trace, region, port, revision, queue, shard in that order as a JSON array of strings. Use ? for missing codes. No explanation or tools.";
-            for (int step = 0; step < 3; step++)
+            for (int step = 0; step < modes.Length; step++)
             {
-                var mode = modes[(round + step) % 3];
+                var mode = modes[(round + step) % modes.Length];
                 if (recall && mode != "snap") continue;
                 meter.DecisionTokens = null;
                 meter.Decisions = 0;
@@ -121,10 +121,10 @@ internal static class MeasureContext
                 {
                     PrepareRequest = (messages, _) =>
                     {
-                        if (usages.Count > 0) return Task.FromResult(messages);
+                        if (prepared > 0 && recall) return Task.FromResult(messages);
                         prepared = watch.ElapsedMilliseconds;
                         var results = messages.OfType<Result>().ToArray();
-                        retained = codes.Count(code => results.Any(r => r.Text.Contains(code)));
+                        retained = codes.Count(code => results.Any(r => r.Text.Contains(code)) || messages.OfType<Assistant>().Any(a => a.Text.Contains(code)));
                         intact = results.Count(r => r.Text.Length >= 1500);
                         partial = results.Length - intact;
                         if (recall) return Task.FromResult(messages);
@@ -141,7 +141,7 @@ internal static class MeasureContext
                 var task = recall ? prompt.Replace("No explanation or tools.", "Use recall to recover missing evidence in one parallel batch. No explanation.") : prompt;
                 try
                 {
-                    await session.RunAsync(task, new(ExtractContext:mode != "full",
+                    await session.RunAsync(task, new(ExtractContext:mode is "snap" or "preview", SummarizeOverflow:summary,
                         ContextTokenBudget:4000, MaxTurns:recall ? 3 : 1, MaxCalls:16), token).ToArrayAsync(token);
                 }
                 catch (InvalidOperationException) when (meter.Requests > 12)
@@ -155,7 +155,7 @@ internal static class MeasureContext
                 var usage = new Usage(usages.Sum(x => x.InputTokens), usages.Sum(x => x.OutputTokens), usages.Sum(x => x.CachedTokens));
                 watch.Stop();
                 var values = System.Text.RegularExpressions.Regex.Matches(answer, @"\b\d{6}\b|\?").Select(m => m.Value).ToArray();
-                Console.WriteLine(JsonSerializer.Serialize(new { round, mode, recalls, meter.Decisions, turns = usages.Count, prepared, decisionMs = observer?.Milliseconds,
+                Console.WriteLine(JsonSerializer.Serialize(new { round, mode, recalls, meter.Decisions, usages, turns = usages.Count, prepared, decisionMs = observer?.Milliseconds,
                     classified = observer?.Classified, decisionTokens = meter.DecisionTokens, usage, totalMs = watch.ElapsedMilliseconds,
                     intact, partial, retained, correct = codes.Zip(values).Count(p => p.First == p.Second), values }));
                 if (observer != null && observer.Classified == null) throw new IOException("Decision provider unavailable.");
