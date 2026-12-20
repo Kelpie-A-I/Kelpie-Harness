@@ -47,6 +47,12 @@ static void Check(bool condition, string description)
 if (args is ["--wsl-policy"]) { await WslPolicy.Run(Check); return; }
 if (args is ["--soak"]) { await Endurance.Soak(Check); return; }
 if (args is ["--endurance"]) { await Endurance.Run(Check, 1000); return; }
+if (args is ["--wsl"])
+{
+    if (!WslRunner.Enabled) throw new InvalidOperationException("--wsl requires Windows and KELPIE_RUNNER=wsl.");
+    await Native.Run(Check);
+    return;
+}
 if (args is ["--native"]) { await Native.Run(Check); return; }
 
 var call = new ReadCall("1", "read", "note");

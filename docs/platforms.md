@@ -90,8 +90,11 @@ Confined Bash and Code Mode run inside separate bubblewrap namespaces.
 The C# worker sees the .NET runtime and worker binaries and uses the broker
 for files. FullAccess Bash requires explicit authorization and uses Git Bash.
 
-Run `dotnet run -c Release --project Checks -- --native` with both WSL
-variables set to verify the actual distribution. The Windows workflow
+Run `dotnet run -c Release --project Checks -- --wsl` on Windows with both WSL
+variables set. This checks the standard WSL 2 kernel marker, the workspace
+mount, absence of /mnt/c and /init, protected files and Code Mode. Custom
+kernels without a WSL2 release marker will fail this diagnostic. On Linux,
+`--wsl-policy` exercises the namespace policy only. The Windows workflow
 covers the file broker, native Code Mode and WSL argument construction. It does not start WSL.
 
 ## Portable checks and local inference

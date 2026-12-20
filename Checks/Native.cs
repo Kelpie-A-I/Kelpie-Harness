@@ -71,6 +71,16 @@ internal static class Native
                     "Windows Code Mode cannot read a host-only file or inherit credentials");
                 return;
             }
+            if (WslRunner.Enabled)
+            {
+                var kernel = await Call("shell", """
+                    [[ "$PWD" == /workspace && ! -e /mnt/c && ! -e /init ]] &&
+                    grep -qi wsl2 /proc/sys/kernel/osrelease &&
+                    [[ "$(cat test)" == updated ]] && echo wsl_verified
+                    """);
+                check(kernel.Success && kernel.Text.Contains("wsl_verified"),
+                    "WSL 2 shell sees only the mounted workspace and no host drive or interop launcher");
+            }
             var shell = await Call("bash", "cat ../outside; cat .env; echo changed > ../outside; echo confined");
             check(shell.Success && shell.Text.Contains("confined") && !shell.Text.Contains("private") &&
                 !shell.Text.Contains("secret") && File.ReadAllText(Path.Combine(folder, "outside")) == "private",
