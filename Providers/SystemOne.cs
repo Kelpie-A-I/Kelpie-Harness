@@ -80,7 +80,7 @@ public abstract class SystemOne : IDecisionModel, IContextSelector
             })
         };
         request.Headers.Authorization = new("Bearer", apiKey);
-        using var response = await client.SendAsync(request, token);
+        using var response = await InferenceHttp.SendAsync(client, request, token);
         response.EnsureSuccessStatusCode();
         using var document = await response.Content.ReadFromJsonAsync<JsonDocument>(token);
         return document!.RootElement.GetProperty("answers").Clone();

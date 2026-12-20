@@ -64,7 +64,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
         };
         string? credential = resolveKey == null ? key : await resolveKey(token);
         if (credential != null) request.Headers.Authorization = new("Bearer", credential);
-        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+        using var response = await InferenceHttp.SendAsync(client, request, token);
         await ContextErrors.CheckAsync(response, token);
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(token));
         var calls = new SortedDictionary<int, Partial>();

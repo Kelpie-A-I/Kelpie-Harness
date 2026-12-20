@@ -9,23 +9,51 @@ internal sealed record Binding(Uri Endpoint, string Tool, JsonElement Arguments,
 internal sealed record SkillFile(string Description, string Path);
 internal sealed record Bindings(Dictionary<string, Binding>? Tools, Dictionary<string, SkillFile>? Skills)
 {
-    public static Dictionary<string, Skill> Load(Dictionary<string, ReadGrant> grants, HttpClient client)
+    private static Bindings Read()
     {
-        Dictionary<string, Skill> skills = new();
-        if (Environment.GetEnvironmentVariable("KELPIE_BINDINGS") is not string path) return skills;
-        var settings = JsonSerializer.Deserialize<Bindings>(File.ReadAllText(path), new JsonSerializerOptions
+        if (Environment.GetEnvironmentVariable("KELPIE_BINDINGS") is not string path) return new(null, null);
+        return JsonSerializer.Deserialize<Bindings>(File.ReadAllText(path), new JsonSerializerOptions
         {
             UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
             Converters = { new JsonStringEnumConverter<Surface>(allowIntegerValues: false) }
         }) ?? throw new InvalidDataException("Invalid bindings.");
+    }
+
+    private static Uri Validate(Binding binding)
+    {
+        var endpoint = binding.Endpoint;
+        if (!endpoint.IsAbsoluteUri || (endpoint.Scheme != "https" &&
+            !(endpoint.IsLoopback && endpoint.Scheme == "http")) ||
+            !string.IsNullOrEmpty(endpoint.UserInfo) || binding.Arguments.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("Invalid tool binding.");
+        return endpoint;
+    }
+
+    public static async Task<List<object>> DiscoverAsync(HttpClient client, CancellationToken token)
+    {
+        List<object> tools = [];
+        var configured = (Read().Tools ?? []).Where(x => x.Value.Surface == null);
+        foreach (var group in configured.GroupBy(x => Validate(x.Value)))
+        {
+            var catalog = await new Mcp(client, group.Key).DiscoverAsync(token);
+            var index = catalog.ToDictionary(x => x.Name, StringComparer.Ordinal);
+            foreach (var (key, binding) in group)
+            {
+                index.TryGetValue(binding.Tool, out var tool);
+                tools.Add(new { binding = "mcp/" + key, available = tool != null, binding.ReadOnly,
+                    description = tool?.Description, inputSchema = tool?.InputSchema });
+            }
+        }
+        return tools;
+    }
+
+    public static Dictionary<string, Skill> Load(Dictionary<string, ReadGrant> grants, HttpClient client)
+    {
+        Dictionary<string, Skill> skills = new();
+        var settings = Read();
         foreach (var (key, binding) in settings.Tools ?? [])
         {
-            var endpoint = binding.Endpoint;
-            if (!endpoint.IsAbsoluteUri || (endpoint.Scheme != "https" &&
-                !(endpoint.IsLoopback && endpoint.Scheme == "http")) ||
-                !string.IsNullOrEmpty(endpoint.UserInfo) || binding.Arguments.ValueKind != JsonValueKind.Object)
-                throw new InvalidDataException("Invalid tool binding.");
-            var mcp = new Mcp(client, endpoint);
+            var mcp = new Mcp(client, Validate(binding));
             if (binding.Surface is Surface surface)
             {
                 ArgumentException.ThrowIfNullOrWhiteSpace(binding.Target);

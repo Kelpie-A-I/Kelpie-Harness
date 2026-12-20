@@ -1,3 +1,4 @@
+using Kelpie.Providers;
 using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
@@ -36,7 +37,7 @@ public sealed class Ollama(HttpClient client, string model) : ILanguageModel
                 tools = Functions.Definitions(history)
             })
         };
-        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+        using var response = await InferenceHttp.SendAsync(client, request, token);
         await ContextErrors.CheckAsync(response, token);
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(token));
         List<ReadCall> batch = [];

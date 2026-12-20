@@ -87,6 +87,10 @@ await Integration.Run(Check);
 await WindowChecks.Run(Check);
 await SubagentChecks.Run(Check);
 await Workflows.Recovery(Check);
+var transient = new RateLimited();
+using var retryClient = new HttpClient(transient) { BaseAddress = new Uri("https://fixture.invalid/") };
+var recovered = await new Ollama(retryClient, "fixture").StreamAsync([new User("test")], default).ToArrayAsync();
+Check(transient.Attempts == 3 && recovered.OfType<Delta>().Single().Text == "ok", "Rate limits retry the same payload before streaming");
 if (args is ["--portable"]) return;
 await Modes.Run(Check);
 await Workflows.Run(Check);
@@ -109,5 +113,20 @@ sealed class Responses : HttpMessageHandler
                 {"message":{"content":"sunrise."},"done":true}
                 """)
         };
+    }
+}
+
+sealed class RateLimited : HttpMessageHandler
+{
+    public int Attempts { get; private set; }
+    private string? first;
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        var payload = await request.Content!.ReadAsStringAsync(token);
+        first ??= payload;
+        if (payload != first) throw new Exception("Inference payload changed during retry.");
+        if (++Attempts == 3)
+            return new() { Content = new StringContent("""{"message":{"content":"ok"},"done":true}""") };
+        return new(System.Net.HttpStatusCode.TooManyRequests) { Headers = { RetryAfter = new(TimeSpan.Zero) } };
     }
 }

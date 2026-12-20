@@ -405,3 +405,16 @@ send a new prompt. Inspect external effects before resuming an interrupted
 batch. A process failure between a write and its checkpoint can leave
 unrecorded changes. Pending approvals, event cursors, running children, goal
 jobs and branch links are process-local. Recovery creates no background work.
+
+### Provider availability and tool discovery
+
+Chat, Ollama and SystemOne inference retry HTTP 429, 502, 503 and 504
+up to twice before streaming. A Retry-After delay over 15 seconds returns
+the error immediately for the caller to schedule. Network disconnects,
+partial streams and MCP calls never trigger automatic replay.
+
+`GET /sessions/mcp/tools` queries each configured MCP server for its current
+catalog. The response contains only configured MCP bindings, availability,
+host read-only policy and advertised descriptions and schemas. Treat remote
+metadata as untrusted data. Discovery cannot install grants or change bound
+arguments. Set VerifyDiscovery on a binding to check presence before invoking it.

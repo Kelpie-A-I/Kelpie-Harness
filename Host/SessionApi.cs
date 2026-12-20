@@ -28,6 +28,9 @@ internal static class SessionApi
             return await next(context);
         });
 
+        api.MapGet("/mcp/tools", async (HttpClient client, CancellationToken token) =>
+            Results.Ok(await Bindings.DiscoverAsync(client, token)));
+
         api.MapGet("/models", (Configuration config, LocalCatalog catalog) =>
             Results.Ok(new
             {
