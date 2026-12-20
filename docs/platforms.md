@@ -61,6 +61,12 @@ Otherwise discovery checks Git for Windows installations and the host PATH.
 Use trusted shell installation directories. A successful probe checks basic
 execution. External SDKs, installed modules and build tools may be absent.
 
+Windows PowerShell 5.1 runs with module autoloading disabled because module
+discovery can time out inside AppContainer. The tool description flags this
+limited mode. Use .NET methods such as
+`[Console]::WriteLine([IO.File]::ReadAllText('test'))`. Commands such as
+`Get-Content` and `Test-Path` may be unavailable. PowerShell 7 takes priority.
+
 Git Bash can fail during MSYS initialization inside AppContainer. In that
 case the confined catalog omits that installation. Use the detected Windows
 shell or explicitly configure WSL 2 for Linux Bash.
