@@ -20,8 +20,11 @@ public sealed class Sandbox
         Scope = scope;
         if (root == null) return;
         Root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
-        if (!Directory.Exists(Root) || Root == "/" || new DirectoryInfo(Root).LinkTarget != null)
+        if (!Directory.Exists(Root) || Path.GetPathRoot(Root) == Root)
             throw new ArgumentException("Expected a dedicated workspace directory.");
+        for (DirectoryInfo? current = new(Root); current != null; current = current.Parent)
+            if (current.LinkTarget != null)
+                throw new ArgumentException("Workspace paths must not contain symbolic links.");
     }
 
     public static readonly string[] Files = ["read", "ls", "find", "grep", "write", "edit", "bash"];
@@ -29,7 +32,8 @@ public sealed class Sandbox
 
     public ReadGrant? Bind(ReadCall call, bool readOnly)
     {
-        if (Root == null || !Files.Contains(call.Name) || readOnly && Changes(call.Name)) return null;
+        readOnly |= Scope == SandboxScope.ReadOnly;
+        if (!OperatingSystem.IsLinux() || Root == null || !Files.Contains(call.Name) || readOnly && Changes(call.Name)) return null;
         string path = ".", text = "", replacement = "";
         int offset = 1, count = 2000, timeout = 30;
         try

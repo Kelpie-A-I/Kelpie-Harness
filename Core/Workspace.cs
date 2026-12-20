@@ -24,7 +24,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             ["tool_search"] = "Search available operations using {query}."
         };
         if (clarify != null) tools["ask_user"] = "Ask a clarification using {question}.";
-        if (Isolation.Root != null)
+        if (OperatingSystem.IsLinux() && Isolation.Root != null)
         {
             tools["read"] = "Read {resource} by key or {path,offset?,limit?} in the workspace.";
             tools["ls"] = "List directory entries using {path}.";

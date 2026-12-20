@@ -68,7 +68,8 @@ state travel with trusted session snapshots and independent forks.
 
 ## Sandbox scopes
 
-Set `KELPIE_WORKSPACE` to an absolute dedicated project directory. Keep host
+Set `KELPIE_WORKSPACE` to an absolute dedicated project directory.
+Use a real path without symlinks. Keep parent directories under trusted host control. Keep host
 binaries, bindings, API credentials and model caches outside that directory.
 A workspace is a shared trust boundary. Do not mount untrusted host sockets,
 hard links to private data, secrets or additional filesystems inside it.

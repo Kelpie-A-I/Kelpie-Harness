@@ -15,6 +15,11 @@ internal static class Modes
         };
         var space = new Workspace(grants);
         Task<Result> Script(string source) => space.ExecuteAsync(new("js", "codemode", source), token);
+        if (!OperatingSystem.IsLinux())
+        {
+            check(!(await Script("return 1;")).Success, "Unsupported runners deny Code Mode");
+            return;
+        }
         var result = await Script("""
             var values = await Task.WhenAll(Tools.Read("one"), Tools.Read("two"));
             Store("last", values[1]); return values.Where(x=>x.StartsWith("s"));
@@ -26,10 +31,22 @@ internal static class Modes
             "true", "Roslyn lacks ambient host access");
         check(!(await Script("// @options: {\"timeout_ms\": 50}\nwhile(true) {}")).Success, "Script deadline");
         check((await Script("return SearchTools(\"read\").First().GetProperty(\"name\").GetString();")).Text == "read", "Script tool discovery");
-        if (!OperatingSystem.IsLinux()) return;
+
         var root = Directory.CreateTempSubdirectory("kelpie-check-");
         try
         {
+            var restricted = new Sandbox(SandboxScope.ReadOnly, root.FullName);
+            check(restricted.Bind(new("id", "bash", "echo test"), false) == null &&
+                restricted.Bind(new("id", "write", """{"path":"x","content":"bad"}"""), false) == null,
+                "Direct sandbox binding enforces the configured read-only scope");
+            Directory.CreateDirectory(Path.Combine(root.FullName, "real", "child"));
+            Directory.CreateSymbolicLink(Path.Combine(root.FullName, "alias"), "real");
+            try
+            {
+                _ = new Sandbox(root: Path.Combine(root.FullName, "alias", "child"));
+                throw new Exception("Linked workspace accepted.");
+            }
+            catch (ArgumentException) { check(true, "Workspace rejects linked parent directories"); }
             Directory.CreateDirectory(Path.Combine(root.FullName, ".git"));
             File.WriteAllText(Path.Combine(root.FullName, ".env"), "hidden");
             var confined = new Workspace(grants, ApprovalMode.FullAccess,
@@ -41,6 +58,14 @@ internal static class Modes
                 && (await Call("read", "src/test.txt")).Text == "two", "Workspace write, edit and read");
             check(!(await Call("read", "../outside")).Success && !(await Call("read", ".env")).Success &&
                 !(await Call("bash", "echo hello", true)).Success, "Scope blocks protected paths and read-only shell");
+            var trusted = new Workspace(grants, ApprovalMode.FullAccess,
+                sandbox: new Sandbox(SandboxScope.FullAccess, root.FullName, allowHostAccess: true));
+            var cwd = await trusted.ExecuteAsync(new("id", "bash", "pwd"), token);
+            using var shellResult = System.Text.Json.JsonDocument.Parse(cwd.Text);
+            check(cwd.Success && shellResult.RootElement.GetProperty("exit_code").GetInt32() == 0 &&
+                shellResult.RootElement.GetProperty("output").GetString()?.Trim() == root.FullName &&
+                !(await trusted.ExecuteAsync(new("id", "bash", "pwd"), token, true)).Success,
+                "Explicit host shell uses the project directory and respects per-turn restrictions");
             var shell = await Call("bash", "test ! -s .env && test ! -e /workspace/../etc/passwd && echo confined");
             check(shell.Success && shell.Text.Contains("confined"), "Shell sees only the sandbox");
             check((await Call("codemode", "return await Tools.Read(\"src/test.txt\");")).Text == "two",
