@@ -53,6 +53,14 @@
                 <option value="tools">Tool selection (shares previews with the decision provider)</option>
             </select>
         </label>
+        <label>Temporary agents per run (extra inference)
+            <input type="number" min="0" max="8" @bind="agentLimit" disabled="@busy" />
+        </label>
+        @if (agentLimit > 0)
+        {
+            <label><input type="checkbox" @bind="workerWrites" disabled="@busy" />
+                Allow worker changes within session permissions</label>
+        }
         <button disabled="@busy" @onclick="Reset">New session</button>
         <small>Remote inference sends conversation history to the selected provider and may incur charges.</small>
     </section>
@@ -65,6 +73,7 @@
         @if (pending is { } interaction)
         {
             <aside>
+                @if (interaction.SubagentId is Guid sourceId) { <small>Subagent @sourceId</small> }
                 @if (interaction.Kind == "approval")
                 {
                     <p>Allow access to @interaction.Text?</p>
@@ -77,6 +86,13 @@
                     <button @onclick="() => Reply(reply)">Answer</button>
                 }
             </aside>
+        }
+        @if (busy && session != null)
+        {
+            @foreach (var child in session.Agent.ActiveSubagents)
+            {
+                <button @onclick="() => session?.Agent.CancelSubagent(child)">Cancel agent @child</button>
+            }
         }
         <textarea rows="3" aria-label="Message" @bind="prompt"></textarea>
         <section>
@@ -92,7 +108,8 @@
 @code {
     string status = "Linux x64 · 634 MiB", prompt = "Read the resource note. When does the lighthouse open?";
     string model = "", phase = "", stream = "", reply = "", error = "";
-    bool busy;
+    bool busy, workerWrites;
+    int agentLimit;
     string contextMode = "window";
     string decision = "";
     string secret = "";
@@ -172,7 +189,8 @@
         var text = prompt;
         transcript.Add(("You", text));
         prompt = "";
-        var options = new TurnOptions(model == "" ? null : model, ExtractContext: contextMode == "tools", SummarizeOverflow: contextMode == "summary");
+        var options = new TurnOptions(model == "" ? null : model, ExtractContext: contextMode == "tools", SummarizeOverflow: contextMode == "summary",
+            MaxSubagents: agentLimit, AllowSubagentWrites: workerWrites, ParallelReads: agentLimit > 1);
         var answer = plan ? await session.PlanAsync(text, options, token) : await session.RunAsync(text, options, token);
         transcript.Add(("Kelpie", answer));
     });

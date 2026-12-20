@@ -117,3 +117,13 @@ recovered 18/18 codes. Mean combined input was 1,956 tokens per task.
 Median time was 8,866 ms and the slowest run took 31,939 ms. Each trial used
 a fresh session so these numbers include initial summary generation and no
 summary reuse. The repeating log format is favorable to line selection.
+
+### Local delegation check
+
+With Qwen3-0.6B-Q8_0, a read-only session, Code Mode off and one allowed
+subagent, the initial short lighthouse task produced an unsupported time.
+After adding the inspection requirement, the same short assignment returned
+an unverified investigation instead. An explicit assignment to use the read
+tool on the named note produced one successful child read and the correct
+sunrise answer. The parent used only the subagent tool. No child remained
+active. These are individual synthetic checks, not a reliability estimate.

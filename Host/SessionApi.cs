@@ -45,7 +45,14 @@ internal static class SessionApi
             if (!state.TryGet(id, out var session)) return Results.NotFound();
             return Results.Ok(new { session.Id, session.Project, session.Agent.History, session.Mode,
                 session.Busy, session.Approval, sandbox = session.Permissions.Isolation.Scope,
-                session.ParentId, archiveId = session.Agent.ArchiveId, todos = session.Permissions.Todos.Snapshot });
+                session.ParentId, session.Agent.ActiveSubagents, archiveId = session.Agent.ArchiveId, todos = session.Permissions.Todos.Snapshot });
+        });
+
+        api.MapPost("/{id:guid}/subagents/{child:guid}/cancel", (Guid id, Guid child, Shared state) =>
+        {
+            if (!state.TryGet(id, out var session) || !session.Agent.CancelSubagent(child))
+                return Results.NotFound();
+            return Results.NoContent();
         });
 
         api.MapPost("/{id:guid}/fork", (Guid id, Shared state) =>
@@ -79,6 +86,7 @@ internal static class SessionApi
                 return Results.BadRequest();
             if (!config.Supports(goal.Snap, goal.DecisionModel)) return Results.Conflict();
             var options = goal.Options ?? new();
+            if (options.MaxSubagents is < 0 or > 8) return Results.BadRequest();
             var profiles = config.Models();
             if (options.Model is string manual ? !profiles.ContainsKey(manual) :
                 !profiles.Values.Any(profile => profile.Automatic)) return Results.Conflict();

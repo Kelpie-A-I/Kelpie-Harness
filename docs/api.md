@@ -287,3 +287,62 @@ characters of records plus instructions and prior notes. The operation
 has a 90-second deadline and no executable tools. Model usage is reported on
 the source branch. Busy, reset, unbranched or unfinished conversations can
 return 409. A failed summary does not create a session.
+
+### Temporary subagents
+
+Enable delegation for a single request or goal. A zero limit (default)
+disables it. The coordinator chooses tasks and receives final reports.
+
+```json
+{
+  "kind": "send",
+  "text": "Delegate an investigation of the failing tests and a separate review of the fix. Compare the findings.",
+  "options": {
+    "maxSubagents": 2,
+    "parallelReads": true,
+    "allowSubagentWrites": false
+  }
+}
+```
+
+The tool accepts `{"task":"Inspect the tests","role":"explore"}`. Use
+`explore` (default) to gather evidence, `review` for defects and test gaps,
+or `worker` for implementation. Only a worker with explicit write permission
+can change workspace resources. Plan, Ask, read-only scope, approvals,
+mandatory confirmations and host hooks still apply. Grant callbacks and
+workspace files are shared. Cancellation does not undo committed changes.
+
+A child uses the selected parent model, enabled skills and system instructions.
+It starts with only its assignment, a separate history, TODO board, script
+store and context cache. It cannot start children. Only its final report
+(up to 16,000 characters), metadata and failed tool count go into the
+coordinator's tool result. A completed report is not independent verification.
+Model calls can incur additional charges.
+
+The run limit is 0 to 8. With parallel reads enabled, a batch containing
+only read-only delegates runs up to three at a time. Results follow request
+order. Enabling worker writes serializes child execution. Each child has
+the parent's turn and call limits capped at 12 turns and 16 model tool
+calls. These limits are per child. The parent waits for reports. The same
+limits and policy apply to delegation from Code Mode.
+
+```csharp
+return await Tools.Call("subagent", new { task = "Inspect failing tests", role = "review" });
+```
+
+Watch the parent event stream for `subagent_queued`, `subagent_start`,
+`subagent_turn_start`, `subagent_tool_execution_start`,
+`subagent_tool_execution_end`, `subagent_usage` and `subagent_end`.
+Match by `SubagentId`. Child questions and approvals use the usual parent
+reply endpoint and carry that same ID. `GET /sessions/{id}` includes
+`activeSubagents`. Use `POST /sessions/{id}/subagents/{child}/cancel` to
+cancel one queued or running child (204, or 404 if absent). Cancelling the
+parent cancels the entire group. Children are never listed as sessions.
+
+For `explore` tasks with an available read-only resource or workspace, a
+report requires at least one successful read, list, search or bound MCP
+operation. If the first answer has no tool calls and at least three turns
+are available, the child receives one follow-up asking it to inspect a
+source. This uses the existing turn budget. The report includes up to 16
+observed source tool names. A successful tool call alone cannot establish
+whether a claim is correct or whether the right source was used.

@@ -3,7 +3,7 @@ using System.Threading.Channels;
 
 namespace Kelpie.Runtime;
 
-public sealed record Interaction(Guid Id, string Kind, string Text, string? Tool = null);
+public sealed record Interaction(Guid Id, string Kind, string Text, string? Tool = null, Guid? SubagentId = null);
 public sealed record Event(long Sequence, Activity? Activity, Interaction? Interaction);
 
 public sealed partial class Conversation
@@ -94,7 +94,7 @@ public sealed partial class Conversation
         var id = Guid.NewGuid();
         var completion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         waiting[id] = completion;
-        Publish(null, new(id, kind, text, tool));
+        Publish(null, new(id, kind, text, tool, Session.CurrentSubagentId));
         try { return await completion.Task.WaitAsync(token); }
         finally
         {

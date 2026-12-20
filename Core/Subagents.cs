@@ -11,6 +11,8 @@ public sealed partial class Session
     private readonly SemaphoreSlim readers = new(3);
     private readonly SemaphoreSlim serial = new(1);
     private int delegated;
+    private static readonly AsyncLocal<Guid?> currentChild = new();
+    public static Guid? CurrentSubagentId => currentChild.Value;
 
     public IReadOnlyCollection<Guid> ActiveSubagents => children.Keys.ToArray();
 
@@ -48,6 +50,8 @@ public sealed partial class Session
         var id = Guid.NewGuid();
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(parent);
         var gate = options.AllowSubagentWrites ? serial : readers;
+        var previous = currentChild.Value;
+        currentChild.Value = id;
         children[id] = stop;
         string status = "failed";
         bool entered = false;
@@ -58,6 +62,10 @@ public sealed partial class Session
             entered = true;
             await EmitAsync(new("subagent_start", role!, Call: call, SubagentId: id));
             var readOnly = options.ReadOnly || !options.AllowSubagentWrites || role != "worker";
+            bool requireSource = role == "explore" &&
+                (workspace.Isolation.Root != null || workspace.Catalog(true).Any());
+            var evidence = new ConcurrentQueue<string>();
+            bool retried = false;
             var childOptions = options with
             {
                 Images = null, ReadOnly = readOnly, MaxSubagents = 0, AllowSubagentWrites = false,
@@ -68,19 +76,36 @@ public sealed partial class Session
             var child = new Session(models, workspace.ForSubagent(), advisor, skills, hooks: hooks, archive: archive);
             using var events = child.Subscribe(activity =>
             {
-                if (activity.Kind is "tool_execution_start" or "tool_execution_end" or "usage" or "turn_start")
+                if (activity.Kind == "tool_execution_end" && activity.Message is Result { Success:true } &&
+                    activity.Call is { } observed &&
+                    (observed.Name is "read" or "ls" or "grep" or "find" ||
+                        observed.Name.StartsWith("mcp__", StringComparison.Ordinal)))
+                    evidence.Enqueue(observed.Name);
+                if (requireSource && !retried && activity.Kind == "turn_end" &&
+                    activity.Message is Assistant { Calls.Count:0 } && child.History.Count == 2 &&
+                    evidence.IsEmpty && childOptions.MaxTurns >= 3)
+                {
+                    retried = true;
+                    child.FollowUp("No source was inspected. Use the authorized read or search tool now, then answer from its output.");
+                }
+                if (activity.Kind is "tool_execution_start" or "tool_execution_end" or "usage" or "turn_start" or "context_retry")
                     return new ValueTask(EmitAsync(new("subagent_" + activity.Kind,
                         activity.Call?.Name ?? activity.Detail, SubagentId: id)));
                 return ValueTask.CompletedTask;
             });
-            await foreach (var _ in child.RunAsync(task.GetString()!, childOptions, stop.Token)) { }
+            var assignment = task.GetString()!;
+            if (requireSource)
+                assignment += "\nUse a tool to inspect the requested source before answering. Cite the result exactly.";
+            await foreach (var _ in child.RunAsync(assignment, childOptions, stop.Token)) { }
             stop.Token.ThrowIfCancellationRequested();
             if (child.History.LastOrDefault() is not Assistant { Calls.Count: 0 } final ||
                 string.IsNullOrWhiteSpace(final.Text)) return Fail("No final subagent report.");
+            if (requireSource && evidence.IsEmpty)
+                return Fail("Unverified investigation: no successful source inspection. Check the resource directly.");
             status = "completed";
             return new(call.Id, true, JsonSerializer.Serialize(new
             {
-                id, role, readOnly, report = final.Text.Length <= 16000 ? final.Text : final.Text[..16000],
+                id, role, readOnly, sources = evidence.Take(16).ToArray(), report = final.Text.Length <= 16000 ? final.Text : final.Text[..16000],
                 truncated = final.Text.Length > 16000,
                 failedTools = child.History.OfType<Result>().Count(r => !r.Success)
             }));
@@ -93,6 +118,7 @@ public sealed partial class Session
         }
         finally
         {
+            currentChild.Value = previous;
             children.TryRemove(id, out _);
             if (entered) gate.Release();
             await EmitAsync(new("subagent_end", status, Call: call, SubagentId: id));

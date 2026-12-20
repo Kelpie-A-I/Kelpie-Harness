@@ -1,4 +1,5 @@
 using Kelpie;
+using Kelpie.Runtime;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 
@@ -52,6 +53,28 @@ internal static class SubagentChecks
             log.Where(a => a.Kind == "subagent_end").Select(a => a.SubagentId).Distinct().Count() == 4,
             "Child streams stay separate and temporary agents are released");
 
+        foreach (bool inspect in new[] { true, false })
+        {
+            int attempts = 0;
+            var investigator = new Scenario((history, _) =>
+            {
+                if (history.Last() is User("check")) return Task.FromResult<ModelEvent[]>([Delegate("search")]);
+                if (history.Last() is Result r) return Task.FromResult<ModelEvent[]>([new Delta(r.Text)]);
+                attempts++;
+                return Task.FromResult<ModelEvent[]>(attempts == 2 && inspect
+                    ? [new Request(new("read", "read", "reference"))] : [new Delta("unsupported assertion")]);
+            });
+            var research = new Session(investigator, new Workspace(new Dictionary<string, ReadGrant>
+            {
+                ["reference"] = new(_ => Task.FromResult("verified observation"), false)
+            }));
+            await research.RunAsync("check", new(MaxSubagents:1), token).ToArrayAsync(token);
+            var evidence = research.History.OfType<Result>().Single();
+            check(attempts == 2 && evidence.Success == inspect &&
+                !evidence.Text.Contains("unsupported assertion") && evidence.Text.Contains("verified observation") == inspect,
+                inspect ? "Investigation retries once to obtain source evidence" : "Unsupported investigations fail without returning guesses");
+        }
+
         int writes = 0, approvals = 0;
         var grants = new Dictionary<string, ReadGrant>
         {
@@ -76,6 +99,27 @@ internal static class SubagentChecks
                 guarded.Todos.Snapshot.Count == 0 && writes == (mode == ActionMode.Build ? 1 : 0) && approvals == writes,
                 $"{mode} delegates preserve approval and sandbox policy, reject recursion and isolate TODOs");
         }
+
+        var conversation = new Conversation("delegation", new ModelCatalog("test",
+            new Dictionary<string, ModelProfile> { ["test"] = new(worker, true) }), grants);
+        var shared = new Shared();
+        shared.Open(conversation);
+        var pending = conversation.RunAsync("coordinate", new(MaxSubagents:1, AllowSubagentWrites:true), token);
+        Guid? source = null;
+        await foreach (var item in conversation.Watch(token:token))
+        {
+            if (item.Activity is { Kind:"subagent_start" } start) source = start.SubagentId;
+            if (item.Interaction is { Kind:"approval" } confirmation)
+            {
+                check(source != null && confirmation.SubagentId == source &&
+                    conversation.Agent.ActiveSubagents.Contains(source.Value) &&
+                    shared.ForProject("delegation").Count() == 1, "Approval identifies the temporary agent without creating a permanent session");
+                conversation.Reply(confirmation.Id, "deny");
+            }
+            if (item.Activity?.Kind == "agent_end") break;
+        }
+        check(await pending == "done" && writes == 1 && conversation.Agent.ActiveSubagents.Count == 0,
+            "Denied child approval does not mutate the resource");
 
         foreach (bool wholeRun in new[] { false, true })
         {
@@ -106,4 +150,22 @@ internal static class SubagentChecks
             }
         }
     }
+
+    public static async Task RunScript(Action<bool,string> check, CancellationToken token)
+    {
+        var model = new Scenario((history, _) =>
+        {
+            if (history.Last() is User("script"))
+                return Task.FromResult<ModelEvent[]>([new Request(new("script-call", "codemode",
+                    """return await Tools.Call("subagent", new { task = "inspect" });"""))]);
+            if (history.Last() is User("inspect"))
+                return Task.FromResult<ModelEvent[]>([new Delta("private result")]);
+            return Task.FromResult<ModelEvent[]>([new Delta("completed")]);
+        });
+        var coordinator = new Session(model, new Workspace(new Dictionary<string, ReadGrant>()));
+        await coordinator.RunAsync("script", new(MaxSubagents:1, CodeMode:CodeExposure.Only), token).ToArrayAsync(token);
+        var result = coordinator.History.OfType<Result>().Single();
+        check(result.Success && result.Text.Contains("private result"), "Code-only sessions can delegate through the broker");
+    }
+
 }
