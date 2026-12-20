@@ -52,7 +52,7 @@ internal static class SessionApi
         api.MapGet("/{id:guid}", (Guid id, Shared state) =>
         {
             if (!state.TryGet(id, out var session)) return Results.NotFound();
-            return Results.Ok(new { session.Id, session.Project, session.Agent.History, session.Mode, session.LastGoal,
+            return Results.Ok(new { session.Id, session.Project, session.Agent.History, session.Mode, session.LastGoal, session.ReviewRequired,
                 session.Busy, session.Approval, sandbox = session.Permissions.Isolation.Scope,
                 session.ParentId, session.Agent.ActiveSubagents, session.Agent.TokensSpent, archiveId = session.Agent.ArchiveId, todos = session.Permissions.Todos.Snapshot });
         });
@@ -114,6 +114,7 @@ internal static class SessionApi
                     "\nReview prior session results and verify current state before acting. Do not repeat completed work." };
             }
 
+            if (worker.ReviewRequired) return Results.Conflict("Inspect the recovered session before continuing.");
             // Evidence comes from independent read-only probes, never from assistant text.
             var criteria = goal.Checks.Select(check => new Criterion(check.Requirement, async token =>
             {
@@ -187,7 +188,7 @@ internal static class SessionApi
             if (!state.TryGet(id, out var session)) return Results.NotFound();
             var options = command.Options ?? new();
             if (options.Mode == ActionMode.Goal) return Results.BadRequest("Use /sessions/goals.");
-            if (command.Kind is not ("cancel" or "continue") && string.IsNullOrWhiteSpace(command.Text)) return Results.BadRequest();
+            if (command.Kind is not ("cancel" or "continue" or "acknowledge_recovery") && string.IsNullOrWhiteSpace(command.Text)) return Results.BadRequest();
             try
             {
                 switch (command.Kind)
@@ -204,6 +205,7 @@ internal static class SessionApi
                     case "continue": return Results.Ok(await session.ContinueAsync(options, token));
                     case "send": return Results.Ok(await session.RunAsync(command.Text, options, token));
                     case "plan": return Results.Ok(await session.PlanAsync(command.Text, options, token));
+                    case "acknowledge_recovery": session.AcknowledgeRecovery(); break;
                     case "cancel": session.Cancel(); break;
                     case "steer": session.Agent.Steer(command.Text); break;
                     case "follow_up": session.Agent.FollowUp(command.Text); break;

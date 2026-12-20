@@ -10,7 +10,7 @@ if (console) builder.WebHost.UseStaticWebAssets();
 builder.WebHost.UseUrls("http://127.0.0.1:5248");
 if (console) builder.Services.AddRazorComponents().AddInteractiveServerComponents();
 if (Environment.GetEnvironmentVariable("KELPIE_CHECKPOINTS") is string checkpoints)
-    builder.Services.AddSingleton(new CheckpointStore(checkpoints, Environment.GetEnvironmentVariable("KELPIE_WORKSPACE")));
+    builder.Services.AddSingleton(CheckpointStore.ForHost(checkpoints, Environment.GetEnvironmentVariable("KELPIE_WORKSPACE")));
 builder.Services.AddSingleton<Shared>();
 builder.Services.AddSingleton<Master>();
 builder.Services.AddSingleton<Configuration>();

@@ -55,6 +55,7 @@ public sealed partial class Conversation
             copy.origin = new(this, Agent.ArchiveId, copy.Agent.ArchiveId, snapshot.Messages.Length);
             copy.Mode = Mode;
             copy.interrupted = interrupted;
+            copy.ReviewRequired = ReviewRequired;
             copy.Notify("fork", Id.ToString());
             return copy;
         }
@@ -139,6 +140,7 @@ public sealed partial class Conversation
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         lock (sync)
         {
+            if (ReviewRequired) throw new InvalidOperationException("Review external effects before continuing.");
             if (current != null) throw new InvalidOperationException("Conversation is busy.");
             if (prompt == null && interrupted != null)
                 options = interrupted with { Model = options.Model ?? interrupted.Model };

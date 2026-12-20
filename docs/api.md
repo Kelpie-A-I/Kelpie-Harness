@@ -389,12 +389,22 @@ Child inboxes expire on exit and the parent inbox expires at run end.
 
 Set `KELPIE_CHECKPOINTS` to an absolute path in a private, trusted directory
 outside the workspace. Use a separate directory per host and grant set.
-Snapshots are plaintext and may contain sensitive messages, tool outputs,
-images, prompts and script state. Restrict access and apply a retention policy.
+Set `KELPIE_CHECKPOINT_KEY` to a stable base64-encoded 32-byte random key
+kept outside the workspace. The HTTP host requires AES-256-GCM protection
+for snapshots and their replicas. The key is separate from the API token.
+Losing it prevents recovery. Each session ID is authenticated alongside its
+contents. Restrict access and apply a retention policy. Tool archives are
+separate and require their own storage protection.
 Leave the variable unset to keep state in memory.
 
 The host atomically replaces a session snapshot after each committed turn
-and on exit from a run. After a restart, use
+and on exit from a run. Before a tool batch it records a pending marker. If the process stops
+before results are committed or a damaged snapshot requires replica recovery,
+`reviewRequired` blocks further inference. Inspect external effects before
+sending `{"kind":"acknowledge_recovery"}` to the session command route.
+This does not undo external changes or guarantee exactly-once remote writes.
+
+After a restart, use
 `GET /sessions/saved?project=demo` to list IDs. Send the original start body
 to `POST /sessions/?recover=<id>`. The project, workspace, approval policy
 and sandbox scope must match. The current host supplies fresh credentials,

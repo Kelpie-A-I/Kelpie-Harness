@@ -81,6 +81,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 workspace.Scripts.SavedOutputs(), steering.ToArray(), followUps.ToArray(), SteeringMode, FollowUpMode);
 
     public event Action<SessionState>? TurnCommitted;
+    public event Action<SessionState>? ToolBatchStarting;
 
     public void Restore(SessionState snapshot)
     {
@@ -352,6 +353,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     await AddAsync(result);
                 }
 
+                if (calls.Count > 0) ToolBatchStarting?.Invoke(Snapshot());
                 if (options.ParallelReads && calls.Count > 1 && (calls.All(workspace.CanRunInParallel) ||
                     !options.AllowSubagentWrites && calls.All(c => c.Name == "subagent")))
                 {
