@@ -47,7 +47,7 @@ internal static class SessionApi
             Results.Ok(new
             {
                 local = new { name = LocalCatalog.Model, installed = catalog.Installed != null },
-                models = config.Models().Select(x => new { id = x.Key, x.Value.Automatic, x.Value.Efforts, x.Value.SupportsReasoning, x.Value.ThinkingBudgets }),
+                models = config.Models().Select(x => new { id = x.Key, x.Value.Automatic, x.Value.Efforts, x.Value.SupportsReasoning, x.Value.ThinkingBudgets, x.Value.SupportsImages, x.Value.ContextLimit }),
                 sandboxScopes = Enum.GetValues<SandboxScope>().Where(config.Allows),
                 snap = config.CanUseSnap, jev = config.CanUseJev
             }));

@@ -82,6 +82,9 @@ disables the session API. Use a trusted single-user computer.
 | `dotnet run --project Compare -- --snap` | Adds live Snap calls with the local LLM |
 | `dotnet run --project Checks -- --subq` | Paid, synthetic Savant-only and Savant-with-Snap runs, at most seven requests total |
 | `dotnet run --project Checks -- --subq-agents` | Paid, synthetic background delegation with Savant and Snap, at most ten requests |
+| `dotnet run --project Checks -- --decision-suite` | Nine synthetic decision cases, up to 84 paid requests |
+| `dotnet run -c Release --project Checks -- --endurance` | Long history, repeated compaction and concurrent delegates |
+| `dotnet run -c Release --project Checks -- --soak` | Five-minute synthetic regression run |
 | `dotnet run --project Checks -- --decisions` | Paid Savant goal with baseline, live Snap and simulated advisor outage, up to 28 requests |
 | `dotnet run --project Checks -- --switch` | Local Qwen3 to Savant handoff and live Snap verdict, at most two SubQ requests |
 

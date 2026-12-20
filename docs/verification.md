@@ -176,3 +176,21 @@ The outage throws immediately. These samples do not model timeout behavior,
 show provider billing or establish a statistically significant improvement.
 Both model aliases use Savant. A separate live `--switch` check exercised
 the local Qwen3 model followed by Savant and an independent Snap verdict.
+
+### Platform and reliability checks
+
+* `--endurance` exercises a 1,000-turn conversation with repeated summaries,
+  a stable initial constraint, a marker that must survive each handoff and
+  800 child tasks distributed across 100 sessions. Synthetic providers avoid
+  external traffic and isolate harness overhead.
+* `--soak` repeats this workload for five minutes. It checks that final
+  retained managed memory is within 32 MiB of the initial sample and that
+  the last quarter of runs averages less than twice the first quarter.
+  Memory samples use forced collection. These are regression thresholds,
+  not process RSS limits or a production service objective.
+* `--wsl-policy` runs the WSL Linux command arguments on Linux with the
+  installed SDK and identity path mapping. It exercises workspace masking,
+  shell output and a Roslyn calculation without Docker. It cannot verify
+  Windows drive mappings, WSL startup or host-specific virtualization.
+* `--native` tests the desktop paths when the intended runner is selected.
+  For WSL, use a configured Windows machine and the platform guide.

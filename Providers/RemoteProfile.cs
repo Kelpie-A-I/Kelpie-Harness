@@ -2,7 +2,8 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 namespace Kelpie.Providers;
 
-public sealed record RemoteProfile(string Provider, string Model, string KeyVariable, bool Automatic = false)
+public sealed record RemoteProfile(string Provider, string Model, string KeyVariable, bool Automatic = false,
+    string[]? Efforts = null, bool? SupportsImages = null, int? ContextLimit = null)
 {
     public static void Register(Dictionary<string, ModelProfile> profiles, HttpClient client, string file,
         Func<string, string?> credential)
@@ -29,7 +30,15 @@ public sealed record RemoteProfile(string Provider, string Model, string KeyVari
                     definition.Model, key, includeUsage: true),
                 _ => throw new InvalidDataException("Unknown inference provider.")
             };
-            profiles.Add(name, new(provider, definition.Automatic));
+            var efforts = definition.Efforts;
+            if (definition.ContextLimit is < 256 || efforts is { Length: > 16 } ||
+                efforts?.Any(string.IsNullOrWhiteSpace) == true || efforts?.Distinct().Count() != efforts?.Length)
+                throw new InvalidDataException("Invalid model capabilities.");
+            profiles.Add(name, new(provider, definition.Automatic, efforts is { Length: > 0 }, efforts)
+            {
+                SupportsImages = definition.SupportsImages,
+                ContextLimit = definition.ContextLimit
+            });
         }
     }
 }

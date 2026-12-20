@@ -266,6 +266,17 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             var prompt = input ?? history.OfType<User>().Last().Text;
             await EmitAsync(new("agent_start"));
             var (name, profile) = await models.SelectAsync(options.Model, prompt, advisor, token);
+            if (profile.SupportsImages == false && (options.Images is { Length: > 0 } ||
+                history.OfType<User>().Any(x => x.Images is { Count: > 0 })))
+                throw new ArgumentException("This model cannot process image history.");
+            if (options.Reasoning != null && !profile.SupportsReasoning)
+                throw new ArgumentException("This model does not support reasoning configuration.");
+            if (profile.ContextLimit is int limitTokens && options.ContextTokenBudget > limitTokens)
+            {
+                if (options.ReserveTokens >= limitTokens || options.KeepRecentTokens >= limitTokens - options.ReserveTokens)
+                    throw new ArgumentException("Requested reserve exceeds the configured model context.");
+                options = options with { ContextTokenBudget = limitTokens };
+            }
             if (budget != null) profile = profile with { Provider = budget.Track(profile.Provider) };
             options = options with { Model = name };
             await EmitAsync(new("model", name));

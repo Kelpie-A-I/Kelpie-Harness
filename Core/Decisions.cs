@@ -45,7 +45,11 @@ public static class Decisions
 public sealed record Skill(string Description, Func<CancellationToken, Task<string>> Load);
 public sealed record ModelProfile(ILanguageModel Provider, bool Automatic = false,
     bool SupportsReasoning = false, IReadOnlyList<string>? Efforts = null,
-    IReadOnlyDictionary<string, int>? ThinkingBudgets = null);
+    IReadOnlyDictionary<string, int>? ThinkingBudgets = null)
+{
+    public bool? SupportsImages { get; init; }
+    public int? ContextLimit { get; init; }
+}
 public sealed record TurnOptions(string? Model = null, string[]? Skills = null,
     string? Reasoning = null, bool ReadOnly = false, int ContextTurns = 12,
     ActionMode Mode = ActionMode.Build, CodeExposure CodeMode = CodeExposure.On,

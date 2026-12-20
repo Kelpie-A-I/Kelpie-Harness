@@ -30,7 +30,15 @@ internal static class WslRunner
         start.Environment["SystemRoot"] = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         start.ArgumentList.Clear();
         void Add(params string[] args) { foreach (var arg in args) start.ArgumentList.Add(arg); }
-        Add("--distribution", distro, "--cd", "/", "--exec", "/usr/bin/env", "-i",
+        Add("--distribution", distro, "--cd", "/", "--exec", "/usr/bin/env");
+        LinuxArguments(start, root, seconds, command, DrivePath, "/usr/share/dotnet");
+    }
+
+    internal static void LinuxArguments(ProcessStartInfo start, string? root, int seconds,
+        string[] command, Func<string, string> translate, string runtime)
+    {
+        void Add(params string[] args) { foreach (var arg in args) start.ArgumentList.Add(arg); }
+        Add("-i",
             "PATH=/usr/bin:/bin", "LANG=C.UTF-8", "HOME=/tmp", "DOTNET_EnableDiagnostics=0",
             "DOTNET_GCHeapHardLimit=20000000", "DOTNET_PROCESSOR_COUNT=2", "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1",
             "/usr/bin/timeout", "-s", "KILL", seconds.ToString(System.Globalization.CultureInfo.InvariantCulture),
@@ -41,13 +49,13 @@ internal static class WslRunner
         if (root == null)
         {
             Add("--ro-bind", "/usr/lib", "/usr/lib", "--ro-bind-try", "/usr/lib64", "/usr/lib64",
-                "--ro-bind", "/usr/share/dotnet", "/dotnet",
-                "--ro-bind", DrivePath(Path.Combine(AppContext.BaseDirectory, "ScriptWorker")), "/worker",
+                "--ro-bind", runtime, "/dotnet",
+                "--ro-bind", translate(Path.Combine(AppContext.BaseDirectory, "ScriptWorker")), "/worker",
                 "--chdir", "/tmp", "--remount-ro", "/", "--", "/dotnet/dotnet", "/worker/ScriptWorker.dll");
             return;
         }
         Add("--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
-            "--bind", DrivePath(root), "/workspace", "--chdir", "/workspace");
+            "--bind", translate(root), "/workspace", "--chdir", "/workspace");
         foreach (var file in Directory.EnumerateFileSystemEntries(root))
         {
             string name = Path.GetFileName(file);

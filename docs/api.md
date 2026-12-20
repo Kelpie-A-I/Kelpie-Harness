@@ -541,3 +541,14 @@ encrypted destination and key. Run `dotnet run --project Host -- --import-checkp
 The importer verifies each new record, preserves originals and requires
 review before resuming. Never import untrusted snapshots. Protect or retire
 the plaintext originals according to the deployment's retention policy.
+
+### Provider capability declarations
+
+Named profiles accept optional `Efforts`, `SupportsImages` and
+`ContextLimit` fields. Declare only capabilities verified for the chosen
+model and endpoint. A false image capability prevents sending image input
+or prior image history to that model. An omitted capability means unknown.
+A nonempty effort list enables reasoning configuration and constrains
+advisor and manual choices. The context limit caps the projection budget
+when compaction is enabled. It is an estimate, not a provider tokenizer.
+Explicitly select a compatible model when switching across modalities.

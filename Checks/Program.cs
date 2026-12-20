@@ -34,6 +34,7 @@ static void Check(bool condition, string description)
     Console.WriteLine($"PASS {description}");
 }
 
+if (args is ["--wsl-policy"]) { await WslPolicy.Run(Check); return; }
 if (args is ["--soak"]) { await Endurance.Soak(Check); return; }
 if (args is ["--endurance"]) { await Endurance.Run(Check, 1000); return; }
 if (args is ["--native"]) { await Native.Run(Check); return; }
