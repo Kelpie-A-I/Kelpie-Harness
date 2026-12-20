@@ -64,7 +64,7 @@ internal sealed class CodeMode
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
         CancellationToken token)
     {
-        if (!OperatingSystem.IsLinux() || !File.Exists("/usr/bin/bwrap") || !File.Exists("/usr/bin/prlimit"))
+        if (!ContainerRunner.Enabled && (!File.Exists("/usr/bin/bwrap") || !File.Exists("/usr/bin/prlimit")))
             return new(call.Id, false, "A Linux sandbox with bubblewrap and prlimit is required.");
         string source = call.Resource;
         int timeout = 60000, limit = 40000;
@@ -106,11 +106,17 @@ internal sealed class CodeMode
                 "--", "/dotnet/dotnet", "/worker/ScriptWorker.dll"
             }
         };
-        start.Environment.Clear();
-        start.Environment["DOTNET_GCHeapHardLimit"] = "20000000";
-        start.Environment["DOTNET_EnableDiagnostics"] = "0";
-        start.Environment["DOTNET_PROCESSOR_COUNT"] = "2";
-        start.Environment["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = "1";
+        using var container = ContainerRunner.Enabled ? new ContainerRunner() : null;
+        if (container != null)
+            await container.ConfigureAsync(start, token, null, false, (timeout + 999) / 1000, "dotnet", "/worker/ScriptWorker.dll");
+        else
+        {
+            start.Environment.Clear();
+            start.Environment["DOTNET_GCHeapHardLimit"] = "20000000";
+            start.Environment["DOTNET_EnableDiagnostics"] = "0";
+            start.Environment["DOTNET_PROCESSOR_COUNT"] = "2";
+            start.Environment["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = "1";
+        }
         using var worker = Process.Start(start) ?? throw new IOException();
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         stop.CancelAfter(TimeSpan.FromMilliseconds(timeout));

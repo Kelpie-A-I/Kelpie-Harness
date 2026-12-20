@@ -33,7 +33,7 @@ public sealed class Sandbox
     public ReadGrant? Bind(ReadCall call, bool readOnly)
     {
         readOnly |= Scope == SandboxScope.ReadOnly;
-        if (!OperatingSystem.IsLinux() || Root == null || !Files.Contains(call.Name) || readOnly && Changes(call.Name)) return null;
+        if (Root == null || !Files.Contains(call.Name) || readOnly && Changes(call.Name)) return null;
         string path = ".", text = "", replacement = "";
         int offset = 1, count = 2000, timeout = 30;
         try
@@ -73,7 +73,6 @@ public sealed class Sandbox
     private async Task<string> Run(string name, string path, string text, string replacement,
         int offset, int count, int timeout, CancellationToken token)
     {
-        if (!OperatingSystem.IsLinux()) throw new IOException("Linux runner required.");
         string[] command = name switch
         {
             "read" => ["/usr/bin/sed", "-n", $"{offset},{(long)offset + count - 1}p", "--", path],
@@ -86,17 +85,29 @@ public sealed class Sandbox
             _ => throw new IOException()
         };
         bool confined = Scope != SandboxScope.FullAccess || name != "bash";
+        using var container = confined && ContainerRunner.Enabled ? new ContainerRunner() : null;
+        if (!confined && OperatingSystem.IsWindows())
+            command[0] = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe");
         var start = new ProcessStartInfo(confined ? "/usr/bin/bwrap" : command[0])
         {
             RedirectStandardInput = true, RedirectStandardOutput = true,
             RedirectStandardError = true, UseShellExecute = false, WorkingDirectory = Root!
         };
-        start.Environment.Clear();
-        start.Environment["PATH"] = "/usr/bin:/bin";
-        start.Environment["LANG"] = "C.UTF-8";
-        start.Environment["HOME"] = "/tmp";
+        if (container == null)
+        {
+            start.Environment.Clear();
+            if (OperatingSystem.IsWindows()) start.Environment["SystemRoot"] = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            start.Environment["PATH"] = "/usr/bin:/bin";
+            start.Environment["LANG"] = "C.UTF-8";
+            start.Environment["HOME"] = "/tmp";
+        }
         void Add(params string[] args) { foreach (var arg in args) start.ArgumentList.Add(arg); }
-        if (confined)
+        if (container != null)
+        {
+            if (name == "edit") command[0] = "dotnet";
+            await container.ConfigureAsync(start, token, Root, Changes(name) && Scope != SandboxScope.ReadOnly, timeout, command);
+        }
+        else if (confined)
         {
             Add("--die-with-parent", "--new-session", "--unshare-all", "--cap-drop", "ALL",
                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",

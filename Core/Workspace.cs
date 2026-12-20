@@ -24,7 +24,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             ["tool_search"] = "Search available operations using {query}."
         };
         if (clarify != null) tools["ask_user"] = "Ask a clarification using {question}.";
-        if (OperatingSystem.IsLinux() && Isolation.Root != null)
+        if (Isolation.Root != null)
         {
             tools["read"] = "Read {resource} by key or {path,offset?,limit?} in the workspace.";
             tools["ls"] = "List directory entries using {path}.";
@@ -164,7 +164,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
                 : await grant.ReadWithProgress(UpdateAsync, token);
             return new(call.Id, true, text);
         }
-        catch (Exception e) when (e is IOException or HttpRequestException or JsonException or System.ComponentModel.Win32Exception)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException or JsonException or System.ComponentModel.Win32Exception)
         {
             return new(call.Id, false, "Resource unavailable.");
         }

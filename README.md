@@ -6,8 +6,9 @@ the product interface. A development console is available for local testing.
 
 ## Build and run
 
-Use Linux with the .NET 10 SDK, bubblewrap, util-linux and unprivileged user
-namespaces for the complete suite. Start in the repository root.
+Install the .NET 10 SDK. For the full suite, prepare an isolated worker
+using the [platform guide](docs/platforms.md). Linux defaults to bubblewrap.
+Windows and macOS use Docker with Linux containers. Start in the repository root.
 
 ```sh
 dotnet build -warnaserror

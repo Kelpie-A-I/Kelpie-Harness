@@ -50,7 +50,8 @@ visible to the trusted client. Calls completed before a failure are not undone.
 ## Execution boundary
 
 Build and publish with the .NET 10 SDK. The publish output must include the
-ScriptWorker directory. On Linux, install bubblewrap and util-linux and enable
+ScriptWorker directory. See [platform setup](platforms.md) for Docker.
+For the native Linux runner, install bubblewrap and util-linux and enable
 unprivileged user namespaces. The host starts the worker with an empty inherited
 environment, isolated network and process namespaces, read-only runtime mounts
 and 16 MiB of scratch space. The workspace is not mounted into the script

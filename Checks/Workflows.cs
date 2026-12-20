@@ -33,7 +33,7 @@ internal static class Workflows
 
     public static async Task Run(Action<bool,string> check)
     {
-        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(180));
         var token = stop.Token;
         int mutations = 0;
         Dictionary<string, ReadGrant> grants = new()
