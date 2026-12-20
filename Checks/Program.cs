@@ -24,7 +24,12 @@ if (args is ["--backend"])
 
 if (args is ["--subq" or "--subq-agents"])
 {
-    Environment.ExitCode = await Live.Run(args[0] == "--subq-agents");
+    try { Environment.ExitCode = await Live.Run(args[0] == "--subq-agents"); }
+    catch (OperationCanceledException)
+    {
+        Console.Error.WriteLine("Live SubQ check canceled or timed out. No automatic replay.");
+        Environment.ExitCode = 1;
+    }
     return;
 }
 
