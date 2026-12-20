@@ -157,5 +157,22 @@ internal static class Workflows
         await hooked.SendAsync("nested",token).ToArrayAsync(token);
         check(!hooked.History.OfType<Result>().Single().Success && mutations == 0,
             "Host hooks apply to nested operations");
+
+        var observed = new Session(new Stub([new Delta("done")]), new Workspace(grants));
+        var settling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var listener = observed.Subscribe(async activity =>
+        {
+            if (activity.Kind != "agent_end") return;
+            settling.SetResult();
+            await release.Task;
+        });
+        var reply = observed.SendAsync("wait", token).ToArrayAsync(token).AsTask();
+        await settling.Task.WaitAsync(token);
+        var idleTask = observed.WaitForIdleAsync();
+        var wasWaiting = !idleTask.IsCompleted && !reply.IsCompleted;
+        release.SetResult();
+        await idleTask.WaitAsync(token);
+        check(wasWaiting && (await reply).SequenceEqual(["done"]), "Idle waits for asynchronous agent-end listeners");
     }
 }

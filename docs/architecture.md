@@ -7,9 +7,13 @@ outer follow-up loop and inner model/tool/steering loop in Pi. A session
 accepts one active run. Each run resolves a provider once, prepares the
 context and then streams model events. Complete responses can contain a
 batch of calls. Invalid IDs, truncated streams and duplicate IDs interrupt
-dispatch. A run has a limit of 32 top-level requests. Execution is sequential.
+dispatch. The defaults are 64 calls and 64 model turns per run. Direct batches
+are sequential unless parallel reads are enabled and every operation is safe
+to overlap. Results retain request order.
 
-The session emits agent, turn, message and tool lifecycle events. It commits
+The session emits agent, turn, message and tool lifecycle events. SDK listeners
+registered through Subscribe run in registration order. WaitForIdleAsync
+settles after listeners finish handling the final event. It commits
 a turn after its entire batch finishes. Completed turns survive interruption
 of a subsequent response. Continue can resume from committed results. Work
 already performed by an interrupted batch cannot be rolled back. Inspect
@@ -30,29 +34,19 @@ Use KELPIE_BINDINGS to point at a host-controlled JSON file, as illustrated
 in the repository example. Never use a configuration file writable by the
 agent. The binding controls each endpoint, argument object and read-only flag.
 
-MCP support targets the 2025-06-18 Streamable HTTP protocol with JSON
-responses. The client initializes a server session and invokes a prebound
-tool. Servers requiring SSE responses, dynamic discovery or OAuth need
-additional adapters. The optional Browser and Desktop bridges send a
+MCP supports JSON and server-sent event responses to Streamable HTTP POST
+requests under protocol version 2025-06-18. The client initializes a session
+and invokes host-bound tools. Dynamic discovery and OAuth need additional
+adapters. The optional Browser and Desktop bridges send a
 fixed surface, target and arguments object to an MCP executor. No executor
 is launched by default. Control mutations require human confirmation.
 
-Code Mode interprets bounded JSON scripts entirely in C#. The following
-script executes two authorized operations and returns only the second output.
+[C# Code Mode](code-mode.md) uses a separate Roslyn worker and a bounded
+request protocol. Each nested operation goes through the session's hooks,
+scope checks and approval policy. The original JSON batch format remains
+available for older callers through the code operation.
 
-```json
-{"Steps":["note","mcp/read-guide"],"Return":[1]}
-```
-
-The model passes this JSON as the resource string of a code call. Up to
-eight steps and eight output indexes are allowed. Every step is checked
-before execution and goes through the direct dispatcher. The interpreter
-has no filesystem, process, reflection or networking primitives. It cannot
-run arbitrary C# or shell code. This is a capability boundary for the
-interpreter. Native callbacks and external services are trusted processes
-and must enforce their own OS isolation.
-
-Ask requests clarification. Approval is a separate interaction with a
+Ask mode is read-only. The ask_user operation requests clarification. Approval is a separate interaction with a
 single-use identifier. Denied requests return a tool failure. Full access
 skips ordinary prompts only inside the granted scope. A mandatory confirmation
 always requires a person. Plan removes mutating operations even in Full access.
@@ -72,9 +66,8 @@ always requires a person. Plan removes mutating operations even in Full access.
 Advice is optional, bounded by a ten-second timeout and constrained to
 the supplied options. Snap confidence below 0.8 triggers fallback. Manual
 models, skills and supported reasoning settings take priority. Questions
-and error recovery are outside the advisor. Context compaction retains
-earlier user messages and complete recent turns, leaving canonical history
-intact. The window counts user turns rather than tokens. A very long prompt
+and error recovery are outside the advisor. Context compaction preserves user requests, indexed excerpts and tool outcomes.
+The recall operation retrieves an exact earlier message from canonical history. The window counts user turns rather than tokens. A very long prompt
 or tool result may still exceed a model's input limit.
 
 ## Runtime

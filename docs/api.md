@@ -93,3 +93,56 @@ boolean `complete`, evidence and an optional verdict. Failed checks force
 `complete=false`. Unverified goals remain pending for the caller to revise or
 retry. Cancel the entire job with `DELETE /sessions/goals/{id}`.
 Background work ends when the host stops.
+
+## Modes, scope and task state
+
+The API accepts enum names or their numeric values. An example session with
+automatic approval eligible only inside a read-only workspace is shown below.
+
+```json
+{"project":"demo","approval":"ApproveForMe","sandbox":"ReadOnly","snap":false}
+```
+
+`GET /sessions/models` includes the scopes enabled by the host. The default
+scope is Workspace. See [sandbox details](code-mode.md) before enabling host
+execution. Never choose a scope on behalf of the model. Use a new conversation
+to change the scope or approval policy.
+
+| Command | Text | Effect |
+| --- | --- | --- |
+| mode | Build, Ask or Plan | Set the persistent mode while idle |
+| ask | A question | Run one read-only investigation |
+| plan | A task | Run one read-only planning turn |
+| todo | JSON string | List, add or update a task, including during a run |
+| reply | User input | Resolve a question or approval by interaction ID |
+
+Exit persistent Plan by setting Build before switching to Ask. A single-run
+request cannot relax an active read-only mode. Goal uses the separate jobs API.
+`ask_user` is a tool the LLM can call while working. It emits a question
+interaction, independent of the read-only Ask mode and approval prompts.
+
+```json
+{"kind":"todo","text":"{\"action\":\"add\",\"id\":\"build\",\"text\":\"Build the project\"}"}
+```
+
+```json
+{"kind":"todo","text":"{\"action\":\"update\",\"id\":\"build\",\"status\":\"in_progress\"}"}
+```
+
+Statuses are pending, in_progress, completed and cancelled. Read live
+`todo_update` events or fetch `GET /sessions/{id}` for the current list.
+Use `POST /sessions/{id}/fork` on an idle conversation to branch the current
+history, queues, TODOs and script values. The new ID has an independent log.
+The filesystem and bound external services still refer to the same resources.
+
+Set `options.codeMode` to On, Off or Only. On exposes direct tools and
+`codemode` together. Only requires tool calls through C# scripts. Off blocks
+scripts. Set `parallelReads` to true for independent safe reads. The defaults
+for `maxCalls` and `maxTurns` are both 64, each configurable from 1 to 1024.
+
+Goals accept `maxAttempts` from 1 to 16. The default is one. Each additional
+attempt can issue model requests and perform actions under the same scope.
+The worker receives unmet evidence, runs again and obtains new observations.
+Watch `goal_evaluation` for the round and verdict. The LLM reviewer cannot
+invoke tools. The caller must check the final evaluation even when all
+background tasks have finished.

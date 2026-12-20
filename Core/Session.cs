@@ -14,9 +14,41 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
     private readonly Dictionary<string, Skill> skills = new(enabled ?? new Dictionary<string, Skill>());
     private readonly ConcurrentQueue<User> steering = new(), followUps = new();
     private Message[] history = [];
+    private readonly Dictionary<string, string> cacheIds = new(StringComparer.Ordinal);
     private readonly object lifecycle = new();
     private TaskCompletionSource? idle;
     private CancellationTokenSource? active;
+    private readonly object subscriptions = new();
+    private readonly List<Subscription> listeners = [];
+    private readonly SemaphoreSlim eventOrder = new(1);
+
+    public IDisposable Subscribe(Func<Activity, ValueTask> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        var subscription = new Subscription(this, handler);
+        lock (subscriptions) listeners.Add(subscription);
+        return subscription;
+    }
+
+    private sealed class Subscription(Session owner, Func<Activity, ValueTask> handler) : IDisposable
+    {
+        public ValueTask Notify(Activity activity) => handler(activity);
+        public void Dispose() { lock (owner.subscriptions) owner.listeners.Remove(this); }
+    }
+
+    private async Task EmitAsync(Activity activity)
+    {
+        await eventOrder.WaitAsync();
+        try
+        {
+            report?.Invoke(activity);
+            Subscription[] snapshot;
+            lock (subscriptions) snapshot = listeners.ToArray();
+            foreach (var listener in snapshot) await listener.Notify(activity);
+        }
+        finally { eventOrder.Release(); }
+    }
+
     public QueueMode SteeringMode { get; set; } = QueueMode.OneAtATime;
     public QueueMode FollowUpMode { get; set; } = QueueMode.OneAtATime;
     public bool Running { get { lock (lifecycle) return active != null; } }
@@ -66,6 +98,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
             Volatile.Write(ref history, []);
             steering.Clear();
             followUps.Clear();
+            cacheIds.Clear();
             workspace.Reset();
         }
     }
@@ -73,7 +106,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
     private async Task<Result> Dispatch(ReadCall call, TurnOptions options, CancellationToken token, bool nested = false)
     {
         token.ThrowIfCancellationRequested();
-        report?.Invoke(new("tool_execution_start", Call: call));
+        await EmitAsync(new("tool_execution_start", Call: call));
         Result result;
         try
         {
@@ -110,7 +143,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
             result = new(call.Id, false, "Tool failed: " + ex.GetType().Name);
         }
         result = result with { Id = call.Id, Tool = call.Name };
-        report?.Invoke(new("tool_execution_end", Message: result, Call: call));
+        await EmitAsync(new("tool_execution_end", Message: result, Call: call));
         return result;
     }
 
@@ -149,11 +182,11 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
 
         bool finished = false;
         var pending = new List<Message>();
-        void Add(Message message)
+        async Task AddAsync(Message message)
         {
-            report?.Invoke(new("message_start", Message: message));
+            await EmitAsync(new("message_start", Message: message));
             pending.Add(message);
-            report?.Invoke(new("message_end", Message: message));
+            await EmitAsync(new("message_end", Message: message));
         }
 
         try
@@ -162,12 +195,15 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
             if (input == null && history.LastOrDefault() is not Result)
                 throw new InvalidOperationException("Continuation requires completed tool results.");
             var prompt = input ?? history.OfType<User>().Last().Text;
-            report?.Invoke(new("agent_start"));
+            await EmitAsync(new("agent_start"));
             var (name, profile) = await models.SelectAsync(options.Model, prompt, advisor, token);
-            report?.Invoke(new("model", name));
+            await EmitAsync(new("model", name));
             var context = await Turn.ContextAsync(history, options, advisor, token);
             var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, advisor, profile, token);
-            report?.Invoke(new("mode", options.Mode.ToString()));
+            await EmitAsync(new("mode", options.Mode.ToString()));
+            if (!cacheIds.TryGetValue(name, out var cacheId))
+                cacheIds[name] = cacheId = Guid.NewGuid().ToString("N");
+            guidance = guidance with { CacheId = cacheId };
             var iterations = 0;
             if (!options.EvaluationOnly && context.Length > 0 && context[0] is Instructions && guidance.Tools != null &&
                 options.CodeMode != CodeExposure.Only)
@@ -175,7 +211,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
                 var withRecall = new Dictionary<string, string>(guidance.Tools)
                     { ["recall"] = "Read an earlier message by zero-based resource index." };
                 guidance = guidance with { Tools = withRecall };
-                report?.Invoke(new("context_compacted", history.Length.ToString()));
+                await EmitAsync(new("context_compacted", history.Length.ToString()));
             }
             var ids = new HashSet<string>();
             User? next = input == null ? null : new(input);
@@ -183,22 +219,22 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
             {
                 token.ThrowIfCancellationRequested();
                 if (++iterations > options.MaxTurns) throw new InvalidDataException("Turn limit exceeded.");
-                report?.Invoke(new("turn_start"));
+                await EmitAsync(new("turn_start"));
                 if (next != null)
                 {
-                    Add(next);
+                    await AddAsync(next);
                     if (iterations > 1 && FollowUpMode == QueueMode.All)
-                        while (followUps.TryDequeue(out var follow)) Add(follow);
+                        while (followUps.TryDequeue(out var follow)) await AddAsync(follow);
                 }
                 while (steering.TryDequeue(out var update))
                 {
-                    Add(update);
+                    await AddAsync(update);
                     if (SteeringMode == QueueMode.OneAtATime) break;
                 }
 
                 var text = new StringBuilder();
                 List<ReadCall> calls = [];
-                report?.Invoke(new("message_start", Message: new Assistant("", [])));
+                await EmitAsync(new("message_start", Message: new Assistant("", [])));
                 var todos = workspace.Todos.Snapshot;
                 var instructions = todos.Count == 0 ? guidance : guidance with
                     { Text = guidance.Text + "\nSession tasks: " + System.Text.Json.JsonSerializer.Serialize(todos) };
@@ -210,9 +246,12 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
                     token.ThrowIfCancellationRequested();
                     switch (item)
                     {
+                        case Usage usage:
+                            await EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(usage)));
+                            break;
                         case Delta delta:
                             text.Append(delta.Text);
-                            report?.Invoke(new("message_update", delta.Text));
+                            await EmitAsync(new("message_update", delta.Text));
                             yield return delta.Text;
                             break;
                         case Request request when request.Call != null:
@@ -229,20 +268,20 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
                 token.ThrowIfCancellationRequested();
                 var answer = new Assistant(text.ToString(), calls.AsReadOnly());
                 pending.Add(answer);
-                report?.Invoke(new("message_end", Message: answer));
+                await EmitAsync(new("message_end", Message: answer));
                 if (options.ParallelReads && calls.Count > 1 && calls.All(workspace.CanRunInParallel))
                 {
                     var results = await Task.WhenAll(calls.Select(call => Dispatch(call, options, token)));
-                    foreach (var result in results) Add(result);
+                    foreach (var result in results) await AddAsync(result);
                 }
-                else foreach (var call in calls) Add(await Dispatch(call, options, token));
+                else foreach (var call in calls) await AddAsync(await Dispatch(call, options, token));
                 token.ThrowIfCancellationRequested();
                 Volatile.Write(ref history, (Message[])[.. history, .. pending]);
                 context = [.. context, .. pending];
                 pending.Clear();
-                report?.Invoke(new("turn_end", Message: answer));
                 var decision = hooks?.FinishTurn == null ? TurnDecision.Default :
                     await hooks.FinishTurn(History, token);
+                await EmitAsync(new("turn_end", Message: answer));
                 if (decision == TurnDecision.End) { finished = true; yield break; }
                 next = null;
                 if (calls.Count > 0 || !steering.IsEmpty) continue;
@@ -259,7 +298,7 @@ public sealed class Session(ModelCatalog models, Workspace workspace, IDecisionM
             try
             {
                 var status = finished ? "complete" : token.IsCancellationRequested ? "cancelled" : "interrupted";
-                report?.Invoke(new("agent_end", status));
+                await EmitAsync(new("agent_end", status));
             }
             finally
             {

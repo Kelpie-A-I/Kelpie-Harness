@@ -1,9 +1,10 @@
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text;
 
 namespace Kelpie.Providers;
 
-// Streamable HTTP with JSON responses. The host binds arguments before exposing a grant.
+// The host binds arguments before exposing a grant.
 public sealed class Mcp(HttpClient client, Uri endpoint)
 {
     private const string Version = "2025-06-18";
@@ -25,16 +26,58 @@ public sealed class Mcp(HttpClient client, Uri endpoint)
         request.Headers.Add("Accept", "application/json, text/event-stream");
         request.Headers.Add("MCP-Protocol-Version", Version);
         if (session != null) request.Headers.Add("Mcp-Session-Id", session);
-        using var response = await client.SendAsync(request, token);
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound && session != null)
+        {
+            // Reinitialize on the next call. Never replay an operation automatically.
+            ready = false;
+            session = null;
+        }
         response.EnsureSuccessStatusCode();
         if (notification) return default;
-        using var doc = await response.Content.ReadFromJsonAsync<JsonDocument>(token);
-        var root = doc!.RootElement;
-        if (root.GetProperty("id").GetInt32() != id || !root.TryGetProperty("result", out var result))
+
+        JsonElement envelope;
+        if (response.Content.Headers.ContentType?.MediaType == "text/event-stream")
+            envelope = await ReadEventResponseAsync(response.Content, id, token);
+        else
+        {
+            using var document = await response.Content.ReadFromJsonAsync<JsonDocument>(token);
+            envelope = document?.RootElement.Clone() ?? throw new IOException("Empty MCP response.");
+        }
+        if (!Matches(envelope, id) || !envelope.TryGetProperty("result", out var result))
             throw new IOException("MCP request failed.");
         if (method == "initialize" && response.Headers.TryGetValues("Mcp-Session-Id", out var ids))
             session = ids.Single();
-        return result.Clone();
+        return result;
+    }
+
+    private static bool Matches(JsonElement envelope, int id) =>
+        envelope.ValueKind == JsonValueKind.Object &&
+        envelope.TryGetProperty("id", out var received) &&
+        received.ValueKind == JsonValueKind.Number && received.TryGetInt32(out var value) && value == id;
+
+    private static async Task<JsonElement> ReadEventResponseAsync(HttpContent content, int id, CancellationToken token)
+    {
+        using var reader = new StreamReader(await content.ReadAsStreamAsync(token));
+        var data = new StringBuilder();
+        while (await reader.ReadLineAsync(token) is { } line)
+        {
+            if (line.StartsWith("data:", StringComparison.Ordinal))
+            {
+                var value = line.AsMemory(5);
+                if (!value.IsEmpty && value.Span[0] == ' ') value = value[1..];
+                if (data.Length + value.Length > 16 * 1024 * 1024)
+                    throw new IOException("MCP event exceeds the response limit.");
+                data.Append(value.Span).Append('\n');
+            }
+            else if (line.Length == 0 && data.Length > 0)
+            {
+                using var document = JsonDocument.Parse(data.ToString());
+                if (Matches(document.RootElement, id)) return document.RootElement.Clone();
+                data.Clear();
+            }
+        }
+        throw new IOException("MCP event stream closed before the response.");
     }
 
     public ReadGrant Bind(string tool, object arguments, bool readOnly = false)

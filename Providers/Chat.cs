@@ -5,7 +5,9 @@ using System.Text.Json;
 
 namespace Kelpie.Providers;
 
-public sealed class Chat(HttpClient client, Uri endpoint, string model, string? key = null) : ILanguageModel
+public sealed class Chat(HttpClient client, Uri endpoint, string model, string? key = null,
+    Func<CancellationToken, Task<string>>? resolveKey = null, bool useCacheId = false,
+    string? budgetField = null, bool includeUsage = false) : ILanguageModel
 {
     private static object Encode(Message message) => message switch
     {
@@ -35,7 +37,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
     public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
         [EnumeratorCancellation] CancellationToken token)
     {
-        if (endpoint.Scheme != "https" && (!endpoint.IsLoopback || key != null))
+        if (endpoint.Scheme != "https" && (!endpoint.IsLoopback || key != null || resolveKey != null))
             throw new InvalidOperationException("Remote providers require HTTPS.");
         var payload = new Dictionary<string, object>
         {
@@ -43,13 +45,19 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             ["tools"] = Functions.Definitions(history)
         };
         if (endpoint.IsLoopback) payload["temperature"] = 0;
-        if (history.OfType<Instructions>().FirstOrDefault()?.Effort is string effort)
+        var instructions = history.OfType<Instructions>().FirstOrDefault();
+        if (instructions?.ThinkingTokens is int budget && budgetField != null)
+            payload[budgetField] = budget;
+        else if (instructions?.Effort is string effort)
             payload["reasoning_effort"] = effort;
+        if (useCacheId && instructions?.CacheId is string cacheId) payload["prompt_cache_key"] = cacheId;
+        if (includeUsage) payload["stream_options"] = new { include_usage = true };
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
             Content = JsonContent.Create(payload)
         };
-        if (key != null) request.Headers.Authorization = new("Bearer", key);
+        string? credential = resolveKey == null ? key : await resolveKey(token);
+        if (credential != null) request.Headers.Authorization = new("Bearer", credential);
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
         response.EnsureSuccessStatusCode();
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(token));
@@ -73,7 +81,15 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             }
 
             using var chunk = JsonDocument.Parse(data);
-            var choices = chunk.RootElement.GetProperty("choices");
+            if (chunk.RootElement.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object
+                && usage.TryGetProperty("prompt_tokens", out var input) && usage.TryGetProperty("completion_tokens", out var output))
+            {
+                long cached = usage.TryGetProperty("prompt_tokens_details", out var details)
+                    && details.ValueKind == JsonValueKind.Object && details.TryGetProperty("cached_tokens", out var cachedTokens)
+                    ? cachedTokens.GetInt64() : 0;
+                yield return new Usage(input.GetInt64(), output.GetInt64(), cached);
+            }
+            if (!chunk.RootElement.TryGetProperty("choices", out var choices)) continue;
             if (choices.GetArrayLength() == 0) continue;
             var choice = choices[0];
             if (finish != null) throw new InvalidDataException("Data after finish.");

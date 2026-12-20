@@ -57,6 +57,9 @@ public sealed class Ollama(HttpClient client, string model) : ILanguageModel
             {
                 if (root.TryGetProperty("done_reason", out var reason) && reason.GetString() == "length")
                     throw new InvalidDataException("Truncated response.");
+                if (root.TryGetProperty("prompt_eval_count", out var input) &&
+                    root.TryGetProperty("eval_count", out var output))
+                    yield return new Usage(input.GetInt64(), output.GetInt64());
                 foreach (var call in batch) yield return new Request(call);
                 yield break;
             }

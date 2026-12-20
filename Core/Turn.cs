@@ -60,7 +60,13 @@ internal static class Turn
                 throw new ArgumentException("Unsupported reasoning effort.");
             effort = options.Reasoning ?? await advisor.Suggest(Decision.Reasoning, prompt, supported, token);
         }
-        return new(text, effort, catalog);
+        int? budget = null;
+        if (effort != null && profile.ThinkingBudgets?.TryGetValue(effort, out var tokens) == true)
+        {
+            if (tokens < 0) throw new ArgumentException("Negative thinking budget.");
+            budget = tokens;
+        }
+        return new(text, effort, catalog, budget);
     }
 
     public static async Task<Message[]> ContextAsync(Message[] history, TurnOptions options,

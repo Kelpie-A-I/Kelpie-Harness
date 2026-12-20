@@ -90,9 +90,30 @@ internal static class Integration
             { ["docs"] = mcp.Bind("lookup", new { folder = "docs" }, true) }, ApprovalMode.FullAccess);
         var result = await scope.ExecuteAsync(new("id", "read", "docs"), token);
         check(result.Success && result.Text.Contains("found"), "Scoped MCP initialization and tool call");
+        var eventMcp = new Mcp(http, new Uri("https://fixture.invalid/mcp-events"));
+        check((await eventMcp.Bind("search", new { query = "docs" }, readOnly: true).Read(token)).Contains("found"),
+            "MCP handles event-stream notifications and the matching result");
         var chat = new Chat(http, new Uri("https://fixture.invalid/chat"), "fixture", "key");
         var batch = await chat.StreamAsync([new User("read")], token).ToArrayAsync(token);
         check(batch is [Request { Call.Resource: "one" }], "Chat provider assembles fragmented arguments");
+
+        int keyResolutions = 0;
+        var meteredChat = new Chat(http, new Uri("https://fixture.invalid/metered"), "fixture",
+            resolveKey: _ => Task.FromResult($"fixture-{++keyResolutions}"),
+            useCacheId: true, budgetField: "thinking_budget", includeUsage: true);
+        var meteredCatalog = new ModelCatalog("metered", new Dictionary<string, ModelProfile>
+        {
+            ["metered"] = new(meteredChat, Automatic: true, SupportsReasoning: true,
+                ThinkingBudgets: new Dictionary<string, int> { ["low"] = 512 })
+        });
+        var meteredEvents = new List<Activity>();
+        var meteredSession = new Session(meteredCatalog, new Workspace(new Dictionary<string, ReadGrant>()),
+            report: meteredEvents.Add);
+        await meteredSession.RunAsync("first", new(Reasoning: "low"), token).ToArrayAsync(token);
+        await meteredSession.RunAsync("second", new(Reasoning: "low"), token).ToArrayAsync(token);
+        check(keyResolutions == 2 && meteredEvents.Count(a => a.Kind == "usage" &&
+                JsonSerializer.Deserialize<Usage>(a.Detail) == new Usage(4, 2, 1)) == 2,
+            "Provider refreshes credentials and reports usage with a stable session cache ID");
         var truncated = new Session(new Incomplete(), allowed);
         var before = reads;
         try
@@ -234,15 +255,33 @@ internal static class Integration
 
     private sealed class Transport : HttpMessageHandler
     {
+        private string? cacheId;
+        private int requests;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             var body = await request.Content!.ReadAsStringAsync(token);
             using var json = JsonDocument.Parse(body);
+            if (request.RequestUri!.AbsolutePath == "/metered")
+            {
+                var root = json.RootElement;
+                var receivedCacheId = root.GetProperty("prompt_cache_key").GetString();
+                cacheId ??= receivedCacheId;
+                if (string.IsNullOrWhiteSpace(receivedCacheId) || cacheId != receivedCacheId ||
+                    root.GetProperty("thinking_budget").GetInt32() != 512 ||
+                    !root.GetProperty("stream_options").GetProperty("include_usage").GetBoolean() ||
+                    request.Headers.Authorization?.Parameter != $"fixture-{++requests}")
+                    throw new InvalidDataException("Unexpected provider settings.");
+                return new() { Content = new StringContent("""
+                    data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}
+                    data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":1}}}
+                    data: [DONE]
+                    """) };
+            }
             string result = request.RequestUri!.AbsolutePath switch
             {
                 "/v1/systemone" when body.Contains("criteria") && request.Headers.Authorization?.Parameter == "fixture" =>
                     """{"answers":{"selection":{"choice":"option_1","confidence":0.98}}}""",
-                "/mcp" => json.RootElement.GetProperty("method").GetString() switch
+                "/mcp" or "/mcp-events" => json.RootElement.GetProperty("method").GetString() switch
                 {
                     "initialize" => """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}""",
                     "notifications/initialized" => "",
@@ -260,6 +299,12 @@ internal static class Integration
                     """,
                 _ => throw new InvalidDataException()
             };
+            if (request.RequestUri.AbsolutePath == "/mcp-events" && result.Length > 0)
+            {
+                var events = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n" +
+                    $"data: {result}\n\n";
+                return new() { Content = new StringContent(events, System.Text.Encoding.UTF8, "text/event-stream") };
+            }
             return new() { Content = new StringContent(result) };
         }
     }

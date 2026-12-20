@@ -6,7 +6,8 @@ the product interface. A development console is available for local testing.
 
 ## Build and run
 
-From the repository root with the .NET 10 SDK installed, run
+Use Linux with the .NET 10 SDK, bubblewrap, util-linux and unprivileged user
+namespaces for the complete suite. Start in the repository root.
 
 ```sh
 dotnet build -warnaserror
@@ -71,6 +72,7 @@ A single run cannot establish relative performance.
 ## Implementation
 
 - [Architecture and security boundaries](docs/architecture.md)
+- [C# Code Mode and sandbox scopes](docs/code-mode.md)
 - [Session API](docs/api.md)
 - [Verification notes](docs/verification.md)
 - [Example host bindings](bindings.example.json)
@@ -78,5 +80,5 @@ A single run cannot establish relative performance.
 
 This implementation follows the [Pi agent loop](https://github.com/badlogic/pi-mono/blob/main/packages/agent/src/agent-loop.ts)
 in C#. It implements a subset of Pi behavior. The current runtime uses
-in-memory state, sequential batches, a bounded script interpreter and trusted
+in-memory state, optional parallel reads, an isolated C# worker and trusted
 host bindings. It is intended for local development.

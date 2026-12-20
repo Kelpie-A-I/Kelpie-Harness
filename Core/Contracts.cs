@@ -11,6 +11,7 @@ public sealed record Result(string Id, bool Success, string Text, string Tool = 
 
 public sealed record ReadCall(string Id, string Name, string Resource);
 public abstract record ModelEvent;
+public sealed record Usage(long InputTokens, long OutputTokens, long CachedTokens = 0) : ModelEvent;
 public sealed record Delta(string Text) : ModelEvent;
 public sealed record Request(ReadCall Call) : ModelEvent;
 

@@ -33,14 +33,16 @@ public static class Decisions
 
 public sealed record Skill(string Description, Func<CancellationToken, Task<string>> Load);
 public sealed record ModelProfile(ILanguageModel Provider, bool Automatic = false,
-    bool SupportsReasoning = false, IReadOnlyList<string>? Efforts = null);
+    bool SupportsReasoning = false, IReadOnlyList<string>? Efforts = null,
+    IReadOnlyDictionary<string, int>? ThinkingBudgets = null);
 public sealed record TurnOptions(string? Model = null, string[]? Skills = null,
     string? Reasoning = null, bool ReadOnly = false, int ContextTurns = 12,
     ActionMode Mode = ActionMode.Build, CodeExposure CodeMode = CodeExposure.On,
     int MaxCalls = 64, int MaxTurns = 64, bool ParallelReads = false, string? SystemPrompt = null,
     bool EvaluationOnly = false);
 public sealed record Instructions(string Text, string? Effort = null,
-    IReadOnlyDictionary<string, string>? Tools = null) : Message;
+    IReadOnlyDictionary<string, string>? Tools = null,
+    int? ThinkingTokens = null, string? CacheId = null) : Message;
 public sealed record Activity(string Kind, string Detail = "", Message? Message = null, ReadCall? Call = null);
 
 public sealed class ModelCatalog(string projectDefault, IReadOnlyDictionary<string, ModelProfile> models)
