@@ -70,6 +70,22 @@ internal static class Native
                 var commandResult = await cmd!.Run(root, "if not exist .env (type test & echo changed > test)", 30, deadline.Token);
                 check(commandResult.Contains("updated") && File.ReadAllText(Path.Combine(root, "test")) == "updated",
                     "Windows Command Prompt protects host writes");
+                await Parallel.ForEachAsync(Enumerable.Range(0, 32), new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = 4, CancellationToken = deadline.Token
+                }, async (i, token) =>
+                {
+                    var result = await cmd.Run(root, $"if not exist .env (>marker echo run-{i} & type marker)", 15, token);
+                    using var parsed = JsonDocument.Parse(result);
+                    if (parsed.RootElement.GetProperty("output").GetString()?.Trim() != $"run-{i}")
+                        throw new InvalidDataException("Unexpected snapshot contents.");
+                });
+                check(!File.Exists(Path.Combine(root, "marker")), "32 concurrent snapshot runs keep writes private");
+                bool timedOut = false;
+                try { await cmd.Run(root, ":again\r\ngoto again", 1, deadline.Token); }
+                catch (IOException ex) when (ex.Message == "Shell timed out.") { timedOut = true; }
+                check(timedOut && (await cmd.Run(root, "echo recovered", 15, deadline.Token)).Contains("recovered"),
+                    "Windows shell recovers after job timeout");
                 var denied = await Call("powershell", "if ([IO.File]::Exists('" + Path.Combine(folder, "outside").Replace("'", "''") +
                     "')) { 'exposed' } else { 'blocked' }");
                 check(denied.Success && denied.Text.Contains("blocked"), "Windows shell cannot read a private file outside the workspace");
