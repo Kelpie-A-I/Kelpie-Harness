@@ -40,6 +40,33 @@ internal static class SubagentChecks
             return [new Delta("report " + task)];
         });
         var space = new Workspace(new Dictionary<string, ReadGrant>());
+        var nested = new Scenario((h, _) =>
+        {
+            var users = h.OfType<User>().ToArray();
+            ModelEvent[] step = users.Last().Text switch
+            {
+                "root" when h.Last() is User => [Delegate("first", "security")],
+                "root" when h.Last() is Result { Id: "first" } report =>
+                    [new Request(new("next", "subagent", JsonSerializer.Serialize(new
+                    {
+                        task = "again", resume = JsonDocument.Parse(report.Text).RootElement.GetProperty("id").GetString()
+                    })))],
+                "first" when h.Last() is User => [Delegate("leaf", "review")],
+                "leaf" when !h.OfType<Instructions>().First().Tools!.ContainsKey("subagent") => [new Delta("leaf result")],
+                "first" when h.Last() is Result { Success: true } r && r.Text.Contains("leaf result") => [new Delta("verified")],
+                "again" when h.Last() is User && users.Length == 2 && h.OfType<Assistant>().Any(a => a.Text == "verified") =>
+                    [Delegate("over", "review")],
+                "again" when h.Last() is Result { Success: false } => [new Delta("bounded")],
+                _ => [new Delta("done")]
+            };
+            return Task.FromResult(step);
+        });
+        var tree = new Session(nested, space);
+        await tree.RunAsync("root", new(MaxSubagents: 3, SubagentDepth: 2,
+            SubagentRoles: new() { ["security"] = "Review safety." }), token).ToArrayAsync(token);
+        check(tree.History.OfType<Result>().Last().Text.Contains("bounded") && tree.ActiveSubagents.Count == 0,
+            "Custom roles resume with isolated history and nested delegates share the root limit");
+
         var receiver = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         static Request Start(string task) => new(new(task, "subagent_start",

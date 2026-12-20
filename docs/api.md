@@ -451,3 +451,20 @@ native features are outside this adapter. Keep the file outside the workspace
 and never put API keys in it. A missing environment credential omits the
 profile. Set `"Automatic":true` only for providers authorized to receive
 session data automatically. Changes take effect for new sessions.
+
+### Delegation policy
+
+Set `subagentDepth` from 1 (direct children only) to 4. Descendants
+share the root's delegation count and token budget. Only direct workers
+are eligible for writes. `subagentTimeoutSeconds` optionally limits an
+assignment, including its queue time, to 1–3600 seconds. Cancellation
+is cooperative. `subagentRoles` maps up to 16 additional read-only role
+names to instructions. For example, use
+`{"subagentRoles":{"reviewTests":"Check assertion quality and coverage."}}`.
+
+Pass `resume` with a completed direct child's ID and a new task to
+`subagent` or `subagent_start`. The child gets a fresh ID and a copy of
+its prior conversation, tasks and script state. The role and model stay
+fixed. Each resumption consumes a delegation slot. Snapshots expire when
+the coordinator run ends. A nested agent can send to the root via
+`parent` and address other members by ID.

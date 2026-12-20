@@ -222,6 +222,13 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         options = options with { ReadOnly = options.ReadOnly || options.Mode is ActionMode.Ask or ActionMode.Plan
             || workspace.Isolation.Scope == SandboxScope.ReadOnly };
         options = options with { SubagentModels = options.SubagentModels?.ToArray() };
+        options = options with { SubagentRoles = options.SubagentRoles?.ToDictionary() };
+        if (options.SubagentDepth is < 1 or > 4 || options.SubagentTimeoutSeconds is < 1 or > 3600 ||
+            options.SubagentRoles is { Count: > 16 } || options.SubagentRoles?.Any(pair =>
+                pair.Key is "worker" or "explore" or "review" || pair.Key.Length is < 1 or > 40 ||
+                !pair.Key.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') ||
+                string.IsNullOrWhiteSpace(pair.Value) || pair.Value.Length > 4000) == true)
+            throw new ArgumentException("Invalid delegation policy.");
         if (options.SharedTokenBudget is <= 0 || options.SubagentModels?.Any(m =>
             string.IsNullOrWhiteSpace(m) || !models.Contains(m)) == true)
             throw new ArgumentException("Invalid token budget or subagent model.");
@@ -388,6 +395,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             {
                 lock (lifecycle)
                 {
+                    reports.Clear();
                     team = null;
                     active = null;
                     idle!.TrySetResult();

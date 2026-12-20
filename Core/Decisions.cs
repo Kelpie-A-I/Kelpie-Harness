@@ -50,7 +50,9 @@ public sealed record TurnOptions(string? Model = null, string[]? Skills = null,
     bool EvaluationOnly = false, string[]? Images = null, bool ExtractContext = false,
     int ContextTokenBudget = 24000, bool SummarizeOverflow = false,
     int? KeepRecentTokens = null, int ReserveTokens = 0, int MaxSubagents = 0, bool AllowSubagentWrites = false,
-    string[]? SubagentModels = null, long? SharedTokenBudget = null, bool AllowSubagentMessages = false)
+    string[]? SubagentModels = null, long? SharedTokenBudget = null, bool AllowSubagentMessages = false,
+    int SubagentDepth = 1, int? SubagentTimeoutSeconds = null,
+    Dictionary<string, string>? SubagentRoles = null)
 {
     internal bool IsDelegate { get; init; }
 }

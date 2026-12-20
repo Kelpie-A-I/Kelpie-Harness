@@ -6,10 +6,13 @@ namespace Kelpie;
 public sealed partial class Session
 {
     internal const string DelegationHelp =
-        "Delegate {task, role?, model?} to a temporary agent. Roles: explore (default), review, worker. Only worker can write when explicitly enabled.";
+        "Delegate {task, role?, model?, resume?} to a temporary agent. Roles: explore (default), review, worker. Only worker can write when explicitly enabled.";
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> children = new();
     private readonly SemaphoreSlim readers = new(3);
     private readonly SemaphoreSlim serial = new(1);
+    private Session? coordinator;
+    private sealed record Completed(string Role, string Model, SessionState State);
+    private readonly ConcurrentDictionary<Guid, Completed> reports = new();
     private int delegated;
     private static readonly AsyncLocal<Guid?> currentChild = new();
     public static Guid? CurrentSubagentId => currentChild.Value;
@@ -34,40 +37,49 @@ public sealed partial class Session
             task.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(task.GetString()) ||
             task.GetString()!.Length > 12000) return Fail("Expected a non-empty task of at most 12000 characters.");
         var fields = root.EnumerateObject().Select(x => x.Name).ToArray();
-        if (fields.Distinct().Count() != fields.Length || fields.Any(x => x is not ("task" or "role" or "model")))
-            return Fail("Only task, role and model can be specified.");
+        if (fields.Distinct().Count() != fields.Length || fields.Any(x => x is not ("task" or "role" or "model" or "resume")))
+            return Fail("Unknown or duplicate delegation field.");
+        Completed? resume = null;
+        if (root.TryGetProperty("resume", out var previous) &&
+            (!Guid.TryParse(previous.GetString(), out var priorId) || !reports.TryGetValue(priorId, out resume)))
+            return Fail("Unknown completed subagent.");
         var allowed = options.SubagentModels is { Length: > 0 } list ? list : [options.Model!];
-        var selected = root.TryGetProperty("model", out var requested) ? requested.GetString() : allowed[0];
+        var selected = root.TryGetProperty("model", out var requested) ? requested.GetString() : resume?.Model ?? allowed[0];
         if (selected == null || !allowed.Contains(selected)) return Fail("Subagent model unavailable.");
-        var role = root.TryGetProperty("role", out var kind) ? kind.GetString() : "explore";
+        var role = root.TryGetProperty("role", out var kind) ? kind.GetString() : resume?.Role ?? "explore";
+        if (resume != null && (resume.Role != role || resume.Model != selected))
+            return Fail("A resumed agent must keep its role and model.");
         var instruction = role switch
         {
             "explore" => "Investigate the task. Cite paths, observations and unresolved questions.",
             "review" => "Review the requested work. Prioritize concrete defects, evidence and missing tests.",
             "worker" => "Complete the assigned task within your permissions. Report changes and verification.",
-            _ => null
+            _ => role == null ? null : options.SubagentRoles?.GetValueOrDefault(role)
         };
         if (instruction == null) return Fail("Unknown subagent role.");
-        if (Interlocked.Increment(ref delegated) > options.MaxSubagents) return Fail("Delegation limit reached.");
+        var owner = coordinator ?? this;
+        if (Interlocked.Increment(ref owner.delegated) > options.MaxSubagents) return Fail("Delegation limit reached.");
 
         var id = Guid.NewGuid();
         var assignment = task.GetString()!;
         if (call.Name == "subagent")
-            return await RunChildAsync(id, assignment, role!, instruction, selected, call, options, parent);
-        jobs[id] = RunChildAsync(id, assignment, role!, instruction, selected, call, options, active!.Token);
+            return await RunChildAsync(id, assignment, role!, instruction, selected, call, options, resume, parent);
+        jobs[id] = RunChildAsync(id, assignment, role!, instruction, selected, call, options, resume, active!.Token);
         return new(call.Id, true, JsonSerializer.Serialize(new { id }));
     }
 
     private async Task<Result> RunChildAsync(Guid id, string assignment, string role, string instruction,
-        string selected, ReadCall call, TurnOptions options, CancellationToken parent)
+        string selected, ReadCall call, TurnOptions options, Completed? resume, CancellationToken parent)
     {
         Result Fail(string reason) => new(call.Id, false, reason);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(parent);
+        var owner = coordinator ?? this;
+        if (options.SubagentTimeoutSeconds is int seconds) stop.CancelAfter(TimeSpan.FromSeconds(seconds));
         var gate = options.AllowSubagentWrites ? serial : readers;
         var previous = currentChild.Value;
         currentChild.Value = id;
         team?.Open(id.ToString());
-        children[id] = stop;
+        owner.children[id] = stop;
         string status = "failed";
         bool entered = false;
         try
@@ -85,16 +97,21 @@ public sealed partial class Session
             var childOptions = options with
             {
                 IsDelegate = true, Model = selected, Reasoning = selected == options.Model ? options.Reasoning : null,
-                Images = null, ReadOnly = readOnly, MaxSubagents = 0, AllowSubagentWrites = false,
+                Images = null, ReadOnly = readOnly, AllowSubagentWrites = false,
+                MaxSubagents = options.SubagentDepth > 1 ? options.MaxSubagents : 0,
+                SubagentDepth = Math.Max(1, options.SubagentDepth - 1),
                 MaxTurns = Math.Min(options.MaxTurns, 12), MaxCalls = Math.Min(options.MaxCalls, 16),
                 SystemPrompt = options.SystemPrompt + "\nYou are a temporary subagent. " + instruction +
                     (readOnly ? " Work read-only." : "") + " End with a self-contained report for the coordinator."
             };
             var child = new Session(models, workspace.ForSubagent(), advisor, skills, hooks: hooks, archive: archive)
-                { inheritedBudget = budget, team = team, identity = id.ToString() };
+                { inheritedBudget = budget, team = team, identity = id.ToString(), coordinator = owner };
+            if (resume != null) child.Restore(resume.State);
             await EmitAsync(new("subagent_model", selected, SubagentId: id));
             using var events = child.Subscribe(activity =>
             {
+                if (activity.Kind.StartsWith("subagent_", StringComparison.Ordinal))
+                    return new ValueTask(EmitAsync(activity));
                 if (activity.Kind == "tool_execution_end" && activity.Message is Result { Success:true } &&
                     activity.Call is { } observed &&
                     (observed.Name is "read" or "ls" or "grep" or "find" ||
@@ -121,6 +138,7 @@ public sealed partial class Session
                 string.IsNullOrWhiteSpace(final.Text)) return Fail("No final subagent report.");
             if (requireSource && evidence.IsEmpty)
                 return Fail("Unverified investigation: no successful source inspection. Check the resource directly.");
+            reports[id] = new(role, selected, child.Capture());
             status = "completed";
             return new(call.Id, true, JsonSerializer.Serialize(new
             {
@@ -143,7 +161,7 @@ public sealed partial class Session
         {
             team?.Close(id.ToString());
             currentChild.Value = previous;
-            children.TryRemove(id, out _);
+            owner.children.TryRemove(id, out _);
             if (entered) gate.Release();
             await EmitAsync(new("subagent_end", status, Call: call, SubagentId: id));
         }

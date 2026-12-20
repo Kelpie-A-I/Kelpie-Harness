@@ -18,7 +18,7 @@ internal static class Functions
                 "grep" or "find" => "pattern path?",
                 "ls" => "path?",
                 "todo" => "action id? text? status?",
-                "subagent" or "subagent_start" => "task role? model?",
+                "subagent" or "subagent_start" => "task role? model? resume?",
                 "subagent_send" => "to message",
                 "subagent_wait" => "id",
                 "subagent_inbox" => "",
