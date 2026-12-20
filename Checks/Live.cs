@@ -5,7 +5,7 @@ using Kelpie.Providers;
 
 internal static class Live
 {
-    public static async Task<int> Run()
+    public static async Task<int> Run(bool agents)
     {
         if (SubQ.SavantKey is not string savant || SubQ.SnapKey is not string snap)
         {
@@ -14,12 +14,39 @@ internal static class Live
         }
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         var token = timeout.Token;
-        var budget = new Limited();
+        var budget = new Limited(agents ? 10 : 7);
         using var metered = new HttpClient(budget);
         var models = new ModelCatalog("savant", new Dictionary<string, ModelProfile>
         {
             ["savant"] = SubQ.Profile(metered, savant, true)
         });
+        if (agents)
+        {
+            var advisor = new Observed(new Snap(metered, snap));
+            var marker = Guid.NewGuid().ToString("N")[..10];
+            Guid? reader = null;
+            var workspace = new Workspace(new Dictionary<string, ReadGrant>
+            {
+                ["note"] = new(_ => { reader = Session.CurrentSubagentId; return Task.FromResult(marker); }, false)
+            });
+            var session = new Session(models, workspace, advisor);
+            var watch = Stopwatch.StartNew();
+            await session.RunAsync(
+                "First call subagent_start exactly once with role explore and task 'Read note and return its exact value'. " +
+                "Then call subagent_wait with the returned id. Answer with the exact value from the report. Do not read note yourself.",
+                new("savant", MaxSubagents: 1, SubagentModels: ["savant"], SharedTokenBudget: 16000,
+                    CodeMode: CodeExposure.Off, ReadOnly: true, MaxTurns: 5), token).ToArrayAsync(token);
+            var collected = session.History.OfType<Result>().Any(r =>
+                r.Tool == "subagent_wait" && r.Success && r.Text.Contains(marker));
+            var pass = reader.HasValue && collected && advisor.Responded && session.ActiveSubagents.Count == 0 &&
+                session.TokensSpent > 0 && session.History.Last() is Assistant final && final.Text.Contains(marker);
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                model = SubQ.Savant, decision = SubQ.SnapModel, pass, childRead = reader.HasValue, collected,
+                advisor.Responded, advisor.Effort, session.TokensSpent, budget.Count, watch.ElapsedMilliseconds
+            }));
+            return pass ? 0 : 1;
+        }
         foreach (var enabled in new[] { false, true })
         {
             var reads = 0;
@@ -58,13 +85,13 @@ internal static class Live
         }
     }
 
-    private sealed class Limited() : DelegatingHandler(new HttpClientHandler { AllowAutoRedirect = false })
+    private sealed class Limited(int limit) : DelegatingHandler(new HttpClientHandler { AllowAutoRedirect = false })
     {
         private int count;
         public int Count => count;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
-            if (Interlocked.Increment(ref count) > 7) throw new InvalidOperationException("Live request budget exhausted.");
+            if (Interlocked.Increment(ref count) > limit) throw new InvalidOperationException("Live request budget exhausted.");
             return base.SendAsync(request, token);
         }
     }

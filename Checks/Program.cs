@@ -17,9 +17,9 @@ if (args is ["--backend"])
     return;
 }
 
-if (args is ["--subq"])
+if (args is ["--subq" or "--subq-agents"])
 {
-    Environment.ExitCode = await Live.Run();
+    Environment.ExitCode = await Live.Run(args[0] == "--subq-agents");
     return;
 }
 
