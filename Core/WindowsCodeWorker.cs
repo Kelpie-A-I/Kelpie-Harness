@@ -136,7 +136,8 @@ internal sealed class WindowsCodeWorker : IDisposable
             environment["COMSPEC"] = Path.Combine(Environment.SystemDirectory, "cmd.exe");
             environment["SystemDrive"] = Path.GetPathRoot(windows)!.TrimEnd('\\');
             environment["ProgramFiles"] = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-            environment["PSModulePath"] = Path.Combine(bundle, "Modules");
+            environment["PSModulePath"] = Path.Combine(shell.Name.Equals("powershell.exe", StringComparison.OrdinalIgnoreCase)
+                ? Path.GetDirectoryName(shell.PathName)! : bundle, "Modules");
             environment["PATH"] = bundle + ";" + Environment.SystemDirectory;
             environment["HOME"] = home;
             environment["POWERSHELL_TELEMETRY_OPTOUT"] = "1";

@@ -115,7 +115,7 @@ internal sealed record WindowsShell(string PathName, bool PowerShell)
         if (PowerShell)
         {
             string script = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n" + command;
-            return (exe, "-NoLogo -NoProfile -NonInteractive -EncodedCommand " +
+            return (exe, "-NoLogo -NoProfile -NonInteractive -InputFormat Text -OutputFormat Text -EncodedCommand " +
                 Convert.ToBase64String(Encoding.Unicode.GetBytes(script)));
         }
         File.WriteAllText(Path.Combine(bundle, "command.sh"), command.Replace("\r\n", "\n"));

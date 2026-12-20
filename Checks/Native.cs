@@ -46,7 +46,10 @@ internal static class Native
                 }
                 check(tools.ContainsKey("shell") && tools.ContainsKey("powershell"), "Windows provides native PowerShell");
                 var legacy = new WindowsShell(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"), true);
-                Console.WriteLine("Windows PowerShell probe: " + (WindowsShell.Probe(legacy) != null));
+                var legacyResult = await legacy.Run(root, "if (!(Test-Path .env)) { Get-Content test; Set-Content test changed }", 30, deadline.Token);
+                Console.WriteLine("Windows PowerShell sample: " + legacyResult[..Math.Min(legacyResult.Length, 800)]);
+                check(WindowsShell.Probe(legacy) != null && legacyResult.Contains("updated") &&
+                    File.ReadAllText(Path.Combine(root, "test")) == "updated", "Windows PowerShell supports isolated snapshots");
                 var cmd = WindowsShell.CommandPrompt.Value;
                 check(cmd != null, "Windows Command Prompt supports isolated fallback");
                 var commandResult = await cmd!.Run(root, "if not exist .env (type test & echo changed > test)", 30, deadline.Token);
