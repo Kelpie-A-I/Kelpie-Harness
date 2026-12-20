@@ -12,6 +12,7 @@ public sealed class Mcp(HttpClient client, Uri endpoint)
     private string? session;
     private bool ready;
     private int sequence;
+    private sealed class Expired : IOException { }
 
     private async Task<JsonElement> Send(string method, object parameters, CancellationToken token,
         bool notification = false)
@@ -32,6 +33,7 @@ public sealed class Mcp(HttpClient client, Uri endpoint)
             // Reinitialize on the next call. Never replay an operation automatically.
             ready = false;
             session = null;
+            throw new Expired();
         }
         response.EnsureSuccessStatusCode();
         if (notification) return default;
@@ -104,10 +106,27 @@ public sealed class Mcp(HttpClient client, Uri endpoint)
         await gate.WaitAsync(token);
         try
         {
-            await InitializeAsync(token);
-            return await ListAsync(token);
+            return await RefreshAsync(token);
         }
         finally { gate.Release(); }
+    }
+
+    private async Task<List<Tool>> RefreshAsync(CancellationToken token)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                await InitializeAsync(token);
+                return await ListAsync(token);
+            }
+            catch (Exception e) when (attempt == 0 && !token.IsCancellationRequested &&
+                (e is Expired || e is HttpRequestException { StatusCode: null }))
+            {
+                ready = false;
+                session = null;
+            }
+        }
     }
 
     private async Task<List<Tool>> ListAsync(CancellationToken token)
@@ -142,13 +161,19 @@ public sealed class Mcp(HttpClient client, Uri endpoint)
             await gate.WaitAsync(token);
             try
             {
-                await InitializeAsync(token);
-                if (verifyDiscovery && !(await ListAsync(token)).Any(item => item.Name == tool))
+                if (!verifyDiscovery) await InitializeAsync(token);
+                if (verifyDiscovery && !(await RefreshAsync(token)).Any(item => item.Name == tool))
                     throw new IOException("Configured MCP tool is unavailable.");
                 var result = await Send("tools/call", new { name = tool, arguments = fixedArgs }, token);
                 if (result.TryGetProperty("isError", out var error) && error.GetBoolean())
                     throw new IOException("MCP tool failed.");
                 return result.GetProperty("content").GetRawText();
+            }
+            catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
+            {
+                session = null;
+                ready = false;
+                throw;
             }
             finally { gate.Release(); }
         }, Mutates: !readOnly);

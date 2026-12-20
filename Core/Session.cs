@@ -16,7 +16,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     private Compaction compaction = new(archive);
     public Guid ArchiveId => compaction.Id;
     private Message[] history = [];
-    private readonly Dictionary<string, string> cacheIds = new(StringComparer.Ordinal);
+    private readonly PromptCacheManager cache = new();
+    public Dictionary<string, CacheObservation> CacheMetrics => cache.Metrics();
     private readonly object lifecycle = new();
     private TaskCompletionSource? idle;
     private RunBudget? inheritedBudget;
@@ -78,9 +79,10 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
 
     private SessionState Snapshot() =>
         new(history.ToArray(), workspace.Todos.Snapshot.ToArray(), workspace.Scripts.Snapshot(),
-                workspace.Scripts.SavedOutputs(), steering.ToArray(), followUps.ToArray(), SteeringMode, FollowUpMode);
+                workspace.Scripts.SavedOutputs(), steering.ToArray(), followUps.ToArray(), SteeringMode, FollowUpMode, Retained()) { CacheIds = cache.Capture() };
 
     public event Action<SessionState>? TurnCommitted;
+    public event Action<SessionState>? ToolBatchStarting;
 
     public void Restore(SessionState snapshot)
     {
@@ -88,6 +90,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         {
             if (active != null) throw new InvalidOperationException("Cannot replace an active run.");
             Reset();
+            if (snapshot.Delegates != null)
+                foreach (var child in snapshot.Delegates.TakeLast(8)) Remember(child with { State = child.State with { Delegates = null } });
+            cache.Restore(snapshot.CacheIds);
             workspace.Scripts.Restore(snapshot);
             workspace.Todos.Replace(snapshot.Todos);
             foreach (var user in snapshot.Steering) steering.Enqueue(user);
@@ -106,9 +111,10 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         {
             if (active != null) throw new InvalidOperationException("This session is busy.");
             Volatile.Write(ref history, []);
+            lock (retained) retained.Clear();
             steering.Clear();
             followUps.Clear();
-            cacheIds.Clear();
+            cache.Restore(null);
             compaction = new(archive);
             workspace.Reset();
         }
@@ -177,7 +183,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     public IAsyncEnumerable<string> ContinueAsync(TurnOptions options, CancellationToken token = default)
         => LoopAsync(null, options, token);
 
-    private async IAsyncEnumerable<ModelEvent> StreamWithRecovery(ILanguageModel provider,
+    private async IAsyncEnumerable<ModelEvent> StreamWithRecovery(string name, ModelProfile profile, bool compacted,
         IReadOnlyList<Message> input, string objective, [EnumeratorCancellation] CancellationToken token)
     {
         long previous = long.MaxValue;
@@ -191,22 +197,30 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 if (size >= previous) throw new ContextOverflowException("No smaller safe request available.");
                 await EmitAsync(new("context_retry", size.ToString()));
             }
-            bool started = false;
-            await using var stream = provider.StreamAsync(request, token).GetAsyncEnumerator(token);
-            while (true)
+            var observation = cache.Begin(name, profile.Cache, request, attempt > 0, compacted);
+            Usage? measured = null;
+            bool completed = false;
+            try
             {
-                bool more;
-                try { more = await stream.MoveNextAsync(); }
-                catch (ContextOverflowException) when (attempt == 0 && !started && !token.IsCancellationRequested)
+                bool started = false;
+                await using var stream = profile.Provider.StreamAsync(request, token).GetAsyncEnumerator(token);
+                while (true)
                 {
-                    previous = Compaction.Estimate(request);
-                    input = ContextWindow.Reduce(input, objective);
-                    break;
+                    bool more;
+                    try { more = await stream.MoveNextAsync(); }
+                    catch (ContextOverflowException) when (attempt == 0 && !started && !token.IsCancellationRequested)
+                    {
+                        previous = Compaction.Estimate(request);
+                        input = ContextWindow.Reduce(input, objective);
+                        break;
+                    }
+                    if (!more) { completed = true; yield break; }
+                    if (stream.Current is Usage usage) measured = usage;
+                    if (stream.Current is Delta or Request) started = true;
+                    yield return stream.Current;
                 }
-                if (!more) yield break;
-                if (stream.Current is Delta or Request) started = true;
-                yield return stream.Current;
             }
+            finally { cache.Finish(observation, measured, completed); }
         }
     }
 
@@ -261,25 +275,38 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 throw new InvalidOperationException("Continuation requires completed tool results.");
             var prompt = input ?? history.OfType<User>().Last().Text;
             await EmitAsync(new("agent_start"));
-            var (name, profile) = await models.SelectAsync(options.Model, prompt, advisor, token);
+            var (name, profile) = await models.SelectAsync(options.Model, prompt + (options.Model == null && advisor != null ? models.Advice(cache) : ""), advisor, token);
+            if (profile.SupportsImages == false && (options.Images is { Length: > 0 } ||
+                history.OfType<User>().Any(x => x.Images is { Count: > 0 })))
+                throw new ArgumentException("This model cannot process image history.");
+            if (options.Reasoning != null && !profile.SupportsReasoning)
+                throw new ArgumentException("This model does not support reasoning configuration.");
+            if (profile.ContextLimit is int limitTokens && options.ContextTokenBudget > limitTokens)
+            {
+                if (options.ReserveTokens >= limitTokens || options.KeepRecentTokens >= limitTokens - options.ReserveTokens)
+                    throw new ArgumentException("Requested reserve exceeds the configured model context.");
+                options = options with { ContextTokenBudget = limitTokens };
+            }
             if (budget != null) profile = profile with { Provider = budget.Track(profile.Provider) };
             options = options with { Model = name };
             await EmitAsync(new("model", name));
             bool compact = (options.ExtractContext || options.SummarizeOverflow) && !options.EvaluationOnly;
-            var context = compact ? history : await Turn.ContextAsync(history, options, advisor, token);
+            var context = compact ? history : await Turn.ContextAsync(history, options, advisor, token, cache.Advice(name, profile.Cache.Rates));
             var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, advisor, profile, token);
+            var agents = options.RetainSubagents && options.MaxSubagents > 0
+                ? Retained()?.Where(x => x.WorktreeId == null).Select(x => new { x.Id, x.Role, x.Model }).ToArray()
+                : null;
             await EmitAsync(new("mode", options.Mode.ToString()));
-            if (!cacheIds.TryGetValue(name, out var cacheId))
-                cacheIds[name] = cacheId = Guid.NewGuid().ToString("N");
-            guidance = guidance with { CacheId = cacheId };
+            guidance = guidance with { CacheId = cache.Identity(name) };
             var iterations = 0;
-            if (!options.EvaluationOnly && (compact || context.FirstOrDefault() is Instructions) && guidance.Tools != null &&
+            // Recall is already authorized at dispatch. Keep its schema stable when the window slides.
+            if (!options.EvaluationOnly && guidance.Tools != null &&
                 options.CodeMode != CodeExposure.Only)
             {
                 var withRecall = new Dictionary<string, string>(guidance.Tools)
                     { ["recall"] = OutputDigest.Help };
                 guidance = guidance with { Tools = withRecall };
-                if (!compact) await EmitAsync(new("context_compacted", history.Length.ToString()));
+                if (!compact && !ReferenceEquals(context, history)) await EmitAsync(new("context_compacted", history.Length.ToString()));
             }
             var ids = new HashSet<string>();
 
@@ -314,10 +341,20 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 List<ReadCall> calls = [];
                 await EmitAsync(new("message_start", Message: new Assistant("", [])));
                 var todos = workspace.Todos.Snapshot;
-                var instructions = todos.Count == 0 ? guidance : guidance with
-                    { Text = guidance.Text + "\nSession tasks: " + System.Text.Json.JsonSerializer.Serialize(todos) };
-                IReadOnlyList<Message> requestContext = [instructions, .. context, .. pending];
-                await foreach (var item in StreamWithRecovery(profile.Provider, requestContext, prompt, token))
+                Message[] requestContext = [guidance, .. context, .. pending];
+                // Hints are transient, untrusted data. Keep permissions and skill instructions
+                // in the system prefix and never write hints back into canonical history.
+                if (guidance.SuggestedRoute != null || todos.Count != 0 || agents is { Length: > 0 })
+                {
+                    Dictionary<string, object> hints = [];
+                    if (guidance.SuggestedRoute is string route) hints["suggestedRoute"] = route;
+                    if (todos.Count > 0) hints["sessionTasks"] = todos;
+                    if (agents is { Length: > 0 }) hints["savedAgents"] = agents;
+                    int index = Array.FindLastIndex(requestContext, m => m is User);
+                    if (index >= 0 && requestContext[index] is User user)
+                        requestContext[index] = user with { TurnData = System.Text.Json.JsonSerializer.Serialize(hints) };
+                }
+                await foreach (var item in StreamWithRecovery(name, profile, !ReferenceEquals(context, history), requestContext, prompt, token))
                 {
                     token.ThrowIfCancellationRequested();
                     switch (item)
@@ -352,6 +389,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     await AddAsync(result);
                 }
 
+                if (calls.Count > 0) ToolBatchStarting?.Invoke(Snapshot());
                 if (options.ParallelReads && calls.Count > 1 && (calls.All(workspace.CanRunInParallel) ||
                     !options.AllowSubagentWrites && calls.All(c => c.Name == "subagent")))
                 {

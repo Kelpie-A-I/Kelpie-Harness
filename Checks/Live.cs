@@ -34,7 +34,7 @@ internal static class Live
             await session.RunAsync(
                 "First call subagent_start exactly once with role explore and task 'Read note and return its exact value'. " +
                 "Then call subagent_wait with the returned id. Answer with the exact value from the report. Do not read note yourself.",
-                new("savant", MaxSubagents: 1, SubagentModels: ["savant"], SharedTokenBudget: 16000,
+                new("savant", MaxSubagents: 1, SubagentTimeoutSeconds: 90, SubagentModels: ["savant"], SharedTokenBudget: 16000,
                     CodeMode: CodeExposure.Off, ReadOnly: true, MaxTurns: 5), token).ToArrayAsync(token);
             var collected = session.History.OfType<Result>().Any(r =>
                 r.Tool == "subagent_wait" && r.Success && r.Text.Contains(marker));

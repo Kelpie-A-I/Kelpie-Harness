@@ -4,11 +4,20 @@ using Kelpie.Runtime;
 
 public sealed class Configuration(HttpClient client, LocalCatalog catalog)
 {
+    internal Dictionary<string, TokenPrice> Prices { get; } =
+        System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, TokenPrice>>(
+            Environment.GetEnvironmentVariable("KELPIE_TOKEN_PRICES") ?? "{}") ?? [];
+
+    private CacheRates? Rates(string alias) => Prices.TryGetValue(alias, out var price)
+        ? new(price.Input, price.Cached, price.CacheWrite) : null;
+
     public string? RemoteName { get; } = Environment.GetEnvironmentVariable("KELPIE_MODEL");
     private readonly string? key = Environment.GetEnvironmentVariable("KELPIE_API_KEY");
     private readonly string? url = Environment.GetEnvironmentVariable("KELPIE_CHAT_URL");
     private readonly string? snapKey = SubQ.SnapKey;
     private readonly string? jevKey = Environment.GetEnvironmentVariable("TYPESAFE_API_KEY");
+    private readonly string? commandKey = Environment.GetEnvironmentVariable("CMD_API_KEY");
+    private readonly string? goKey = Environment.GetEnvironmentVariable("OPENCODE_API_KEY");
     public bool CanUseJev => !string.IsNullOrWhiteSpace(jevKey);
     public bool CanUseSnap => !string.IsNullOrWhiteSpace(snapKey);
     public bool CanUseExternal => !string.IsNullOrWhiteSpace(RemoteName) && !string.IsNullOrWhiteSpace(key)
@@ -23,8 +32,10 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
         if (SubQ.SavantKey is string savantKey)
             profiles.Add("savant", SubQ.Profile(client, savantKey,
                 Environment.GetEnvironmentVariable("KELPIE_AUTO_SAVANT") == "1"));
+        foreach (var (alias, profile) in profiles.ToArray())
+            profiles[alias] = profile with { Cache = profile.Cache with { Rates = Rates(alias) } };
         if (Environment.GetEnvironmentVariable("KELPIE_PROFILES") is string file)
-            RemoteProfile.Register(profiles, client, file, Environment.GetEnvironmentVariable);
+            RemoteProfile.Register(profiles, client, file, Environment.GetEnvironmentVariable, Rates);
         return profiles;
     }
 
@@ -34,6 +45,8 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
     public bool Supports(bool snap, string? decisionModel) => decisionModel switch
     {
         null => !snap || CanUseSnap,
+        "command-code-jev" => !snap && !string.IsNullOrWhiteSpace(commandKey),
+        "opencode-go-jev" => !snap && !string.IsNullOrWhiteSpace(goKey),
         "jev" => !snap && CanUseJev,
         "snap" => CanUseSnap,
         _ => false
@@ -42,7 +55,9 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
     public Conversation Open(string project, ApprovalMode mode, bool snap, SandboxScope scope = SandboxScope.Workspace, string? decisionModel = null)
     {
         if (!Supports(snap, decisionModel)) throw new ArgumentException("Decision model unavailable or conflicting.");
-        IDecisionModel? advisor = decisionModel == "jev" ? new Jev(client, jevKey!) :
+        IDecisionModel? advisor = decisionModel == "command-code-jev" ? new CommandCodeDecision(client, commandKey!) :
+            decisionModel == "opencode-go-jev" ? new OpenCodeDecision(client, goKey!) :
+            decisionModel == "jev" ? new Jev(client, jevKey!) :
             snap || decisionModel == "snap" ? new Snap(client, snapKey!) : null;
         if (!Allows(scope)) throw new ArgumentException("Sandbox scope not enabled by host.");
         var sandbox = new Sandbox(scope, Environment.GetEnvironmentVariable("KELPIE_WORKSPACE"),

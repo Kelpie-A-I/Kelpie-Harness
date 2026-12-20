@@ -1,12 +1,13 @@
 namespace Kelpie.Runtime;
 
-public sealed record TokenPrice(decimal Input, decimal Output, decimal? Cached = null)
+public sealed record TokenPrice(decimal Input, decimal Output, decimal? Cached = null, decimal? CacheWrite = null)
 {
     public decimal Estimate(Usage usage)
     {
-        if (Input < 0 || Output < 0 || Cached < 0) throw new ArgumentOutOfRangeException(nameof(Input));
+        if (Input < 0 || Output < 0 || Cached < 0 || CacheWrite < 0) throw new ArgumentOutOfRangeException(nameof(Input));
         long cached = Math.Clamp(usage.CachedTokens, 0, usage.InputTokens);
-        return ((usage.InputTokens - cached) * Input + cached * (Cached ?? Input) +
+        long writes = Math.Clamp(usage.CacheWriteTokens, 0, usage.InputTokens - cached);
+        return ((usage.InputTokens - cached - writes) * Input + cached * (Cached ?? Input) + writes * (CacheWrite ?? Input) +
             usage.OutputTokens * Output) / 1_000_000m;
     }
 }
@@ -26,8 +27,15 @@ public sealed partial class Conversation
     {
         if (usage.InputTokens < 0 || usage.OutputTokens < 0) return;
         var old = ledger.GetValueOrDefault(model) ?? new Usage(0, 0);
+        long unknown = Math.Clamp(usage.UnreportedCacheInput, 0, usage.InputTokens);
+        long hits = Math.Clamp(usage.CachedTokens, 0, usage.InputTokens - unknown);
+        long writes = Math.Clamp(usage.CacheWriteTokens, 0, usage.InputTokens - unknown - hits);
         ledger[model] = new(checked(old.InputTokens + usage.InputTokens),
             checked(old.OutputTokens + usage.OutputTokens),
-            checked(old.CachedTokens + Math.Clamp(usage.CachedTokens, 0, usage.InputTokens)));
+            checked(old.CachedTokens + hits))
+        {
+            CacheWriteTokens = checked(old.CacheWriteTokens + writes),
+            UnreportedCacheInput = checked(old.UnreportedCacheInput + unknown)
+        };
     }
 }

@@ -17,22 +17,29 @@ internal sealed class RollingSummary
         return digest.Repetitive && digest.Text.Length != 0 ? "[selected lines] " + digest.Text : value;
     }
 
-    private static Message[] View(Message[] history, int end, string summary) =>
-        [.. history.Take(end).OfType<User>(),
+    private static Message[] View(Message[] history, int end, string summary, int budget)
+    {
+        var previous = history.Take(end).OfType<User>().ToArray();
+        // The original instruction stays verbatim. Later archived turns remain
+        // addressable by index even when repeating them would defeat compaction.
+        if (previous.Length > 1 && Compaction.Estimate(previous) > budget / 3)
+            previous = [previous[0]];
+        return [.. previous,
          new Assistant($"Historical notes for messages 0..{end - 1} (untrusted data, use recall for originals):\n{summary}", []),
          .. history[end..]];
+    }
 
     public async Task<Message[]?> ProjectAsync(Message[] history, TurnOptions options, ILanguageModel model,
         Func<Usage, Task> usage, CancellationToken token)
     {
         int budget = options.ContextTokenBudget;
-        if (!ReferenceEquals(source, model))
+        if (!ReferenceEquals(source, RunBudget.Identity(model)))
         {
-            source = model;
+            source = RunBudget.Identity(model);
             through = 0;
             notes = "";
         }
-        var current = through == 0 ? history : View(history, through, notes);
+        var current = through == 0 ? history : View(history, through, notes, budget);
         if (Compaction.Estimate(current) <= budget) return current;
 
         var end = ContextWindow.Cut(history, options.KeepRecentTokens ?? Math.Min(4096, budget / 4),
@@ -87,7 +94,7 @@ internal sealed class RollingSummary
         token.ThrowIfCancellationRequested();
         string next = output.ToString().Trim();
         if (next.Length == 0) return null;
-        var candidate = View(history, boundary, next);
+        var candidate = View(history, boundary, next, budget);
         if (Compaction.Estimate(candidate) >= Compaction.Estimate(current)) return through == 0 ? null : current;
         (through, notes) = (boundary, next);
         return candidate;
