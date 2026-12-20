@@ -1,5 +1,10 @@
 using Kelpie;
 
+if (args is ["--measure-context" or "--measure-recall"])
+{
+    await MeasureContext.Run(args[0] == "--measure-recall");
+    return;
+}
 if (args is ["--switch"])
 {
     await Switch.RunAsync();

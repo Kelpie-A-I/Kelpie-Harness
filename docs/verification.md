@@ -51,3 +51,50 @@ produced a completed goal.
 The MCP, Ollama and autonomous executor boundaries use fixtures or host
 bindings. A deployed Kelpie Code frontend, remote browser and desktop services
 were outside this backend validation.
+
+## Live context benchmark
+
+Run `dotnet run -c Release --project Checks -- --measure-context` with SubQ
+credentials for three rotated comparisons. Use `--measure-recall` separately
+to test recovery. Each invocation caps outbound calls at 12. These commands
+use synthetic data and can incur charges. The benchmark uses non-streaming
+Savant 1.4 with low reasoning to read provider usage and adapts complete
+messages to the harness parser. Snap 1.3 only handles context decisions.
+
+Each seed generates twelve 90-line logs, alternating production and obsolete
+staging. Six production codes appear at zero-based lines 1, 32, 45, 52, 65
+and 88. The target is exact six-digit codes in order. Four codes deliberately
+fall outside the retained head and tail. This is a stress test of literal
+recall, not a representative sample of coding tasks. Each arm starts with
+fresh session state. The extraction trigger is 4,000 estimated tokens.
+The first comparison removes tools and uses identical system guidance.
+The recovery arm explicitly asks the model to recall missing evidence with
+the regular harness tool definitions. Its instructions and token overhead differ.
+
+| No recovery | Correct | Mean Savant input | Mean Snap input | Median elapsed |
+| --- | ---: | ---: | ---: | ---: |
+| Full history | 18/18 | 13,906 | 0 | 1,322 ms |
+| Deterministic previews | 6/18 | 3,334 | 0 | 1,848 ms |
+| Snap selection | 5/18 | 2,457 | 4,307 | 2,894 ms |
+
+Snap returned confident paired decisions for 13 of 36 operations. No large
+output remained intact. Median decision latency was 826 ms. Savant input
+fell 82.3%, or 51.4% counting Snap input as well. Total output tokens were
+183, 286 and 286 respectively. Token counts are provider usage, not monetary
+cost. The published SubQ rates for both models listed text as free at test
+time. Account billing was not independently verified.
+
+In the separate recovery run two of three rounds finished. Both recovered
+6/6 with six recall calls, two Savant turns and two Snap batches each.
+The third hit the 12-request cap before returning a final answer. It is
+incomplete and excluded from latency and usage averages. Completed rounds
+took 6,438 and 8,992 ms. Mean input was 14,434.5 Savant tokens plus 7,400
+Snap tokens, 57% above the full-history baseline. These totals include
+cached input (1,280 and 15,360 Savant tokens). Repeated trials can warm
+the provider cache. This comparison does not establish cost savings.
+
+See [raw successful rounds](context-measurements.jsonl). The final two
+records use recovery. Preliminary transport and instrumentation retries
+are excluded. The harness retries uncertain decisions between tool turns.
+Avoid enabling this policy by default for exact log retrieval until it can
+protect relevant evidence beyond preview boundaries.
