@@ -1,0 +1,213 @@
+using System.Collections.Concurrent;
+using System.Threading.Channels;
+
+namespace Kelpie.Runtime;
+
+public sealed record Interaction(Guid Id, string Kind, string Text, string? Tool = null, Guid? SubagentId = null);
+public sealed record Event(long Sequence, Activity? Activity, Interaction? Interaction);
+
+public sealed partial class Conversation
+{
+    private readonly ConcurrentDictionary<Guid, TaskCompletionSource<string>> waiting = new();
+    private readonly SemaphoreSlim interactionLock = new(1);
+    private readonly Func<Conversation> createBranch;
+    private readonly object sync = new();
+    private readonly List<Event> events = [];
+    private readonly List<Channel<Event>> subscribers = [];
+    private CancellationTokenSource? current;
+    public Session Agent { get; }
+    public Guid Id { get; private set; } = Guid.NewGuid();
+    public string Project { get; }
+    public Workspace Permissions { get; }
+    public ApprovalMode Approval { get; }
+    public ActionMode Mode { get; private set; }
+    public bool Busy { get { lock (sync) return current != null; } }
+    private TurnOptions? interrupted;
+    internal IDecisionModel? Advisor { get; }
+
+    public Conversation(string project, ModelCatalog models, IReadOnlyDictionary<string, ReadGrant> grants,
+        ApprovalMode mode = ApprovalMode.Ask, IDecisionModel? advisor = null,
+        IReadOnlyDictionary<string, Skill>? skills = null, Sandbox? sandbox = null,
+        IReadOnlyList<ScriptModel>? scriptModels = null, ToolArchive? archive = null)
+    {
+        branchModels = models;
+        var granted = new Dictionary<string, ReadGrant>(grants, StringComparer.Ordinal);
+        var catalog = skills?.ToDictionary();
+        var configuredModels = scriptModels?.ToArray();
+        createBranch = () => new Conversation(project, models, granted, mode, advisor, catalog, sandbox, configuredModels, archive);
+        Project = project;
+        Approval = mode;
+        Advisor = advisor;
+        Permissions = new Workspace(grants, mode,
+            async (call, token) => await Ask("approval", call.Resource, token, call.Name) == "approve",
+            clarify: (text, token) => Ask("question", text, token), sandbox: sandbox, models: scriptModels);
+        Agent = new Session(models, Permissions, advisor, skills, activity => Publish(activity, null), archive: archive);
+    }
+
+    public Conversation Fork()
+    {
+        lock (sync)
+        {
+            if (current != null || !waiting.IsEmpty) throw new InvalidOperationException("Session is active.");
+            var copy = createBranch();
+            var snapshot = Agent.Capture();
+            copy.Agent.Restore(snapshot);
+            copy.origin = new(this, Agent.ArchiveId, copy.Agent.ArchiveId, snapshot.Messages.Length);
+            copy.Mode = Mode;
+            copy.interrupted = interrupted;
+            copy.Notify("fork", Id.ToString());
+            return copy;
+        }
+    }
+
+    internal void Notify(string kind, string detail) => Publish(new(kind, detail), null);
+
+    private void Publish(Activity? activity, Interaction? interaction)
+    {
+        lock (sync)
+        {
+            if (activity is { ModelKey: string key, Measured: Usage measured })
+                Accumulate(totals, key, measured);
+            var item = new Event(events.Count + 1, activity, interaction);
+            events.Add(item);
+            foreach (var sink in subscribers) sink.Writer.TryWrite(item);
+        }
+    }
+
+    public async IAsyncEnumerable<Event> Watch(long after = 0,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken token = default)
+    {
+        var channel = Channel.CreateUnbounded<Event>();
+        lock (sync)
+        {
+            foreach (var item in events.Where(x => x.Sequence > after)) channel.Writer.TryWrite(item);
+            subscribers.Add(channel);
+        }
+        try
+        {
+            await foreach (var item in channel.Reader.ReadAllAsync(token)) yield return item;
+        }
+        finally { lock (sync) subscribers.Remove(channel); }
+    }
+
+    private async Task<string> Ask(string kind, string text, CancellationToken token, string? tool = null)
+    {
+        await interactionLock.WaitAsync(token);
+        var id = Guid.NewGuid();
+        var completion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        waiting[id] = completion;
+        Publish(null, new(id, kind, text, tool, Session.CurrentSubagentId));
+        try { return await completion.Task.WaitAsync(token); }
+        finally
+        {
+            waiting.TryRemove(id, out _);
+            interactionLock.Release();
+            Publish(new("interaction_closed", id.ToString()), null);
+        }
+    }
+
+    public void SetMode(ActionMode mode)
+    {
+        lock (sync)
+        {
+            if (current != null || Mode == ActionMode.Plan && mode == ActionMode.Ask)
+                throw new InvalidOperationException("Finish the current plan before switching to Ask.");
+            if (mode is not (ActionMode.Build or ActionMode.Plan or ActionMode.Ask))
+                throw new ArgumentException("Use the goal endpoint to start a goal.");
+            Mode = mode;
+            Save();
+            Publish(new("mode", mode.ToString()), null);
+        }
+    }
+
+    public Task<Result> UpdateTodoAsync(string json, CancellationToken token) =>
+        Permissions.ExecuteAsync(new(Guid.NewGuid().ToString("N"), "todo", json), token,
+            report: activity => Publish(activity, null));
+
+    public bool Reply(Guid id, string answer) =>
+        waiting.TryGetValue(id, out var task) && task.TrySetResult(answer);
+    public void Cancel() { lock (sync) current?.Cancel(); }
+
+    public Task<string> RunAsync(string prompt, TurnOptions options, CancellationToken token = default)
+        => ExecuteAsync(prompt, options, token);
+
+    public Task<string> ContinueAsync(TurnOptions options, CancellationToken token = default)
+        => ExecuteAsync(null, options, token);
+
+    private async Task<string> ExecuteAsync(string? prompt, TurnOptions options, CancellationToken token)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        lock (sync)
+        {
+            if (current != null) throw new InvalidOperationException("Conversation is busy.");
+            if (prompt == null && interrupted != null)
+                options = interrupted with { Model = options.Model ?? interrupted.Model };
+            if (Mode is ActionMode.Ask or ActionMode.Plan)
+                options = options with { Mode = Mode, ReadOnly = true };
+            interrupted = options;
+            current = stop;
+        }
+        try
+        {
+            var text = new System.Text.StringBuilder();
+            var stream = prompt == null ? Agent.ContinueAsync(options, stop.Token)
+                : Agent.RunAsync(prompt, options, stop.Token);
+            await foreach (var chunk in stream) text.Append(chunk);
+            return text.ToString();
+        }
+        finally { lock (sync) { current = null; Save(); } }
+    }
+
+    public Task<string> AskAsync(string task, TurnOptions options, CancellationToken token = default)
+        => RunAsync(task, options with { ReadOnly = true, Mode = ActionMode.Ask }, token);
+
+    public Task<string> PlanAsync(string task, TurnOptions options, CancellationToken token = default)
+        => RunAsync("Prepare an implementation plan. Do not change anything.\n" + task,
+            options with { ReadOnly = true, Mode = ActionMode.Plan }, token);
+}
+
+public sealed class Shared(CheckpointStore? disk = null)
+{
+    private readonly object registration = new();
+    public IEnumerable<Guid> Saved(string project) => disk?.List(project) ?? [];
+
+    public ModelSpend[] Spending(string project, IReadOnlyDictionary<string, TokenPrice> prices, Guid? session = null)
+    {
+        Dictionary<string, Usage> combined = [];
+        var live = ForProject(project).ToDictionary(x => x.Id);
+        foreach (var id in live.Keys.Union(Saved(project)))
+        {
+            if (session.HasValue && session != id) continue;
+            var ledger = live.TryGetValue(id, out var conversation)
+                ? conversation.ReportedUsage : disk!.Read(id).UsageByModel;
+            foreach (var (model, usage) in ledger ?? []) Conversation.Accumulate(combined, model, usage);
+        }
+        return combined.Select(x => new ModelSpend(x.Key, x.Value, prices.GetValueOrDefault(x.Key)?.Estimate(x.Value))).ToArray();
+    }
+
+    public Conversation Recover(Guid id, Conversation fresh)
+    {
+        lock (registration)
+        {
+            if (disk == null || conversations.ContainsKey(id) || fresh.Busy || conversations.ContainsKey(fresh.Id))
+                throw new InvalidOperationException("Recovery unavailable.");
+            fresh.Recover(disk.Read(id));
+            return Open(fresh);
+        }
+    }
+    private readonly ConcurrentDictionary<Guid, Conversation> conversations = new();
+    public Conversation Open(Conversation conversation)
+    {
+        lock (registration)
+        {
+            if (conversations.TryGetValue(conversation.Id, out var existing)) return existing;
+            if (disk != null) conversation.Attach(disk);
+            return conversations.GetOrAdd(conversation.Id, conversation);
+        }
+    }
+    public bool TryGet(Guid id, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Conversation? session)
+        => conversations.TryGetValue(id, out session);
+    public Conversation Get(Guid id) => conversations[id];
+    public IEnumerable<Conversation> ForProject(string project)
+        => conversations.Values.Where(x => x.Project == project);
+}

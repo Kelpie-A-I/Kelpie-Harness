@@ -1,0 +1,219 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text.Json;
+
+namespace Kelpie;
+
+public sealed record ScriptModel(string Type, string Provider, string Id,
+    Func<JsonElement, CancellationToken, Task<JsonElement>>? Run = null);
+
+internal sealed class CodeMode
+{
+    private readonly Dictionary<string, JsonElement> store = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim gate = new(1);
+    private readonly ConcurrentDictionary<string, string> outputs = new();
+    public string? Output(string key) => outputs.GetValueOrDefault(key);
+    internal Dictionary<string, JsonElement> Snapshot() => new(store, StringComparer.Ordinal);
+    internal Dictionary<string, string> SavedOutputs() => new(outputs, StringComparer.Ordinal);
+    internal void Restore(SessionState snapshot)
+    {
+        Clear();
+        foreach (var pair in snapshot.Store) store[pair.Key] = pair.Value.Clone();
+        foreach (var pair in snapshot.Outputs) outputs[pair.Key] = pair.Value;
+    }
+    public void Clear() { store.Clear(); outputs.Clear(); }
+
+    private static async IAsyncEnumerable<string> Lines(StreamReader stream,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken token)
+    {
+        var line = new System.Text.StringBuilder();
+        char[] buffer = new char[8192];
+        int count;
+        while ((count = await stream.ReadAsync(buffer.AsMemory(), token)) > 0)
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                if (buffer[i] == '\n') { yield return line.ToString(); line.Clear(); }
+                else if (line.Length >= 20 * 1024 * 1024) throw new IOException("Frame too large.");
+                else line.Append(buffer[i]);
+            }
+        }
+    }
+
+    public async Task<Result> Run(ReadCall call, Dictionary<string, string> catalog,
+        IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
+        CancellationToken token)
+    {
+        await gate.WaitAsync(token);
+        try
+        {
+            return await Execute(call, catalog, models, invoke, token);
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            return new(call.Id, false, "Script deadline exceeded.");
+        }
+        catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception or JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
+        {
+            return new(call.Id, false, "Code Mode worker unavailable or invalid response.");
+        }
+        finally { gate.Release(); }
+    }
+
+    private async Task<Result> Execute(ReadCall call, Dictionary<string, string> catalog,
+        IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
+        CancellationToken token)
+    {
+        if (!MacRunner.Enabled && !ContainerRunner.Enabled && (!File.Exists("/usr/bin/bwrap") || !File.Exists("/usr/bin/prlimit")))
+            return new(call.Id, false, "A Linux sandbox with bubblewrap and prlimit is required.");
+        string source = call.Resource;
+        int timeout = 60000, limit = 40000;
+        if (source.StartsWith("// @options:", StringComparison.Ordinal))
+        {
+            int end = source.IndexOf('\n');
+            if (end < 0) return new(call.Id, false, "Missing script.");
+            using var options = JsonDocument.Parse(source[12..end]);
+            foreach (var field in options.RootElement.EnumerateObject())
+            {
+                if (!field.Value.TryGetInt32(out var number) || number < 1)
+                    return new(call.Id, false, "Invalid script option.");
+                switch (field.Name)
+                {
+                    case "max_output_tokens": limit = Math.Min(number, 65536) * 4; break;
+                    case "timeout_ms": timeout = Math.Min(number, 120000); break;
+                    default: return new(call.Id, false, "Unknown script option.");
+                }
+            }
+            source = source[(end + 1)..];
+        }
+        var runtime = new DirectoryInfo(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory());
+        var dotnet = runtime.Parent!.Parent!.Parent!.FullName;
+        var workerDir = Path.Combine(AppContext.BaseDirectory, "ScriptWorker");
+        var start = new ProcessStartInfo("/usr/bin/prlimit")
+        {
+            RedirectStandardInput = true, RedirectStandardOutput = true, UseShellExecute = false,
+            ArgumentList =
+            {
+                "--cpu=120", "--nofile=1024", "--fsize=1073741824", "--as=8589934592", "--core=0",
+                "--", "/usr/bin/bwrap", "--unshare-all", "--new-session", "--die-with-parent",
+                "--cap-drop", "ALL", "--ro-bind", "/usr/lib", "/usr/lib", "--symlink", "usr/lib", "/lib",
+                "--ro-bind-try", "/usr/lib64", "/usr/lib64", "--symlink", "usr/lib64", "/lib64",
+                "--ro-bind", Path.Combine(dotnet, "dotnet"), "/dotnet/dotnet",
+                "--ro-bind", Path.Combine(dotnet, "host"), "/dotnet/host",
+                "--ro-bind", runtime.FullName, "/dotnet/shared/Microsoft.NETCore.App/" + runtime.Name,
+                "--ro-bind", workerDir, "/worker", "--proc", "/proc", "--dev", "/dev",
+                "--size", "16777216", "--tmpfs", "/tmp", "--chdir", "/tmp", "--remount-ro", "/",
+                "--", "/dotnet/dotnet", "/worker/ScriptWorker.dll"
+            }
+        };
+        using var container = ContainerRunner.Enabled ? new ContainerRunner() : null;
+        if (MacRunner.Enabled) MacRunner.Configure(start, null, false, "/dotnet/dotnet", "/worker/ScriptWorker.dll");
+        else if (container != null)
+            await container.ConfigureAsync(start, token, null, false, (timeout + 999) / 1000, "dotnet", "/worker/ScriptWorker.dll");
+        else
+        {
+            start.Environment.Clear();
+            start.Environment["DOTNET_GCHeapHardLimit"] = "20000000";
+            start.Environment["DOTNET_EnableDiagnostics"] = "0";
+            start.Environment["DOTNET_PROCESSOR_COUNT"] = "2";
+            start.Environment["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = "1";
+        }
+        using var worker = Process.Start(start) ?? throw new IOException();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        stop.CancelAfter(TimeSpan.FromMilliseconds(timeout));
+        var ct = stop.Token;
+        using var writer = new SemaphoreSlim(1);
+        using var modelSlots = new SemaphoreSlim(4);
+        var jobs = new List<Task>();
+        async Task Respond(JsonElement request)
+        {
+            var id = request.GetProperty("id").GetInt32();
+            var name = request.GetProperty("name").GetString()!;
+            var args = request.GetProperty("args");
+            bool ok = false;
+            object value = "Invalid tool request.";
+            try
+            {
+                if (name is "classify" or "generateImages")
+                {
+                    var target = args.GetProperty("model");
+                    var type = name == "classify" ? "classifier" : "image";
+                    var model = models.SingleOrDefault(x => x.Type == type &&
+                        x.Id == target.GetProperty("id").GetString() &&
+                        x.Provider == target.GetProperty("provider").GetString());
+                    if (model?.Run != null)
+                    {
+                        await modelSlots.WaitAsync(ct);
+                        try { value = await model.Run(args.GetProperty("context"), ct); ok = true; }
+                        finally { modelSlots.Release(); }
+                    }
+                }
+                else if (catalog.ContainsKey(name))
+                {
+                    string resource = args.ValueKind == JsonValueKind.String ? args.GetString()! :
+                        args.ValueKind == JsonValueKind.Object && args.TryGetProperty("resource", out var key)
+                            ? key.GetString()! : args.GetRawText();
+                    var result = await invoke(new($"{call.Id}.{id}", name, resource), ct);
+                    ok = result.Success;
+                    value = result.Text;
+                    if (ok && name is "bash" or "tool_search" or "todo" || ok && name.StartsWith("mcp__"))
+                        value = JsonSerializer.Deserialize<JsonElement>(result.Text);
+                }
+            }
+            catch (Exception) when (!ct.IsCancellationRequested) { ok = false; value = "Tool failed."; }
+            await writer.WaitAsync(ct);
+            try { await worker.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { id, ok, value }).AsMemory(), ct); }
+            finally { writer.Release(); }
+        }
+
+        try
+        {
+            var input = new
+            {
+                source, store,
+                catalog = catalog.Select(x => new { name = x.Key, description = x.Value }),
+                models = models.Select(x => new { type = x.Type, provider = x.Provider, id = x.Id, name = x.Id })
+            };
+            await worker.StandardInput.WriteLineAsync(JsonSerializer.Serialize(input).AsMemory(), ct);
+            await foreach (var line in Lines(worker.StandardOutput, ct))
+            {
+                using var json = JsonDocument.Parse(line);
+                var message = json.RootElement;
+                if (message.TryGetProperty("id", out _))
+                {
+                    if (jobs.Count >= 128) throw new IOException("Nested call limit exceeded.");
+                    jobs.Add(Respond(message.Clone()));
+                    continue;
+                }
+                bool success = message.GetProperty("ok").GetBoolean();
+                var output = message.GetProperty("output").GetString() ?? "";
+                if (success)
+                {
+                    var values = message.GetProperty("store");
+                    if (values.GetRawText().Length > 1048576 ||
+                        values.EnumerateObject().Any(x => x.Value.GetRawText().Length > 262144))
+                        return new(call.Id, false, "Script store limit exceeded.");
+                    store.Clear();
+                    foreach (var entry in values.EnumerateObject()) store[entry.Name] = entry.Value.Clone();
+                }
+                if (output.Length > limit)
+                {
+                    string key = "output/" + Guid.NewGuid().ToString("N");
+                    outputs[key] = output;
+                    output = output[..(limit / 2)] + $"\n[Full output: {key}]\n" + output[^(limit / 2)..];
+                }
+                if (!success) output += "\nScript error: " + message.GetProperty("error").GetString();
+                return new(call.Id, success, output, call.Name);
+            }
+            throw new IOException("Worker exited.");
+        }
+        finally
+        {
+            stop.Cancel();
+            if (!worker.HasExited) worker.Kill(true);
+            await worker.WaitForExitAsync();
+            try { await Task.WhenAll(jobs); }
+            catch (Exception e) when (e is OperationCanceledException or IOException) { }
+        }
+    }
+}

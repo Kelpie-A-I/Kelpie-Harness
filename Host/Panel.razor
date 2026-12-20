@@ -1,0 +1,215 @@
+@using Kelpie
+@using Kelpie.Providers
+@using Kelpie.Runtime
+@using Microsoft.AspNetCore.Components.Web
+@implements IDisposable
+@inject Configuration Config
+@inject LocalCatalog Catalog
+@inject Shared State
+
+<main>
+    <h1>Kelpie Harness</h1>
+    <small>Local workspace · Session console</small>
+    @if (!unlocked)
+    {
+        <section>
+            <input type="password" aria-label="Session token" placeholder="Session token" @bind="secret" />
+            <button @onclick="Unlock">Unlock</button>
+            <small>@error</small>
+        </section>
+    }
+    else
+    {
+    <section>
+        <strong>@LocalCatalog.Model</strong>
+        <button disabled="@(busy || Catalog.Installed != null)" @onclick="Install">Install</button>
+        <small>@status</small>
+    </section>
+    <section>
+        <label>Model
+            <select @bind="model" disabled="@busy">
+                <option value="">Automatic</option>
+                @if (Catalog.Installed != null) { <option value="local">Local Qwen3</option> }
+                @if (SubQ.SavantKey != null) { <option value="savant">SubQ Savant</option> }
+                @if (Config.CanUseExternal) { <option value="external">External · @Config.RemoteName</option> }
+            </select>
+        </label>
+        <label>Approval
+            <select @bind="mode" disabled="@(session != null)">
+                @foreach (var policy in Enum.GetValues<ApprovalMode>()) { <option>@policy</option> }
+            </select>
+        </label>
+        <label>Decision provider
+            <select @bind="decision" disabled="@(session != null)">
+                <option value="">None</option>
+                @if (Config.CanUseJev) { <option value="jev">TypeSafe Jev</option> }
+                @if (Config.CanUseSnap) { <option value="snap">SubQ Snap</option> }
+            </select>
+        </label>
+        <label>Context management
+            <select @bind="contextMode" disabled="@busy">
+                <option value="window">Turn window</option>
+                <option value="summary">Rolling summary (extra language model requests)</option>
+                <option value="tools">Tool selection (shares previews with the decision provider)</option>
+            </select>
+        </label>
+        <label>Temporary agents per run (extra inference)
+            <input type="number" min="0" max="8" @bind="agentLimit" disabled="@busy" />
+        </label>
+        @if (agentLimit > 0)
+        {
+            <label><input type="checkbox" @bind="workerWrites" disabled="@busy" />
+                Allow worker changes within session permissions</label>
+        }
+        <button disabled="@busy" @onclick="Reset">New session</button>
+        <small>Remote inference sends conversation history to the selected provider and may incur charges.</small>
+    </section>
+    <article>
+        @foreach (var entry in transcript)
+        {
+            <strong>@entry.Role</strong><p>@entry.Text</p>
+        }
+        @if (busy) { <small>@phase</small><p>@stream</p> }
+        @if (pending is { } interaction)
+        {
+            <aside>
+                @if (interaction.SubagentId is Guid sourceId) { <small>Subagent @sourceId</small> }
+                @if (interaction.Kind == "approval")
+                {
+                    <p>Allow access to @interaction.Text?</p>
+                    <button @onclick='() => Reply("approve")'>Approve once</button>
+                    <button @onclick='() => Reply("deny")'>Deny</button>
+                }
+                else
+                {
+                    <p>@interaction.Text</p><input @bind="reply" />
+                    <button @onclick="() => Reply(reply)">Answer</button>
+                }
+            </aside>
+        }
+        @if (busy && session != null)
+        {
+            @foreach (var child in session.Agent.ActiveSubagents)
+            {
+                <button @onclick="() => session?.Agent.CancelSubagent(child)">Cancel agent @child</button>
+            }
+        }
+        <textarea rows="3" aria-label="Message" @bind="prompt"></textarea>
+        <section>
+            <button disabled="@(busy || !Ready)" @onclick="() => Send(false)">Send</button>
+            <button disabled="@(busy || !Ready)" @onclick="() => Send(true)">Plan</button>
+            <button disabled="@(!busy)" @onclick="() => operation?.Cancel()">Cancel</button>
+        </section>
+        <small>@error</small>
+    </article>
+    }
+</main>
+
+@code {
+    string status = "Linux x64 · 634 MiB", prompt = "Read the resource note. When does the lighthouse open?";
+    string model = "", phase = "", stream = "", reply = "", error = "";
+    bool busy, workerWrites;
+    int agentLimit;
+    string contextMode = "window";
+    string decision = "";
+    string secret = "";
+    bool unlocked = string.IsNullOrEmpty(Environment.GetEnvironmentVariable("KELPIE_SESSION_TOKEN"));
+
+    void Unlock()
+    {
+        var expected = Environment.GetEnvironmentVariable("KELPIE_SESSION_TOKEN") ?? "";
+        unlocked = System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+            System.Text.Encoding.UTF8.GetBytes(secret), System.Text.Encoding.UTF8.GetBytes(expected));
+        secret = "";
+        error = unlocked ? "" : "Invalid session token.";
+    }
+    bool Ready => model == "" ? Config.Models().Values.Any(profile => profile.Automatic)
+        : Config.Models().ContainsKey(model);
+    ApprovalMode mode = ApprovalMode.Ask;
+    Conversation? session;
+    Interaction? pending;
+    CancellationTokenSource? operation, watch;
+    List<(string Role, string Text)> transcript = [];
+
+    protected override void OnInitialized()
+    {
+        if (Catalog.Installed != null) status = "Ready";
+    }
+
+    async Task Run(Func<CancellationToken, Task> action)
+    {
+        busy = true;
+        error = phase = stream = "";
+        using var stop = operation = new();
+        try { await action(stop.Token); }
+        catch (OperationCanceledException) { error = "Cancelled"; }
+        catch (Exception ex) { error = $"Operation failed ({ex.GetType().Name})."; }
+        finally { busy = false; pending = null; operation = null; }
+    }
+
+    Task Install() => Run(async token =>
+    {
+        await Catalog.InstallAsync(text => _ = InvokeAsync(() => { status = text; StateHasChanged(); }), token);
+        status = "Ready";
+        Reset();
+    });
+
+    Conversation Open()
+    {
+        var conversation = State.Open(Config.Open("local", mode, false, decisionModel: decision == "" ? null : decision));
+        watch = new();
+        _ = Observe(conversation, watch.Token);
+        return conversation;
+    }
+
+    async Task Observe(Conversation source, CancellationToken token)
+    {
+        try
+        {
+            await foreach (var item in source.Watch(0, token))
+                await InvokeAsync(() =>
+                {
+                    if (token.IsCancellationRequested) return;
+                    if (item.Interaction != null) pending = item.Interaction;
+                    if (item.Activity is { } activity)
+                    {
+                        if (activity.Kind == "message_update") stream += activity.Detail;
+                        else if (activity.Kind == "interaction_closed") pending = null;
+                        else phase = activity.Kind + " " + activity.Detail;
+                    }
+                    StateHasChanged();
+                });
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+    Task Send(bool plan) => Run(async token =>
+    {
+        session ??= Open();
+        var text = prompt;
+        transcript.Add(("You", text));
+        prompt = "";
+        var options = new TurnOptions(model == "" ? null : model, ExtractContext: contextMode == "tools", SummarizeOverflow: contextMode == "summary",
+            MaxSubagents: agentLimit, AllowSubagentWrites: workerWrites, ParallelReads: agentLimit > 1);
+        var answer = plan ? await session.PlanAsync(text, options, token) : await session.RunAsync(text, options, token);
+        transcript.Add(("Kelpie", answer));
+    });
+
+    void Reply(string text)
+    {
+        if (pending != null) session?.Reply(pending.Id, text);
+        pending = null;
+        reply = "";
+    }
+
+    void Reset()
+    {
+        watch?.Cancel();
+        watch?.Dispose();
+        watch = null;
+        session = null;
+        transcript.Clear();
+    }
+
+    public void Dispose() { operation?.Cancel(); Reset(); }
+}

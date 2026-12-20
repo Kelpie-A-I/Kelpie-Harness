@@ -1,0 +1,24 @@
+{
+  "Tools": {
+    "read-guide": {
+      "Endpoint": "http://127.0.0.1:8100/mcp",
+      "Tool": "read_document",
+      "Arguments": { "id": "guide" },
+      "ReadOnly": true
+    },
+    "inspect-tab": {
+      "Endpoint": "http://127.0.0.1:8200/mcp",
+      "Tool": "observe",
+      "Surface": "Browser",
+      "Target": "agent-vm",
+      "Arguments": { "tab": "documentation" },
+      "ReadOnly": true
+    }
+  },
+  "Skills": {
+    "review": {
+      "Description": "Review a change against the team's checklist",
+      "Path": "/opt/kelpie/skills/review.md"
+    }
+  }
+}

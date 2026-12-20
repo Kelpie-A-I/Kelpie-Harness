@@ -1,0 +1,183 @@
+using System.Collections.Frozen;
+using System.Text.Json;
+
+namespace Kelpie;
+
+public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
+    ApprovalMode mode = ApprovalMode.Ask, Confirm? ask = null, Confirm? recommend = null,
+    Func<string, CancellationToken, Task<string>>? clarify = null, Sandbox? sandbox = null,
+    IReadOnlyList<ScriptModel>? models = null)
+{
+    internal readonly CodeMode Scripts = new();
+    public Sandbox Isolation { get; } = sandbox ?? new();
+    public TodoBoard Todos { get; } = new();
+    private readonly ScriptModel[] scriptModels = models?.ToArray() ?? [];
+    internal Workspace ForSubagent(Sandbox? tree = null) => new(tree == null ? resources :
+        resources.Where(x => !x.Value.Mutates).ToDictionary(), mode, ask, recommend, clarify, tree ?? Isolation, scriptModels);
+    public void Reset() { Scripts.Clear(); Todos.Clear(); }
+
+    public Dictionary<string, string> Tools(bool readOnly)
+    {
+        readOnly |= Isolation.Scope == SandboxScope.ReadOnly;
+        Dictionary<string, string> tools = new()
+        {
+            ["read"] = "Read the text of an authorized resource using its exact key.",
+            ["todo"] = "Manage session tasks using {action:'list'|'add'|'update',id?,text?,status?}.",
+            ["tool_search"] = "Search available operations using {query}."
+        };
+        if (clarify != null) tools["ask_user"] = "Ask a clarification using {question}.";
+        if (Isolation.Root != null)
+        {
+            tools["read"] = "Read {resource} by key or {path,offset?,limit?} in the workspace.";
+            tools["ls"] = "List directory entries using {path}.";
+            tools["grep"] = "Search workspace text using {path,pattern}.";
+            tools["find"] = "Find files using {path,pattern} and a glob.";
+            if (!readOnly)
+            {
+                tools["write"] = "Write a file using {path,content}.";
+                tools["edit"] = "Replace a unique literal using {path,oldText,newText}.";
+                tools["bash"] = "Run {command,timeout?} in the configured sandbox.";
+            }
+        }
+        foreach (var key in Catalog(readOnly))
+        {
+            var name = Alias(key);
+            if (name != null) tools[name] = "Call the bound operation " + key + " with {}.";
+        }
+        return tools;
+    }
+
+    private static string? Alias(string key) => key.StartsWith("mcp/", StringComparison.Ordinal)
+        ? "mcp__" + System.Text.RegularExpressions.Regex.Replace(key[4..], "[^A-Za-z0-9_]", "_")
+        : null;
+
+    private readonly FrozenDictionary<string, ReadGrant> resources =
+        grants.ToFrozenDictionary(StringComparer.Ordinal);
+
+    internal bool CanRunInParallel(ReadCall call) =>
+        call.Name is "ls" or "grep" or "find" or "tool_search" ||
+        call.Name == "read" && (!resources.TryGetValue(call.Resource, out var grant) ||
+            !grant.Mutates && !grant.RequiresApproval && !grant.MandatoryConfirmation);
+
+    public IEnumerable<string> Catalog(bool readOnly) =>
+        resources.Where(x => (!readOnly && Isolation.Scope != SandboxScope.ReadOnly) || !x.Value.Mutates).Select(x => x.Key);
+
+    public async Task<Result> ExecuteAsync(ReadCall call, CancellationToken token,
+        bool readOnly = false, IDecisionModel? advisor = null, Action<Activity>? report = null,
+        Func<ReadCall, CancellationToken, Task<Result>>? nestedDispatch = null,
+        IReadOnlyDictionary<string, string>? extraTools = null,
+        Func<Activity, Task>? progress = null)
+    {
+        readOnly |= Isolation.Scope == SandboxScope.ReadOnly;
+        token.ThrowIfCancellationRequested();
+        var requestedCall = call;
+        Result Denied() => new(call.Id, false, "Invalid or unauthorized request.");
+        if (string.IsNullOrWhiteSpace(call.Id) || string.IsNullOrWhiteSpace(call.Resource)
+            || call.Resource.Length > 262144) return Denied();
+
+        if (call.Name == "codemode")
+        {
+            var tools = Tools(readOnly);
+            foreach (var pair in extraTools ?? new Dictionary<string, string>()) tools.TryAdd(pair.Key, pair.Value);
+            return await Scripts.Run(call, tools, readOnly ? [] : scriptModels,
+                nestedDispatch ?? ((nested, ct) => ExecuteAsync(nested, ct, readOnly, advisor, report)), token);
+        }
+        try
+        {
+            if (call.Name == "todo") return Todos.Apply(call, report);
+            if (call.Name == "tool_search")
+            {
+                var query = Field(call.Resource, "query");
+                var matches = Tools(readOnly).Select(x => new { name = x.Key, description = x.Value })
+                    .Concat(Catalog(readOnly).Select(key => new { name = "read", description = key }))
+                    .Where(x => (x.name + " " + x.description).Contains(query, StringComparison.OrdinalIgnoreCase));
+                return new(call.Id, true, JsonSerializer.Serialize(matches.Take(50)));
+            }
+            if (call.Name is "ask" or "ask_user" && clarify != null)
+                return new(call.Id, true, await clarify(Field(call.Resource, "question"), token));
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
+        { return Denied(); }
+        if (call.Name.StartsWith("mcp__", StringComparison.Ordinal))
+        {
+            var keys = Catalog(readOnly).Where(k => Alias(k) == call.Name).Take(2).ToArray();
+            if (keys.Length != 1 || call.Resource != "{}") return Denied();
+            call = call with { Name = "read", Resource = keys[0] };
+        }
+        if (call.Name == "read" && Scripts.Output(call.Resource) is string stored)
+            return new(call.Id, true, stored);
+        if (call.Name == "code")
+        {
+            Script? script;
+            try { script = JsonSerializer.Deserialize<Script>(call.Resource); }
+            catch (JsonException) { return Denied(); }
+            if (script?.Steps is not { Length: >= 1 and <= 8 } steps ||
+                script.Return is not { Length: >= 1 and <= 8 } indices ||
+                indices.Any(i => i < 0 || i >= steps.Length) ||
+                steps.Any(key => string.IsNullOrWhiteSpace(key) || !Catalog(readOnly).Contains(key)))
+                return Denied();
+
+            var results = new List<string>();
+            foreach (var key in steps)
+            {
+                var step = new ReadCall($"{call.Id}.{results.Count}", "read", key);
+                var result = nestedDispatch != null ? await nestedDispatch(step, token)
+                    : await ExecuteAsync(step, token, readOnly, advisor, report);
+                if (!result.Success) return result with { Id = call.Id };
+                results.Add(result.Text);
+            }
+            return new(call.Id, true, JsonSerializer.Serialize(indices.Select(i => results[i])));
+        }
+
+        var grant = call.Name == "read" && resources.TryGetValue(call.Resource, out var bound)
+            ? bound : Isolation.Bind(call, readOnly);
+        if (grant == null || readOnly && grant.Mutates) return Denied();
+
+        if (grant.MandatoryConfirmation || grant.RequiresApproval && mode != ApprovalMode.FullAccess)
+        {
+            bool approved = false;
+            if (!grant.MandatoryConfirmation && mode == ApprovalMode.ApproveForMe &&
+                grant.EligibleForAutomaticApproval)
+            {
+                approved = recommend != null
+                    ? await recommend(call, token)
+                    : await advisor.Suggest(Decision.Approval, call.Resource, ["ask", "approve"], token) == "approve";
+            }
+            token.ThrowIfCancellationRequested();
+            if (!approved && (ask == null || !await ask(call, token)))
+                return new(call.Id, false, "Approval denied.");
+        }
+
+        token.ThrowIfCancellationRequested();
+        Task UpdateAsync(string detail)
+        {
+            token.ThrowIfCancellationRequested();
+            var activity = new Activity("tool_execution_update", detail, Call: requestedCall);
+            if (progress != null) return progress(activity);
+            report?.Invoke(activity);
+            return Task.CompletedTask;
+        }
+
+        report?.Invoke(new("execute", call.Resource));
+        try
+        {
+            var text = grant.ReadWithProgress == null
+                ? await grant.Read(token)
+                : await grant.ReadWithProgress(UpdateAsync, token);
+            return new(call.Id, true, text);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException or JsonException or System.ComponentModel.Win32Exception)
+        {
+            return new(call.Id, false, "Resource unavailable.");
+        }
+    }
+
+    private static string Field(string resource, string key)
+    {
+        if (!resource.StartsWith('{')) return resource;
+        using var json = JsonDocument.Parse(resource);
+        return json.RootElement.GetProperty(key).GetString() ?? throw new JsonException();
+    }
+
+    private sealed record Script(string[] Steps, int[] Return);
+}

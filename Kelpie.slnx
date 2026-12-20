@@ -1,0 +1,10 @@
+<Solution>
+  <Project Path="Checks/Checks.csproj" />
+  <Project Path="Compare/Compare.csproj" />
+  <Project Path="Core/Core.csproj" />
+  <Project Path="Demo/Demo.csproj" />
+  <Project Path="Host/Host.csproj" />
+  <Project Path="Providers/Providers.csproj" />
+  <Project Path="Runtime/Runtime.csproj" />
+  <Project Path="ScriptWorker/ScriptWorker.csproj" />
+</Solution>

@@ -1,0 +1,189 @@
+using System.Collections.Concurrent;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using static ScriptApi;
+
+if (args is ["--edit", var path])
+{
+    var pair = JsonSerializer.Deserialize<string[]>(Console.In.ReadToEnd())!;
+    var encoding = new UTF8Encoding(false, true);
+    var bytes = await File.ReadAllBytesAsync(path);
+    var current = encoding.GetString(bytes);
+    int first = current.IndexOf(pair[0], StringComparison.Ordinal);
+    if (first < 0 || current.LastIndexOf(pair[0], StringComparison.Ordinal) != first)
+        throw new InvalidOperationException("Expected exactly one match.");
+    await File.WriteAllBytesAsync(path, encoding.GetBytes(current.Replace(pair[0], pair[1], StringComparison.Ordinal)));
+    return;
+}
+
+// This process receives no provider credentials, host paths or model history.
+var input = JsonSerializer.Deserialize<JsonElement>(Console.ReadLine()!);
+var protocol = Console.Out;
+Console.SetOut(new ScriptWriter());
+Console.SetError(Console.Out);
+Bridge.Initialize(input, protocol);
+try
+{
+    var source = """
+        using System;
+        using System.Collections.Generic;
+        using System.Linq;
+        using System.Text.Json;
+        using System.Threading.Tasks;
+        using static ScriptApi;
+        public static class Script {
+            public static async Task<object?> Run() {
+        #line 1 "script"
+        """ + "\n" + input.GetProperty("source").GetString() + "\n#line default\nreturn null; }}";
+    var paths = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator)
+        .Where(p => Path.GetFileName(p) is "System.Private.CoreLib.dll" or "System.Runtime.dll"
+            or "System.Linq.dll" or "System.Collections.dll" or "System.Text.Json.dll"
+            or "System.Threading.Tasks.dll" or "System.Console.dll" or "System.Memory.dll")
+        .Append(typeof(ScriptApi).Assembly.Location);
+    var compilation = CSharpCompilation.Create("Script", [CSharpSyntaxTree.ParseText(source)],
+        paths.Select(path => MetadataReference.CreateFromFile(path)),
+        new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, concurrentBuild: false));
+    using var buffer = new MemoryStream();
+    var result = compilation.Emit(buffer);
+    if (!result.Success)
+        throw new InvalidOperationException(string.Join("\n", result.Diagnostics
+            .Where(d => d.Severity == DiagnosticSeverity.Error).Take(10)));
+    var method = Assembly.Load(buffer.ToArray()).GetType("Script")!.GetMethod("Run")!;
+    try
+    {
+        var value = await (Task<object?>)method.Invoke(null, null)!;
+        if (value != null) Text(value);
+    }
+    catch (Finished) { }
+    Bridge.Finish(null);
+}
+catch (Exception e) { Bridge.Finish(e.GetBaseException().Message); }
+
+internal sealed class Finished : Exception;
+internal sealed class ScriptWriter : TextWriter
+{
+    public override Encoding Encoding => Encoding.UTF8;
+    public override void WriteLine(string? value) => Text(value);
+    public override void Write(char value) => Bridge.Append(value.ToString());
+}
+
+internal static class Bridge
+{
+    internal static JsonElement Input;
+    internal static readonly Dictionary<string, JsonElement> Values = new();
+    private static readonly StringBuilder Output = new();
+    private static readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> Pending = new();
+    private static TextWriter channel = null!;
+    private static int id;
+    public static void Initialize(JsonElement input, TextWriter writer)
+    {
+        Input = input;
+        channel = writer;
+        foreach (var item in input.GetProperty("store").EnumerateObject()) Values[item.Name] = item.Value;
+        var reader = new Thread(() =>
+        {
+            try
+            {
+                while (Console.ReadLine() is string line)
+                {
+                    var reply = JsonSerializer.Deserialize<JsonElement>(line);
+                    if (!Pending.TryRemove(reply.GetProperty("id").GetInt32(), out var waiter)) continue;
+                    var value = reply.GetProperty("value");
+                    if (reply.GetProperty("ok").GetBoolean()) waiter.TrySetResult(value);
+                    else waiter.TrySetException(new InvalidOperationException(value.ToString()));
+                }
+            }
+            catch (Exception) { Environment.Exit(1); }
+        }) { IsBackground = true };
+        reader.Start();
+    }
+
+    public static Task<JsonElement> Call(string name, object args)
+    {
+        int number = Interlocked.Increment(ref id);
+        if (number > 128) throw new InvalidOperationException("Nested call limit reached.");
+        var completion = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Pending[number] = completion;
+        channel.WriteLine(JsonSerializer.Serialize(new { id = number, name, args }));
+        return completion.Task;
+    }
+
+    public static void Append(string value)
+    {
+        lock (Output)
+        {
+            if (Output.Length + value.Length > 16777216) throw new InvalidOperationException("Output limit exceeded.");
+            Output.Append(value);
+        }
+    }
+    public static void Finish(string? error)
+    {
+        lock (Output) lock (Values)
+            channel.WriteLine(JsonSerializer.Serialize(new { ok = error == null,
+                output = Output.ToString().TrimEnd('\n'), error, store = Values }));
+    }
+}
+
+public static class ScriptApi
+{
+    public static void Text(object? value) =>
+        Bridge.Append((value is string text ? text : JsonSerializer.Serialize(value)) + "\n");
+    public static void Image(string url)
+    {
+        if (!new[] { "png", "jpeg", "gif", "webp" }.Any(t => url.StartsWith($"data:image/{t};base64,")))
+            throw new ArgumentException("A base64 image is required.");
+        Convert.FromBase64String(url[(url.IndexOf(',') + 1)..]);
+        Text(new { image_url = url });
+    }
+    public static void Exit() => throw new Finished();
+    public static void Store(string key, object? value)
+    {
+        var item = JsonSerializer.SerializeToElement(value);
+        lock (Bridge.Values)
+        {
+            if (item.GetRawText().Length > 262144) throw new ArgumentException("Value too large.");
+            Bridge.Values[key] = item;
+        }
+    }
+    public static void Delete(string key) { lock (Bridge.Values) Bridge.Values.Remove(key); }
+    public static T? Load<T>(string key)
+    {
+        lock (Bridge.Values) return Bridge.Values.TryGetValue(key, out var item) ? item.Deserialize<T>() : default;
+    }
+    public static JsonElement[] AllTools => Bridge.Input.GetProperty("catalog").EnumerateArray().ToArray();
+    public static IEnumerable<JsonElement> SearchTools(string query, int limit = 8) =>
+        AllTools.Where(item => item.ToString().Contains(query, StringComparison.OrdinalIgnoreCase)).Take(limit);
+    public static JsonElement? DescribeTool(string name) =>
+        AllTools.Where(t => t.GetProperty("name").GetString() == name).Cast<JsonElement?>().FirstOrDefault();
+    public static IEnumerable<JsonElement> DescribeNamespace(string name) =>
+        AllTools.Where(t => t.GetProperty("name").GetString()!.StartsWith(name + "__"));
+}
+
+public static class Tools
+{
+    public static Task<JsonElement> Call(string name, object? args = null) => Bridge.Call(name, args ?? new { });
+    public static async Task<string> Read(string path) => (await Call("read", path)).ToString();
+    public static async Task<string[]> Find(string pattern, string path = ".") =>
+        (await Call("find", new { path, pattern })).ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+    public static async Task<string> Grep(string pattern, string path = ".") =>
+        (await Call("grep", new { path, pattern })).ToString();
+    public static async Task<string> Ls(string path = ".") => (await Call("ls", path)).ToString();
+    public static Task<JsonElement> Write(string path, string content) => Call("write", new { path, content });
+    public static Task<JsonElement> Edit(string path, string oldText, string newText) =>
+        Call("edit", new { path, oldText, newText });
+    public static Task<JsonElement> Bash(string command, int timeout = 30) => Call("bash", new { command, timeout });
+    public static async Task<string> AskUser(string question) => (await Call("ask_user", question)).ToString();
+    public static Task<JsonElement> Todo(object args) => Call("todo", args);
+}
+
+public static class Models
+{
+    public static JsonElement[] All => Bridge.Input.GetProperty("models").EnumerateArray().ToArray();
+    public static Task<JsonElement> Classify(object model, object context) =>
+        Bridge.Call("classify", new { model, context });
+    public static Task<JsonElement> GenerateImages(object model, object context) =>
+        Bridge.Call("generateImages", new { model, context });
+}

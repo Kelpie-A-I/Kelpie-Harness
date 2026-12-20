@@ -1,0 +1,55 @@
+namespace Kelpie;
+
+[System.Text.Json.Serialization.JsonDerivedType(typeof(User), "user")]
+[System.Text.Json.Serialization.JsonDerivedType(typeof(Assistant), "assistant")]
+[System.Text.Json.Serialization.JsonDerivedType(typeof(Result), "result")]
+[System.Text.Json.Serialization.JsonDerivedType(typeof(Instructions), "instructions")]
+public abstract record Message;
+public sealed record User(string Text) : Message
+{
+    private readonly IReadOnlyList<string>? images;
+    public IReadOnlyList<string>? Images
+    {
+        get => images;
+        init
+        {
+            if (value is not { Count: > 0 }) { images = null; return; }
+            if (value.Count > 4) throw new ArgumentException("At most four images are allowed.");
+            var copy = value.ToArray();
+            var remaining = 8 * 1024 * 1024;
+            foreach (var url in copy)
+            {
+                if (url == null || url.Length > remaining)
+                    throw new ArgumentException("Invalid image or image budget exceeded.");
+                remaining -= url.Length;
+                var comma = url.IndexOf(',');
+                if (comma < 0 || url[..comma] is not ("data:image/png;base64" or "data:image/jpeg;base64"
+                    or "data:image/webp;base64" or "data:image/gif;base64") ||
+                    !System.Buffers.Text.Base64.IsValid(url.AsSpan(comma + 1), out int bytes) || bytes == 0)
+                    throw new ArgumentException("Expected an inline base64 image.");
+            }
+            images = Array.AsReadOnly(copy);
+        }
+    }
+}
+public sealed record Assistant(string Text, IReadOnlyList<ReadCall> Calls) : Message;
+public sealed record Result(string Id, bool Success, string Text, string Tool = "read") : Message;
+
+public sealed record ReadCall(string Id, string Name, string Resource);
+public abstract record ModelEvent;
+public sealed record Usage(long InputTokens, long OutputTokens, long CachedTokens = 0) : ModelEvent;
+public sealed record Delta(string Text) : ModelEvent;
+public sealed record Request(ReadCall Call) : ModelEvent;
+
+public interface ILanguageModel
+{
+    // A response can end with a batch of complete tool requests.
+    IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history, CancellationToken token);
+}
+
+public enum ApprovalMode { Ask, ApproveForMe, FullAccess }
+public delegate Task<bool> Confirm(ReadCall call, CancellationToken token);
+public sealed record ReadGrant(Func<CancellationToken, Task<string>> Read,
+    bool RequiresApproval = true, bool EligibleForAutomaticApproval = false,
+    bool Mutates = false, bool MandatoryConfirmation = false,
+    Func<Func<string, Task>, CancellationToken, Task<string>>? ReadWithProgress = null);

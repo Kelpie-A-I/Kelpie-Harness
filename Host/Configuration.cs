@@ -1,0 +1,78 @@
+using Kelpie;
+using Kelpie.Providers;
+using Kelpie.Runtime;
+
+public sealed class Configuration(HttpClient client, LocalCatalog catalog)
+{
+    public string? RemoteName { get; } = Environment.GetEnvironmentVariable("KELPIE_MODEL");
+    private readonly string? key = Environment.GetEnvironmentVariable("KELPIE_API_KEY");
+    private readonly string? url = Environment.GetEnvironmentVariable("KELPIE_CHAT_URL");
+    private readonly string? snapKey = SubQ.SnapKey;
+    private readonly string? jevKey = Environment.GetEnvironmentVariable("TYPESAFE_API_KEY");
+    public bool CanUseJev => !string.IsNullOrWhiteSpace(jevKey);
+    public bool CanUseSnap => !string.IsNullOrWhiteSpace(snapKey);
+    public bool CanUseExternal => !string.IsNullOrWhiteSpace(RemoteName) && !string.IsNullOrWhiteSpace(key)
+        && Uri.TryCreate(url, UriKind.Absolute, out var endpoint) && endpoint.Scheme == "https";
+
+    public Dictionary<string, ModelProfile> Models()
+    {
+        Dictionary<string, ModelProfile> profiles = [];
+        if (catalog.Installed != null) profiles.Add("local", catalog.Installed);
+        if (CanUseExternal)
+            profiles.Add("external", new(new Chat(client, new Uri(url!), RemoteName!, key)));
+        if (SubQ.SavantKey is string savantKey)
+            profiles.Add("savant", SubQ.Profile(client, savantKey,
+                Environment.GetEnvironmentVariable("KELPIE_AUTO_SAVANT") == "1"));
+        if (Environment.GetEnvironmentVariable("KELPIE_PROFILES") is string file)
+            RemoteProfile.Register(profiles, client, file, Environment.GetEnvironmentVariable);
+        return profiles;
+    }
+
+    public bool Allows(SandboxScope scope) => Enum.IsDefined(scope) &&
+        (scope != SandboxScope.FullAccess || Environment.GetEnvironmentVariable("KELPIE_ALLOW_HOST") == "1");
+
+    public bool Supports(bool snap, string? decisionModel) => decisionModel switch
+    {
+        null => !snap || CanUseSnap,
+        "jev" => !snap && CanUseJev,
+        "snap" => CanUseSnap,
+        _ => false
+    };
+
+    public Conversation Open(string project, ApprovalMode mode, bool snap, SandboxScope scope = SandboxScope.Workspace, string? decisionModel = null)
+    {
+        if (!Supports(snap, decisionModel)) throw new ArgumentException("Decision model unavailable or conflicting.");
+        IDecisionModel? advisor = decisionModel == "jev" ? new Jev(client, jevKey!) :
+            snap || decisionModel == "snap" ? new Snap(client, snapKey!) : null;
+        if (!Allows(scope)) throw new ArgumentException("Sandbox scope not enabled by host.");
+        var sandbox = new Sandbox(scope, Environment.GetEnvironmentVariable("KELPIE_WORKSPACE"),
+            allowHostAccess: scope == SandboxScope.FullAccess);
+        if (sandbox.Root != null && scope != SandboxScope.ReadOnly &&
+            Environment.GetEnvironmentVariable("KELPIE_WORKTREES") is string directory)
+            sandbox = new Sandbox(scope, sandbox.Root, allowHostAccess: scope == SandboxScope.FullAccess)
+                { Trees = new WorkerTrees(sandbox.Root, directory) };
+        var grants = new Dictionary<string, ReadGrant>
+        {
+            ["note"] = new(_ => Task.FromResult("The lighthouse opens at sunrise."), EligibleForAutomaticApproval: true)
+        };
+        // Freeze only files explicitly selected by the host. Model input is never used as a path.
+        if (Environment.GetEnvironmentVariable("KELPIE_FILES") is string files)
+        {
+            foreach (string path in files.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                using var input = File.OpenRead(path);
+                if (input.Length > 65536) throw new IOException("Workspace file exceeds 64 KiB.");
+                using var reader = new StreamReader(input);
+                var snapshot = reader.ReadToEnd();
+                grants.Add("file/" + Path.GetFileName(path), new(_ => Task.FromResult(snapshot)));
+            }
+        }
+        var archive = Environment.GetEnvironmentVariable("KELPIE_ARCHIVE") is string pathRoot
+            ? new ToolArchive(pathRoot, sandbox.Root) : null;
+        var skills = Bindings.Load(grants, client);
+        var profiles = Models();
+        var fallback = profiles.FirstOrDefault(p => p.Value.Automatic).Key ?? "savant";
+        return new Conversation(project, new ModelCatalog(fallback, profiles), grants, mode,
+            advisor, skills, sandbox, archive: archive);
+    }
+}

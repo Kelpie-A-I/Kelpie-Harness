@@ -1,0 +1,41 @@
+using Kelpie.Providers;
+using Kelpie.Runtime;
+
+var builder = WebApplication.CreateBuilder(args);
+var console = Environment.GetEnvironmentVariable("KELPIE_DEV_CONSOLE") == "1";
+if ((!console || new[] { "KELPIE_PROFILES", "KELPIE_CHECKPOINTS", "KELPIE_ARCHIVE", "KELPIE_WORKSPACE", "KELPIE_ALLOW_HOST", "KELPIE_BINDINGS", "KELPIE_FILES", "TYPESAFE_API_KEY", "SUBQ_API_KEY", "SUBQ_SAVANT_API_KEY", "SUBQ_SNAP_API_KEY", "KELPIE_API_KEY" }.Any(name => Environment.GetEnvironmentVariable(name) != null)) &&
+    Environment.GetEnvironmentVariable("KELPIE_SESSION_TOKEN") is not { Length: >= 32 })
+    throw new InvalidOperationException("Configure a session token of at least 32 characters for the session API.");
+if (console) builder.WebHost.UseStaticWebAssets();
+builder.WebHost.UseUrls("http://127.0.0.1:5248");
+if (console) builder.Services.AddRazorComponents().AddInteractiveServerComponents();
+if (Environment.GetEnvironmentVariable("KELPIE_CHECKPOINTS") is string checkpoints)
+    builder.Services.AddSingleton(new CheckpointStore(checkpoints, Environment.GetEnvironmentVariable("KELPIE_WORKSPACE")));
+builder.Services.AddSingleton<Shared>();
+builder.Services.AddSingleton<Master>();
+builder.Services.AddSingleton<Configuration>();
+builder.Services.AddSingleton(_ => new HttpClient { Timeout = TimeSpan.FromMinutes(20) });
+builder.Services.AddSingleton(sp => new LocalCatalog(sp.GetRequiredService<HttpClient>(),
+    Path.GetFullPath(Environment.GetEnvironmentVariable("KELPIE_CACHE") ?? ".kelpie")));
+builder.Services.ConfigureHttpJsonOptions(options =>
+    options.SerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter()));
+var app = builder.Build();
+app.Use(async (context, next) =>
+{
+    if (context.Request.Host.Value != "127.0.0.1:5248" ||
+        context.Request.Headers.Origin.Any(origin => origin != "http://127.0.0.1:5248"))
+    {
+        context.Response.StatusCode = 403;
+        return;
+    }
+    await next();
+});
+if (console)
+{
+    app.UseAntiforgery();
+    app.MapStaticAssets();
+    app.MapRazorComponents<Host.App>().AddInteractiveServerRenderMode();
+}
+app.MapGet("/health", () => Results.Ok(new { status = "ready" }));
+app.MapSessions();
+app.Run();

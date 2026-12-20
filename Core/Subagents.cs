@@ -1,0 +1,201 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+
+namespace Kelpie;
+
+public sealed partial class Session
+{
+    internal const string DelegationHelp =
+        "Delegate {task, role?, model?, resume?} to a temporary agent. Roles: explore (default), review, worker. Only worker can write when explicitly enabled.";
+    private readonly ConcurrentDictionary<Guid, CancellationTokenSource> children = new();
+    private readonly SemaphoreSlim readers = new(3);
+    private readonly SemaphoreSlim serial = new(1);
+    private Session? coordinator;
+    private sealed record Completed(string Role, string Model, SessionState State, bool ReadOnly, Sandbox? Tree, Guid? TreeId);
+    private readonly ConcurrentDictionary<Guid, Completed> reports = new();
+    private int delegated;
+    private static readonly AsyncLocal<Guid?> currentChild = new();
+    public static Guid? CurrentSubagentId => currentChild.Value;
+
+    public IReadOnlyCollection<Guid> ActiveSubagents => children.Keys.ToArray();
+
+    public bool CancelSubagent(Guid id)
+    {
+        if (!children.TryGetValue(id, out var stop)) return false;
+        try { stop.Cancel(); return true; }
+        catch (ObjectDisposedException) { return false; }
+    }
+
+    private async Task<Result> DelegateAsync(ReadCall call, TurnOptions options, CancellationToken parent)
+    {
+        Result Fail(string reason) => new(call.Id, false, reason);
+        if (options.MaxSubagents == 0 || options.EvaluationOnly) return Fail("Delegation disabled.");
+        if (call.Resource.Length > 65536) return Fail("Task too large.");
+        using var payload = JsonDocument.Parse(call.Resource);
+        var root = payload.RootElement;
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("task", out var task) ||
+            task.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(task.GetString()) ||
+            task.GetString()!.Length > 12000) return Fail("Expected a non-empty task of at most 12000 characters.");
+        var fields = root.EnumerateObject().Select(x => x.Name).ToArray();
+        if (fields.Distinct().Count() != fields.Length || fields.Any(x => x is not ("task" or "role" or "model" or "resume")))
+            return Fail("Unknown or duplicate delegation field.");
+        Completed? resume = null;
+        if (root.TryGetProperty("resume", out var previous) &&
+            (!Guid.TryParse(previous.GetString(), out var priorId) || !reports.TryGetValue(priorId, out resume)))
+            return Fail("Unknown completed subagent.");
+        var allowed = options.SubagentModels is { Length: > 0 } list ? list : [options.Model!];
+        var selected = root.TryGetProperty("model", out var requested) ? requested.GetString() : resume?.Model ?? allowed[0];
+        if (selected == null || !allowed.Contains(selected)) return Fail("Subagent model unavailable.");
+        var role = root.TryGetProperty("role", out var kind) ? kind.GetString() : resume?.Role ?? "explore";
+        if (resume != null && (resume.Role != role || resume.Model != selected))
+            return Fail("A resumed agent must keep its role and model.");
+        var instruction = role switch
+        {
+            "explore" => "Investigate the task. Cite paths, observations and unresolved questions.",
+            "review" => "Review the requested work. Prioritize concrete defects, evidence and missing tests.",
+            "worker" => "Complete the assigned task within your permissions. Report changes and verification.",
+            _ => role == null ? null : options.SubagentRoles?.GetValueOrDefault(role)
+        };
+        if (instruction == null) return Fail("Unknown subagent role.");
+        var owner = coordinator ?? this;
+        if (Interlocked.Increment(ref owner.delegated) > options.MaxSubagents) return Fail("Delegation limit reached.");
+
+        var id = Guid.NewGuid();
+        var assignment = task.GetString()!;
+        if (call.Name == "subagent")
+            return await RunChildAsync(id, assignment, role!, instruction, selected, call, options, resume, parent);
+        jobs[id] = RunChildAsync(id, assignment, role!, instruction, selected, call, options, resume, active!.Token);
+        return new(call.Id, true, JsonSerializer.Serialize(new { id }));
+    }
+
+    private async Task<Result> RunChildAsync(Guid id, string assignment, string role, string instruction,
+        string selected, ReadCall call, TurnOptions options, Completed? resume, CancellationToken parent)
+    {
+        Result Fail(string reason) => new(call.Id, false, reason);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(parent);
+        var owner = coordinator ?? this;
+        if (options.SubagentTimeoutSeconds is int seconds) stop.CancelAfter(TimeSpan.FromSeconds(seconds));
+        var gate = options.AllowSubagentWrites ? serial : readers;
+        var previous = currentChild.Value;
+        currentChild.Value = id;
+        team?.Open(id.ToString());
+        owner.children[id] = stop;
+        string status = "failed";
+        bool entered = false, stalled = false;
+        (string Name, string Input, string Error)? previousFailure = null;
+        int repetitions = 0;
+        try
+        {
+            if (call.Name == "subagent_start") await Task.Yield();
+            await EmitAsync(new("subagent_queued", role!, Call: call, SubagentId: id));
+            await gate.WaitAsync(stop.Token);
+            entered = true;
+            await EmitAsync(new("subagent_start", role!, Call: call, SubagentId: id));
+            var readOnly = resume?.ReadOnly == true || call.Name == "subagent_start" || options.ReadOnly || !options.AllowSubagentWrites || role != "worker";
+            bool requireSource = role == "explore" &&
+                (workspace.Isolation.Root != null || workspace.Catalog(true).Any());
+            var evidence = new ConcurrentQueue<string>();
+            bool retried = false;
+            var childOptions = options with
+            {
+                IsDelegate = true, Model = selected, Reasoning = selected == options.Model ? options.Reasoning : null,
+                Images = null, ReadOnly = readOnly, AllowSubagentWrites = false,
+                MaxSubagents = options.SubagentDepth > 1 ? options.MaxSubagents : 0,
+                SubagentDepth = Math.Max(1, options.SubagentDepth - 1),
+                MaxTurns = Math.Min(options.MaxTurns, 12), MaxCalls = Math.Min(options.MaxCalls, 16),
+                SystemPrompt = options.SystemPrompt + "\nYou are a temporary subagent. " + instruction +
+                    (readOnly ? " Work read-only." : "") + " End with a self-contained report for the coordinator."
+            };
+            var tree = resume?.Tree;
+            var treeId = resume?.TreeId;
+            if (!readOnly && tree == null && workspace.Isolation.Trees is { } trees)
+            {
+                tree = await trees.CreateAsync(id, stop.Token);
+                treeId = id;
+                await EmitAsync(new("subagent_worktree", id.ToString("N"), SubagentId: id));
+            }
+            var child = new Session(models, workspace.ForSubagent(tree), advisor, skills, hooks: hooks, archive: archive)
+                { inheritedBudget = budget, team = team, identity = id.ToString(), coordinator = owner };
+            if (resume != null) child.Restore(resume.State);
+            await EmitAsync(new("subagent_model", selected, SubagentId: id));
+            using var events = child.Subscribe(activity =>
+            {
+                if (activity.Kind == "tool_execution_end" && activity.Call is { } operation &&
+                    activity.Message is Result outcome)
+                {
+                    if (outcome.Success) previousFailure = null;
+                    else
+                    {
+                        var current = (operation.Name, operation.Resource, outcome.Text);
+                        repetitions = previousFailure == current ? repetitions + 1 : 1;
+                        previousFailure = current;
+                        if (repetitions >= 3)
+                        {
+                            stalled = true;
+                            stop.Cancel();
+                        }
+                    }
+                }
+                if (activity.Kind.StartsWith("subagent_", StringComparison.Ordinal))
+                    return new ValueTask(EmitAsync(activity));
+                if (activity.Kind == "tool_execution_end" && activity.Message is Result { Success:true } &&
+                    activity.Call is { } observed &&
+                    (observed.Name is "read" or "ls" or "grep" or "find" ||
+                        observed.Name.StartsWith("mcp__", StringComparison.Ordinal)))
+                    evidence.Enqueue(observed.Name);
+                if (requireSource && !retried && activity.Kind == "turn_end" &&
+                    activity.Message is Assistant { Calls.Count:0 } && child.History.Count == 2 &&
+                    evidence.IsEmpty && childOptions.MaxTurns >= 3)
+                {
+                    retried = true;
+                    child.FollowUp("No source was inspected. Use the authorized read or search tool now, then answer from its output.");
+                }
+                if (activity.Kind is "tool_execution_start" or "tool_execution_end" or "usage" or "turn_start" or "context_retry")
+                    return new ValueTask(EmitAsync(new("subagent_" + activity.Kind,
+                        activity.Call?.Name ?? activity.Detail, SubagentId: id,
+                        ModelKey: activity.ModelKey, Measured: activity.Measured)));
+                return ValueTask.CompletedTask;
+            });
+            if (requireSource)
+                assignment += "\nUse a tool to inspect the requested source before answering. Cite the result exactly.";
+            await foreach (var _ in child.RunAsync(assignment, childOptions, stop.Token)) { }
+            stop.Token.ThrowIfCancellationRequested();
+            if (child.History.LastOrDefault() is not Assistant { Calls.Count: 0 } final ||
+                string.IsNullOrWhiteSpace(final.Text)) return Fail("No final subagent report.");
+            if (requireSource && evidence.IsEmpty)
+                return Fail("Unverified investigation: no successful source inspection. Check the resource directly.");
+            var overlaps = treeId is Guid key ? await workspace.Isolation.Trees!.OverlapAsync(key, stop.Token) : null;
+            reports[id] = new(role, selected, child.Capture(), readOnly, tree, treeId);
+            status = "completed";
+            return new(call.Id, true, JsonSerializer.Serialize(new
+            {
+                id, role, model = selected, readOnly, treeId, overlaps, sources = evidence.Take(16).ToArray(), report = final.Text.Length <= 16000 ? final.Text : final.Text[..16000],
+                truncated = final.Text.Length > 16000,
+                failedTools = child.History.OfType<Result>().Count(r => !r.Success)
+            }));
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            if (stalled)
+            {
+                status = "stalled";
+                return Fail("Subagent stopped after three identical consecutive tool failures.");
+            }
+            status = "cancelled";
+            if (call.Name == "subagent") parent.ThrowIfCancellationRequested();
+            return Fail("Subagent cancelled.");
+        }
+        catch (Exception ex) when (call.Name == "subagent_start")
+        {
+            return Fail("Background task failed: " + ex.GetType().Name);
+        }
+        finally
+        {
+            team?.Close(id.ToString());
+            currentChild.Value = previous;
+            owner.children.TryRemove(id, out _);
+            if (entered) gate.Release();
+            await EmitAsync(new("subagent_end", status, Call: call, SubagentId: id));
+        }
+    }
+}

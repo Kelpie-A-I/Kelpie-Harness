@@ -1,0 +1,34 @@
+name: Platform checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet build -c Release -warnaserror
+      - run: dotnet run --no-build -c Release --project Checks -- --portable
+      - name: Exercise Linux containers
+        if: runner.os == 'Linux'
+        env:
+          KELPIE_RUNNER: docker
+        run: |
+          docker pull mcr.microsoft.com/dotnet/runtime@sha256:3060a8127b75c80630db14cd7387cab7edab7dd8f51468baf37e03f7aceda7f8
+          export KELPIE_CONTAINER_USER="$(id -u):$(id -g)"
+          dotnet run --no-build -c Release --project Checks
+      - name: Exercise native isolation
+        if: runner.os != 'Linux'
+        env:
+          KELPIE_RUNNER: native
+        run: dotnet run --no-build -c Release --project Checks -- --native
