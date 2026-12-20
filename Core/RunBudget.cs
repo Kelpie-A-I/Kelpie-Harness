@@ -30,8 +30,12 @@ internal sealed class RunBudget(long limit)
 
     public ILanguageModel Track(ILanguageModel provider) => new Meter(this, provider);
 
+    internal static ILanguageModel Identity(ILanguageModel provider) =>
+        provider is Meter meter ? meter.Inner : provider;
+
     private sealed class Meter(RunBudget budget, ILanguageModel provider) : ILanguageModel
     {
+        public ILanguageModel Inner => provider;
         public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
             [EnumeratorCancellation] CancellationToken token)
         {

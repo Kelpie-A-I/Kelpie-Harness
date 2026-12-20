@@ -518,3 +518,26 @@ live processes, message queues and pending interactions. A restored child
 keeps its model and role and must satisfy the new request's allowlist.
 Isolated worktrees require separate review and are never reattached by ID.
 Forking a conversation does not transfer retained delegates.
+
+### Compatibility and instrumentation
+
+`GET /sessions/contract` returns the API major and minor version, supported
+modes and scopes, event capacity and checkpoint version. The initial version
+is 1.0. Clients should reject unsupported major versions and ignore unknown
+additive fields. Existing commands and wire names are part of the v1 contract.
+The C# SDK exposes these constants through `RuntimeContract`.
+`GET /sessions/models` includes reasoning support, effort levels and thinking
+budgets. Manual overrides take precedence over advisor recommendations.
+
+Live sessions keep the most recent 4,096 events. Each watcher has a bounded
+queue. On `event_gap`, refresh the session snapshot and inspect
+`pendingInteractions` before acting. Reconnect from cursor zero after restart.
+Subscribe to the `Kelpie.Runtime` ActivitySource and Meter for run duration
+in seconds, reported tokens by direction and dropped-event notifications.
+Instrumentation omits user content, keys, project names and tool payloads.
+
+For a trusted v1 plaintext store, stop the old host and configure a new empty
+encrypted destination and key. Run `dotnet run --project Host -- --import-checkpoints /absolute/old/store`.
+The importer verifies each new record, preserves originals and requires
+review before resuming. Never import untrusted snapshots. Protect or retire
+the plaintext originals according to the deployment's retention policy.

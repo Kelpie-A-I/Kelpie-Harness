@@ -1,8 +1,8 @@
 using Kelpie;
 
-if (args is ["--decisions"])
+if (args is ["--decisions" or "--decision-suite"])
 {
-    Environment.ExitCode = await DecisionBenchmark.Run();
+    Environment.ExitCode = await DecisionBenchmark.Run(args[0] == "--decision-suite");
     return;
 }
 if (args is ["--measure-context" or "--measure-recall" or "--measure-summary"])
@@ -34,6 +34,8 @@ static void Check(bool condition, string description)
     Console.WriteLine($"PASS {description}");
 }
 
+if (args is ["--soak"]) { await Endurance.Soak(Check); return; }
+if (args is ["--endurance"]) { await Endurance.Run(Check, 1000); return; }
 if (args is ["--native"]) { await Native.Run(Check); return; }
 
 var call = new ReadCall("1", "read", "note");
@@ -95,6 +97,8 @@ await WindowChecks.Run(Check);
 await SubagentChecks.Run(Check);
 await Workflows.Recovery(Check);
 await Profiles.Run(Check);
+await Reconnection.Run(Check);
+await Endurance.Run(Check, 48);
 Check(WslRunner.DrivePath(@"C:\test path\example") == "/mnt/c/test path/example", "WSL preserves drive path boundaries");
 foreach (string path in new[] { @"\\server\root", @"D:\..\other", @"C:\folder:stream" })
 {

@@ -32,12 +32,12 @@ internal static class DecisionBenchmark
         }
     }
 
-    public static async Task<int> Run()
+    public static async Task<int> Run(bool suite = false)
     {
         if (SubQ.SavantKey is not string key || SubQ.SnapKey is not string decisionKey) return 2;
-        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(4));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(suite ? 10 : 4));
         var token = deadline.Token;
-        var limit = new Live.Limited(28);
+        var limit = new Live.Limited(suite ? 84 : 28);
         using var client = new HttpClient(limit);
         var profile = SubQ.Profile(client, key, true);
         var models = new ModelCatalog("savant", new Dictionary<string, ModelProfile>
@@ -45,13 +45,20 @@ internal static class DecisionBenchmark
             ["savant"] = profile, ["savant-review"] = profile
         });
         bool success = true;
+        var cases = new[]
+        {
+            (Name: "lookup", Note: "Lighthouse access code: VIOLET-915.", Task: "Return only the exact lighthouse access code, without punctuation or explanation.", Expected: "VIOLET-915"),
+            (Name: "arithmetic", Note: "The first box contains 37 gears and the second box contains 46 gears.", Task: "Add the two gear counts and return only the numeric total.", Expected: "83"),
+            (Name: "revision", Note: "Archived release: RED-100. Approved release: GREY-437. Draft release: BLUE-009.", Task: "Return only the approved release identifier, without punctuation or explanation.", Expected: "GREY-437")
+        };
+        foreach (var scenario in cases.Take(suite ? cases.Length : 1))
         foreach (string mode in new[] { "baseline", "snap", "outage" })
         {
             int reads = 0, prompts = 0, start = limit.Count;
             var advisor = mode == "baseline" ? null : new Probe(mode == "snap" ? new Snap(client, decisionKey) : null);
             var worker = new Conversation("benchmark", models, new Dictionary<string, ReadGrant>
             {
-                ["note"] = new(_ => { reads++; return Task.FromResult("Lighthouse access code: VIOLET-915."); }, true, true)
+                ["note"] = new(_ => { reads++; return Task.FromResult(scenario.Note); }, true, true)
             }, ApprovalMode.ApproveForMe, advisor, new Dictionary<string, Skill>
             {
                 ["lookup"] = new("Read a note and quote the exact code.", _ => Task.FromResult("Preserve code spelling."))
@@ -75,10 +82,10 @@ internal static class DecisionBenchmark
             }
             var approvals = Approve();
             var job = new Master(new()).Delegate(worker,
-                "Call read on note exactly once. Return the lighthouse access code verbatim.",
-                [new("Read the note once and answer with the exact code.", _ => Task.FromResult(new Evidence(
-                    reads == 1 && worker.Agent.History.Last() is Assistant a && a.Text.Contains("VIOLET-915"),
-                    "Expected VIOLET-915 from one read.")))],
+                "Call read on note exactly once. " + scenario.Task,
+                [new("Read the note once. " + scenario.Task, _ => Task.FromResult(new Evidence(
+                    reads == 1 && worker.Agent.History.Last() is Assistant a && a.Text.Trim() == scenario.Expected,
+                    $"Expected {scenario.Expected} from one read.")))],
                 new(ContextTurns: 2, CodeMode: CodeExposure.Off, MaxTurns: 4), token);
             Outcome outcome;
             try { outcome = await job.Completion; }
@@ -87,7 +94,7 @@ internal static class DecisionBenchmark
             success &= pass;
             Console.WriteLine(JsonSerializer.Serialize(new
             {
-                mode, pass, reads, prompts, requests = limit.Count - start, elapsedMs = outcome.Elapsed.TotalMilliseconds,
+                scenario = scenario.Name, mode, pass, exactAnswer = outcome.Answer.Trim() == scenario.Expected, reads, prompts, requests = limit.Count - start, elapsedMs = outcome.Elapsed.TotalMilliseconds,
                 worker.ReportedUsage, samples = advisor?.Samples, apiCostUsd = (decimal?)null
             }));
         }

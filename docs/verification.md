@@ -155,3 +155,24 @@ passed all three cases. Savant alone used 1,831 chat tokens in 5.20 s,
 Savant with Snap used 1,322 in 5.13 s and simulated outage used 1,865
 in 4.88 s. The latency difference between the first two cases is small
 relative to variation between runs.
+
+### Decision regression suite
+
+Run `dotnet run -c Release --project Checks -- --decision-suite` to
+exercise three synthetic tasks in three provider configurations, with at
+most 84 paid requests. Each case requires one read, exact output and a
+passing goal verdict. The [first run](decision-initial.jsonl) passed 7/9.
+Two cases requested a verbatim code but did not specify whether surrounding
+text was allowed. The [second run](decision-suite.jsonl) explicitly requested
+only the code, keeping exact comparison. It passed 9/9.
+
+| Configuration | Median duration | Savant tokens for three tasks | Requests |
+| --- | ---: | ---: | ---: |
+| Savant alone | 4.107 s | 5,769 | 9 |
+| Savant with Snap | 4.242 s | 4,249 | 27 |
+| Simulated decision outage | 4.209 s | 5,853 | 9 |
+
+The outage throws immediately. These samples do not model timeout behavior,
+show provider billing or establish a statistically significant improvement.
+Both model aliases use Savant. A separate live `--switch` check exercised
+the local Qwen3 model followed by Savant and an independent Snap verdict.
