@@ -75,6 +75,9 @@ internal static class Workflows
             check(recoveredGoal.LastGoal is { Status: "complete", Outcome.Evaluation.Complete: true } saved &&
                 saved.Id == job.Id, "Goal evidence and final verdict survive restart");
             byte[] key = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+            var migrated = new CheckpointStore(Path.Combine(path, "migrated"), key: key);
+            check(migrated.ImportLegacy(path) == 2 && new Shared(migrated).Recover(original.Id, Fresh("one"))
+                is { ReviewRequired: true, Agent.History.Count: > 0 }, "Legacy migration seals sessions and requires operator review");
             var secure = new Shared(new CheckpointStore(path, key: key));
             var protectedSession = secure.Open(Fresh("confidential-project"));
             var protectedPath = Path.Combine(path, protectedSession.Id.ToString("N") + ".json");

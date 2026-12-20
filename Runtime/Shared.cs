@@ -9,10 +9,13 @@ public sealed record Event(long Sequence, Activity? Activity, Interaction? Inter
 public sealed partial class Conversation
 {
     private readonly ConcurrentDictionary<Guid, TaskCompletionSource<string>> waiting = new();
+    private readonly ConcurrentDictionary<Guid, Interaction> prompts = new();
+    public IReadOnlyCollection<Interaction> PendingInteractions => prompts.Values.ToArray();
     private readonly SemaphoreSlim interactionLock = new(1);
     private readonly Func<Conversation> createBranch;
     private readonly object sync = new();
-    private readonly List<Event> events = [];
+    private readonly Queue<Event> events = new();
+    private long sequence;
     private readonly List<Channel<Event>> subscribers = [];
     private CancellationTokenSource? current;
     public Session Agent { get; }
@@ -69,16 +72,25 @@ public sealed partial class Conversation
         {
             if (activity is { ModelKey: string key, Measured: Usage measured })
                 Accumulate(totals, key, measured);
-            var item = new Event(events.Count + 1, activity, interaction);
-            events.Add(item);
+            var item = new Event(++sequence, activity, interaction);
+            if (events.Count == RuntimeContract.EventCapacity) events.Dequeue();
+            events.Enqueue(item);
             foreach (var sink in subscribers) sink.Writer.TryWrite(item);
+        }
+        if (activity?.Measured is Usage usage)
+        {
+            RuntimeContract.Tokens.Add(usage.InputTokens, new KeyValuePair<string, object?>("direction", "input"));
+            RuntimeContract.Tokens.Add(usage.OutputTokens, new KeyValuePair<string, object?>("direction", "output"));
         }
     }
 
     public async IAsyncEnumerable<Event> Watch(long after = 0,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken token = default)
     {
-        var channel = Channel.CreateUnbounded<Event>();
+        var channel = Channel.CreateBounded<Event>(new BoundedChannelOptions(RuntimeContract.EventCapacity)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true
+        });
         lock (sync)
         {
             foreach (var item in events.Where(x => x.Sequence > after)) channel.Writer.TryWrite(item);
@@ -86,7 +98,16 @@ public sealed partial class Conversation
         }
         try
         {
-            await foreach (var item in channel.Reader.ReadAllAsync(token)) yield return item;
+            await foreach (var item in channel.Reader.ReadAllAsync(token))
+            {
+                if (item.Sequence > after + 1)
+                {
+                    RuntimeContract.Gaps.Add(1);
+                    yield return new Event(item.Sequence - 1, new("event_gap", (item.Sequence - after - 1).ToString()), null);
+                }
+                after = item.Sequence;
+                yield return item;
+            }
         }
         finally { lock (sync) subscribers.Remove(channel); }
     }
@@ -97,10 +118,12 @@ public sealed partial class Conversation
         var id = Guid.NewGuid();
         var completion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         waiting[id] = completion;
-        Publish(null, new(id, kind, text, tool, Session.CurrentSubagentId));
+        prompts[id] = new(id, kind, text, tool, Session.CurrentSubagentId);
+        Publish(null, prompts[id]);
         try { return await completion.Task.WaitAsync(token); }
         finally
         {
+            prompts.TryRemove(id, out _);
             waiting.TryRemove(id, out _);
             interactionLock.Release();
             Publish(new("interaction_closed", id.ToString()), null);
@@ -149,15 +172,30 @@ public sealed partial class Conversation
             interrupted = options;
             current = stop;
         }
+        using var activity = RuntimeContract.Trace.StartActivity("session.run");
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var status = "failed";
         try
         {
             var text = new System.Text.StringBuilder();
             var stream = prompt == null ? Agent.ContinueAsync(options, stop.Token)
                 : Agent.RunAsync(prompt, options, stop.Token);
             await foreach (var chunk in stream) text.Append(chunk);
+            status = "completed";
             return text.ToString();
         }
-        finally { lock (sync) { current = null; Save(); } }
+        catch (OperationCanceledException)
+        {
+            status = "cancelled";
+            throw;
+        }
+        finally
+        {
+            lock (sync) { current = null; Save(); }
+            activity?.SetTag("outcome", status);
+            RuntimeContract.RunDuration.Record(System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds,
+                new KeyValuePair<string, object?>("outcome", status));
+        }
     }
 
     public Task<string> AskAsync(string task, TurnOptions options, CancellationToken token = default)

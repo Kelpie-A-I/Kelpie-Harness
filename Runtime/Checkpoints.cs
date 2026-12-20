@@ -41,6 +41,23 @@ public sealed class CheckpointStore
         return new(directory, workspace, Convert.FromBase64String(encoded));
     }
 
+    public int ImportLegacy(string source, string? workspace = null)
+    {
+        if (protection == null || !Directory.Exists(source) || Directory.EnumerateFileSystemEntries(directory).Any())
+            throw new InvalidOperationException("Migration requires a trusted source and an empty encrypted destination.");
+        var old = new CheckpointStore(source, workspace);
+        int count = 0;
+        foreach (var path in Directory.EnumerateFiles(old.directory, "*.json"))
+        {
+            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id)) continue;
+            var record = old.Read(id) with { ReviewRequired = true };
+            Save(record);
+            _ = Read(id);
+            count++;
+        }
+        return count;
+    }
+
     internal void Save(Checkpoint data)
     {
         var destination = FileName(data.Id);

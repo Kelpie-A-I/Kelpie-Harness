@@ -1,6 +1,16 @@
 using Kelpie.Providers;
 using Kelpie.Runtime;
 
+if (args is ["--import-checkpoints", var source])
+{
+    var destination = Environment.GetEnvironmentVariable("KELPIE_CHECKPOINTS")
+        ?? throw new InvalidOperationException("Set KELPIE_CHECKPOINTS to a new private destination.");
+    var workspace = Environment.GetEnvironmentVariable("KELPIE_WORKSPACE");
+    var store = CheckpointStore.ForHost(destination, workspace);
+    Console.WriteLine($"Imported {store.ImportLegacy(source, workspace)} sessions for review.");
+    return;
+}
+
 var builder = WebApplication.CreateBuilder(args);
 var console = Environment.GetEnvironmentVariable("KELPIE_DEV_CONSOLE") == "1";
 if ((!console || new[] { "KELPIE_PROFILES", "KELPIE_CHECKPOINTS", "KELPIE_ARCHIVE", "KELPIE_WORKSPACE", "KELPIE_ALLOW_HOST", "KELPIE_BINDINGS", "KELPIE_FILES", "TYPESAFE_API_KEY", "SUBQ_API_KEY", "SUBQ_SAVANT_API_KEY", "SUBQ_SNAP_API_KEY", "KELPIE_API_KEY" }.Any(name => Environment.GetEnvironmentVariable(name) != null)) &&
@@ -14,8 +24,11 @@ if (Environment.GetEnvironmentVariable("KELPIE_CHECKPOINTS") is string checkpoin
 builder.Services.AddSingleton<Shared>();
 builder.Services.AddSingleton<Master>();
 builder.Services.AddSingleton<Configuration>();
-builder.Services.AddSingleton(_ => new HttpClient { Timeout = TimeSpan.FromMinutes(20) });
-builder.Services.AddSingleton(sp => new LocalCatalog(sp.GetRequiredService<HttpClient>(),
+builder.Services.AddSingleton(_ => new HttpClient(new HttpClientHandler
+    { AllowAutoRedirect = false, UseCookies = false }) { Timeout = TimeSpan.FromMinutes(20) });
+builder.Services.AddKeyedSingleton<HttpClient>("downloads", (_, _) =>
+    new HttpClient(new HttpClientHandler { UseCookies = false }) { Timeout = TimeSpan.FromMinutes(20) });
+builder.Services.AddSingleton(sp => new LocalCatalog(sp.GetRequiredKeyedService<HttpClient>("downloads"),
     Path.GetFullPath(Environment.GetEnvironmentVariable("KELPIE_CACHE") ?? ".kelpie")));
 builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter()));

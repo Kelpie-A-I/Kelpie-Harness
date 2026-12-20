@@ -28,6 +28,12 @@ internal static class SessionApi
             return await next(context);
         });
 
+        api.MapGet("/contract", () => Results.Ok(new
+        {
+            RuntimeContract.Major, RuntimeContract.Minor, RuntimeContract.EventCapacity,
+            checkpointVersion = 2, modes = Enum.GetNames<ActionMode>(), scopes = Enum.GetNames<SandboxScope>()
+        }));
+
         var prices = JsonSerializer.Deserialize<Dictionary<string, TokenPrice>>(
             Environment.GetEnvironmentVariable("KELPIE_TOKEN_PRICES") ?? "{}") ?? [];
         foreach (var price in prices.Values) price.Estimate(new Usage(0, 0));
@@ -41,7 +47,7 @@ internal static class SessionApi
             Results.Ok(new
             {
                 local = new { name = LocalCatalog.Model, installed = catalog.Installed != null },
-                models = config.Models().Select(x => new { id = x.Key, x.Value.Automatic, x.Value.Efforts }),
+                models = config.Models().Select(x => new { id = x.Key, x.Value.Automatic, x.Value.Efforts, x.Value.SupportsReasoning, x.Value.ThinkingBudgets }),
                 sandboxScopes = Enum.GetValues<SandboxScope>().Where(config.Allows),
                 snap = config.CanUseSnap, jev = config.CanUseJev
             }));
@@ -53,7 +59,7 @@ internal static class SessionApi
         {
             if (!state.TryGet(id, out var session)) return Results.NotFound();
             return Results.Ok(new { session.Id, session.Project, session.Agent.History, session.Mode, session.LastGoal, session.ReviewRequired,
-                session.Busy, session.Approval, sandbox = session.Permissions.Isolation.Scope,
+                session.Busy, session.PendingInteractions, session.Approval, sandbox = session.Permissions.Isolation.Scope,
                 session.ParentId, session.Agent.ActiveSubagents, session.Agent.RetainedSubagents, session.Agent.TokensSpent, archiveId = session.Agent.ArchiveId, todos = session.Permissions.Todos.Snapshot });
         });
 
