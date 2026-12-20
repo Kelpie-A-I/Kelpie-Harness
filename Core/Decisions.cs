@@ -50,7 +50,10 @@ public sealed record TurnOptions(string? Model = null, string[]? Skills = null,
     bool EvaluationOnly = false, string[]? Images = null, bool ExtractContext = false,
     int ContextTokenBudget = 24000, bool SummarizeOverflow = false,
     int? KeepRecentTokens = null, int ReserveTokens = 0, int MaxSubagents = 0, bool AllowSubagentWrites = false,
-    string[]? SubagentModels = null, long? SharedTokenBudget = null);
+    string[]? SubagentModels = null, long? SharedTokenBudget = null, bool AllowSubagentMessages = false)
+{
+    internal bool IsDelegate { get; init; }
+}
 public sealed record Instructions(string Text, string? Effort = null,
     IReadOnlyDictionary<string, string>? Tools = null,
     int? ThinkingTokens = null, string? CacheId = null) : Message;

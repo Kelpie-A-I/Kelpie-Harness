@@ -40,6 +40,53 @@ internal static class SubagentChecks
             return [new Delta("report " + task)];
         });
         var space = new Workspace(new Dictionary<string, ReadGrant>());
+        var receiver = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        static Request Start(string task) => new(new(task, "subagent_start",
+            JsonSerializer.Serialize(new { task, role = "review" })));
+        var messaging = new Scenario(async (h, ct) =>
+        {
+            var last = h.Last();
+            switch (h.OfType<User>().Last().Text)
+            {
+                case "team":
+                    if (last is User) return [Start("receive"), Start("send")];
+                    if (last is Result { Id: "send" })
+                    {
+                        var ticket = h.OfType<Result>().First().Text;
+                        receiver.SetResult(JsonDocument.Parse(ticket).RootElement.GetProperty("id").GetString()!);
+                        return [new Request(new("collect", "subagent_wait", ticket))];
+                    }
+                    return [new Delta("done")];
+                case "receive":
+                    await sent.Task.WaitAsync(ct);
+                    if (last is User) return [new Request(new("poll", "subagent_inbox", "{}"))];
+                    var message = JsonDocument.Parse(((Result)last).Text).RootElement.GetProperty("messages")[0];
+                    return [new Delta(message.GetProperty("from").GetString() + " " + message.GetProperty("message").GetString())];
+                case "send":
+                    if (last is User)
+                        return [new Request(new("send-note", "subagent_send",
+                            JsonSerializer.Serialize(new { to = await receiver.Task.WaitAsync(ct), message = "peer evidence" })))];
+                    sent.SetResult();
+                    return [new Delta("sent")];
+                default:
+                    return last is User ? [new Request(new("disabled", "subagent_inbox", "{}"))] : [new Delta("done")];
+            }
+        });
+        var group = new Session(messaging, space);
+        List<Activity> events = [];
+        using var watch = group.Subscribe(a => { events.Add(a); return ValueTask.CompletedTask; });
+        await group.RunAsync("team", new(MaxSubagents: 2, AllowSubagentMessages: true), token).ToArrayAsync(token);
+        var tickets = group.History.OfType<Result>().ToArray();
+        var sender = JsonDocument.Parse(tickets[1].Text).RootElement.GetProperty("id").GetString();
+        check(tickets[2].Success && tickets[2].Text.Contains(sender + " peer evidence"),
+            "Background agents exchange messages with harness-assigned identities while the parent continues");
+        check(group.ActiveSubagents.Count == 0 && events.Single(e => e.Kind == "subagent_uncollected").Message
+            is Result { Success: true } && events.Last().Kind == "agent_end",
+            "The coordinator drains outstanding reports before ending");
+        await group.RunAsync("fresh", new(MaxSubagents: 1), token).ToArrayAsync(token);
+        check(!group.History.OfType<Result>().Last().Success, "Messaging permission expires between runs");
+
         var router = new Scenario((h, _) => Task.FromResult<ModelEvent[]>(h.Last() is Result
             ? [new Delta("done"), new Usage(100, 20)]
             : [new Request(new("bad", "subagent", """{"task":"test","model":"main"}""")),
@@ -142,13 +189,13 @@ internal static class SubagentChecks
         check(await pending == "done" && writes == 1 && conversation.Agent.ActiveSubagents.Count == 0,
             "Denied child approval does not mutate the resource");
 
-        foreach (bool wholeRun in new[] { false, true })
+        foreach (var (wholeRun, background) in new[] { (false, false), (true, false), (true, true) })
         {
             var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var slow = new Scenario(async (history, ct) =>
             {
                 if (history.Last() is Result) return [new Delta("continued")];
-                if (history.Last() is User("start")) return [Delegate("wait")];
+                if (history.Last() is User("start")) return [background ? Start("wait") : Delegate("wait")];
                 waiting.TrySetResult();
                 await Task.Delay(Timeout.Infinite, ct);
                 return [];
@@ -167,7 +214,7 @@ internal static class SubagentChecks
             }
             catch (OperationCanceledException) when (wholeRun && !token.IsCancellationRequested)
             {
-                check(!coordinator.CancelSubagent(id) && !coordinator.Running, "Parent cancellation drains active delegates");
+                check(!coordinator.CancelSubagent(id) && !coordinator.Running, background ? "Parent cancellation drains background delegates" : "Parent cancellation drains active delegates");
             }
         }
     }

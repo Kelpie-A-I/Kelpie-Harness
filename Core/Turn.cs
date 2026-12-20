@@ -12,7 +12,7 @@ internal static class Turn
             return new("Review the supplied evidence. Reply with complete or pending.", Tools: new Dictionary<string, string>());
         var tools = workspace.Catalog(options.ReadOnly).ToArray();
         var catalog = workspace.Tools(options.ReadOnly);
-        if (options.MaxSubagents > 0) catalog["subagent"] = Session.DelegationHelp;
+        Session.AddTeamTools(catalog, options);
         var first = await advisor.Suggest(Decision.Routing, prompt, tools.Concat(catalog.Keys), token);
         catalog = catalog.OrderByDescending(x => x.Key == first).ToDictionary();
         var ranked = tools.OrderByDescending(key => key == first);

@@ -124,7 +124,11 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             };
             if (options.EvaluationOnly || blocked || hooks?.BeforeTool != null && !await hooks.BeforeTool(call, token))
                 result = new(call.Id, false, "Tool disabled by session policy.");
-            else if (call.Name == "subagent")
+            else if (call.Name is "subagent_send" or "subagent_inbox")
+                result = team?.Exchange(identity, call) ?? new(call.Id, false, "Messaging disabled.");
+            else if (call.Name == "subagent_wait")
+                result = await WaitAsync(call, token);
+            else if (call.Name is "subagent" or "subagent_start")
                 result = await DelegateAsync(call, options, token);
             else if (call.Name == "skill" && options.Skills == null &&
                 skills.TryGetValue(call.Resource, out var skill))
@@ -134,7 +138,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             else
             {
                 Dictionary<string, string> extras = [];
-                if (options.MaxSubagents > 0) extras["subagent"] = DelegationHelp;
+                AddTeamTools(extras, options);
                 if (history.Length > 0) extras["recall"] = OutputDigest.Help;
                 if (skills.Count > 0 && options.Skills == null) extras["skill"] = "Load an enabled skill by name.";
                 result = await workspace.ExecuteAsync(call, token, options.ReadOnly, advisor, report,
@@ -221,6 +225,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         {
             if (active != null) throw new InvalidOperationException("This session is busy.");
             delegated = 0;
+            if (!options.IsDelegate)
+                team = options.AllowSubagentMessages && options.MaxSubagents > 0 ? new() : null;
             budget = inheritedBudget ?? (options.SharedTokenBudget is long limit ? new(limit) : null);
             active = stop;
             idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -366,14 +372,17 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         {
             try
             {
+                await DrainAsync(finished, stop);
                 if (budget != null) await EmitAsync(new("tokens_spent", budget.Spent.ToString()));
-                var status = finished ? "complete" : token.IsCancellationRequested ? "cancelled" : "interrupted";
+                var status = token.IsCancellationRequested ? "cancelled" : finished ? "complete" : "interrupted";
                 await EmitAsync(new("agent_end", status));
+                if (finished) token.ThrowIfCancellationRequested();
             }
             finally
             {
                 lock (lifecycle)
                 {
+                    team = null;
                     active = null;
                     idle!.TrySetResult();
                 }

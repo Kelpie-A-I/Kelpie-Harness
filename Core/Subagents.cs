@@ -51,34 +51,47 @@ public sealed partial class Session
         if (Interlocked.Increment(ref delegated) > options.MaxSubagents) return Fail("Delegation limit reached.");
 
         var id = Guid.NewGuid();
+        var assignment = task.GetString()!;
+        if (call.Name == "subagent")
+            return await RunChildAsync(id, assignment, role!, instruction, selected, call, options, parent);
+        jobs[id] = RunChildAsync(id, assignment, role!, instruction, selected, call, options, active!.Token);
+        return new(call.Id, true, JsonSerializer.Serialize(new { id }));
+    }
+
+    private async Task<Result> RunChildAsync(Guid id, string assignment, string role, string instruction,
+        string selected, ReadCall call, TurnOptions options, CancellationToken parent)
+    {
+        Result Fail(string reason) => new(call.Id, false, reason);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(parent);
         var gate = options.AllowSubagentWrites ? serial : readers;
         var previous = currentChild.Value;
         currentChild.Value = id;
+        team?.Open(id.ToString());
         children[id] = stop;
         string status = "failed";
         bool entered = false;
         try
         {
+            if (call.Name == "subagent_start") await Task.Yield();
             await EmitAsync(new("subagent_queued", role!, Call: call, SubagentId: id));
             await gate.WaitAsync(stop.Token);
             entered = true;
             await EmitAsync(new("subagent_start", role!, Call: call, SubagentId: id));
-            var readOnly = options.ReadOnly || !options.AllowSubagentWrites || role != "worker";
+            var readOnly = call.Name == "subagent_start" || options.ReadOnly || !options.AllowSubagentWrites || role != "worker";
             bool requireSource = role == "explore" &&
                 (workspace.Isolation.Root != null || workspace.Catalog(true).Any());
             var evidence = new ConcurrentQueue<string>();
             bool retried = false;
             var childOptions = options with
             {
-                Model = selected, Reasoning = selected == options.Model ? options.Reasoning : null,
+                IsDelegate = true, Model = selected, Reasoning = selected == options.Model ? options.Reasoning : null,
                 Images = null, ReadOnly = readOnly, MaxSubagents = 0, AllowSubagentWrites = false,
                 MaxTurns = Math.Min(options.MaxTurns, 12), MaxCalls = Math.Min(options.MaxCalls, 16),
                 SystemPrompt = options.SystemPrompt + "\nYou are a temporary subagent. " + instruction +
                     (readOnly ? " Work read-only." : "") + " End with a self-contained report for the coordinator."
             };
             var child = new Session(models, workspace.ForSubagent(), advisor, skills, hooks: hooks, archive: archive)
-                { inheritedBudget = budget };
+                { inheritedBudget = budget, team = team, identity = id.ToString() };
             await EmitAsync(new("subagent_model", selected, SubagentId: id));
             using var events = child.Subscribe(activity =>
             {
@@ -99,7 +112,6 @@ public sealed partial class Session
                         activity.Call?.Name ?? activity.Detail, SubagentId: id)));
                 return ValueTask.CompletedTask;
             });
-            var assignment = task.GetString()!;
             if (requireSource)
                 assignment += "\nUse a tool to inspect the requested source before answering. Cite the result exactly.";
             await foreach (var _ in child.RunAsync(assignment, childOptions, stop.Token)) { }
@@ -119,11 +131,16 @@ public sealed partial class Session
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
             status = "cancelled";
-            parent.ThrowIfCancellationRequested();
+            if (call.Name == "subagent") parent.ThrowIfCancellationRequested();
             return Fail("Subagent cancelled.");
+        }
+        catch (Exception ex) when (call.Name == "subagent_start")
+        {
+            return Fail("Background task failed: " + ex.GetType().Name);
         }
         finally
         {
+            team?.Close(id.ToString());
             currentChild.Value = previous;
             children.TryRemove(id, out _);
             if (entered) gate.Release();
