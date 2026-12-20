@@ -50,6 +50,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             ["model"] = model, ["stream"] = true, ["messages"] = history.Select(Encode),
             ["tools"] = Functions.Definitions(history)
         };
+        if (payload["tools"] is object[] { Length: 0 }) payload.Remove("tools");
         if (endpoint.IsLoopback) payload["temperature"] = 0;
         var instructions = history.OfType<Instructions>().FirstOrDefault();
         if (instructions?.ThinkingTokens is int budget && budgetField != null)

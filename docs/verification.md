@@ -127,3 +127,24 @@ an unverified investigation instead. An explicit assignment to use the read
 tool on the named note produced one successful child read and the correct
 sunrise answer. The parent used only the subagent tool. No child remained
 active. These are individual synthetic checks, not a reliability estimate.
+
+### Seven decision points
+
+Run `dotnet run --project Checks -- --decisions` for the synthetic
+[decision sample](decision-sample.jsonl). Both automatic model aliases
+resolve to Savant. Two synthetic prior turns trigger context selection.
+The harness simulates an operator granting access to the test note.
+Success requires a single read, the exact value and a complete goal verdict.
+
+| Scenario | Requests | Savant input + output | Elapsed |
+| --- | ---: | ---: | ---: |
+| Savant | 3 | 1,882 | 5.65 s |
+| Savant + Snap | 9 | 1,329 | 6.25 s |
+| Simulated decision outage | 3 | 1,785 | 2.81 s |
+
+All three passed once. Snap responded at all seven points, abstaining on
+routing and approval. The harness asked for approval. Snap chose to keep
+context, so this measures the decision path rather than compression quality.
+The simulated outage fails immediately. It does not measure timeout latency.
+These token counts exclude decision calls. Prices were unavailable and the
+sample cannot establish cost savings or a reliable latency difference.

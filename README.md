@@ -63,6 +63,7 @@ disables the session API. Use a trusted single-user computer.
 | `dotnet run --project Compare -- --snap` | Adds live Snap calls with the local LLM |
 | `dotnet run --project Checks -- --subq` | Paid, synthetic Savant-only and Savant-with-Snap runs, at most seven requests total |
 | `dotnet run --project Checks -- --subq-agents` | Paid, synthetic background delegation with Savant and Snap, at most ten requests |
+| `dotnet run --project Checks -- --decisions` | Paid Savant goal with baseline, live Snap and simulated advisor outage, up to 28 requests |
 | `dotnet run --project Checks -- --switch` | Local Qwen3 to Savant handoff and live Snap verdict, at most two SubQ requests |
 
 Run the backend check against an isolated host with no external services, files or bindings configured. It installs the local model and uses Full access for synthetic goal probes.

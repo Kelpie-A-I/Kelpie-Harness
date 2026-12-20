@@ -1,5 +1,10 @@
 using Kelpie;
 
+if (args is ["--decisions"])
+{
+    Environment.ExitCode = await DecisionBenchmark.Run();
+    return;
+}
 if (args is ["--measure-context" or "--measure-recall" or "--measure-summary"])
 {
     await MeasureContext.Run(args[0] == "--measure-recall", args[0] == "--measure-summary");

@@ -85,7 +85,7 @@ internal static class Live
         }
     }
 
-    private sealed class Limited(int limit) : DelegatingHandler(new HttpClientHandler { AllowAutoRedirect = false })
+    internal sealed class Limited(int limit) : DelegatingHandler(new HttpClientHandler { AllowAutoRedirect = false })
     {
         private int count;
         public int Count => count;
