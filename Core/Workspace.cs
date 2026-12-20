@@ -38,7 +38,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
                 tools["edit"] = "Replace a unique literal using {path,oldText,newText}.";
                 const string isolated = "Run {command,timeout?} in a disposable workspace copy. Use write or edit to persist changes.";
                 if (OperatingSystem.IsWindows() && WindowsShell.PS.Value is { } ps)
-                    tools["powershell"] = ps.Name + ". " + isolated;
+                    tools["powershell"] = ps.Name + (ps.Legacy ? " (limited Windows PowerShell, use .NET System.IO and Console methods, no module autoloading). " : ". ") + isolated;
                 if (!OperatingSystem.IsWindows() || WslRunner.Enabled || Isolation.Scope == SandboxScope.FullAccess)
                     tools["bash"] = "Run {command,timeout?} in the configured Bash environment.";
                 else if (WindowsShell.Bash.Value != null) tools["bash"] = isolated;

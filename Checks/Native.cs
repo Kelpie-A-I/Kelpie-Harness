@@ -39,16 +39,17 @@ internal static class Native
                         ? "if not exist .env (type test & echo changed > test)"
                         : bash
                         ? "if [[ ! -e .env ]]; then read -r data < test; echo \"$data\"; echo changed > test; fi"
-                        : "if (!(Test-Path .env)) { [IO.File]::ReadAllText('test'); [IO.File]::WriteAllText('test','changed') }";
+                        : "if (![IO.File]::Exists('.env')) { [Console]::WriteLine([IO.File]::ReadAllText('test')); [IO.File]::WriteAllText('test','changed') }";
                     var response = await Call(tool, JsonSerializer.Serialize(new { command }));
                     check(response.Success && response.Text.Contains("updated") && File.ReadAllText(Path.Combine(root, "test")) == "updated",
                         "Windows snapshot isolates writes and protected files for " + tool);
                 }
                 check(tools.ContainsKey("shell") && tools.ContainsKey("powershell"), "Windows provides native PowerShell");
                 var legacy = new WindowsShell(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"), true);
-                var legacyResult = await legacy.Run(root, "if (!(Test-Path .env)) { Get-Content test; Set-Content test changed }", 30, deadline.Token);
+                var legacyResult = await legacy.Run(root,
+                    "if (![IO.File]::Exists('.env')) { [IO.File]::WriteAllText('copy',[IO.File]::ReadAllText('test')); [Console]::WriteLine([IO.File]::ReadAllText('copy')) }", 30, deadline.Token);
                 Console.WriteLine("Windows PowerShell sample: " + legacyResult[..Math.Min(legacyResult.Length, 800)]);
-                check(WindowsShell.Probe(legacy) != null && legacyResult.Contains("updated") &&
+                check(WindowsShell.Probe(legacy) != null && legacyResult.Contains("updated") && !File.Exists(Path.Combine(root, "copy")) &&
                     File.ReadAllText(Path.Combine(root, "test")) == "updated", "Windows PowerShell supports isolated snapshots");
                 var cmd = WindowsShell.CommandPrompt.Value;
                 check(cmd != null, "Windows Command Prompt supports isolated fallback");

@@ -7,6 +7,7 @@ namespace Kelpie;
 internal sealed record WindowsShell(string PathName, bool PowerShell)
 {
     public string Name => Path.GetFileName(PathName);
+    internal bool Legacy => Name.Equals("powershell.exe", StringComparison.OrdinalIgnoreCase);
     internal static readonly Lazy<WindowsShell?> CommandPrompt = new(() => Probe(
         new WindowsShell(Path.Combine(Environment.SystemDirectory, "cmd.exe"), false)));
     internal static readonly Lazy<WindowsShell?> PS = new(() => Discover(true));
@@ -56,7 +57,7 @@ internal sealed record WindowsShell(string PathName, bool PowerShell)
     {
         try
         {
-            var command = shell.PowerShell ? "Write-Output kelpie_ready" : "echo kelpie_ready";
+            var command = shell.Legacy ? "[Console]::WriteLine('kelpie_ready')" : shell.PowerShell ? "Write-Output kelpie_ready" : "echo kelpie_ready";
             var result = shell.Run(null, command, 20, default).GetAwaiter().GetResult();
             using var json = JsonDocument.Parse(result);
             var code = json.RootElement.GetProperty("exit_code").GetInt32();
@@ -114,7 +115,8 @@ internal sealed record WindowsShell(string PathName, bool PowerShell)
         }
         if (PowerShell)
         {
-            string script = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n" + command;
+            string script = (Legacy ? "$PSModuleAutoLoadingPreference = 'None'\n" : "") +
+                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n" + command;
             return (exe, "-NoLogo -NoProfile -NonInteractive -InputFormat Text -OutputFormat Text -EncodedCommand " +
                 Convert.ToBase64String(Encoding.Unicode.GetBytes(script)));
         }
