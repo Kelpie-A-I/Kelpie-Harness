@@ -73,3 +73,19 @@ Set `KELPIE_RUNNER=native` to opt in, then run
 Docker remains the default on macOS and Windows. A failed native call
 does not switch to an unrestricted process. The platform workflow tests
 native desktop operations and runs the full suite in Linux containers.
+
+### Windows without Docker
+
+Use `KELPIE_RUNNER=wsl` and set `KELPIE_WSL_DISTRO` to the exact name
+of a trusted WSL 2 distribution. Provision bubblewrap, GNU coreutils,
+util-linux, Bash and the .NET 10 runtime in /usr/share/dotnet. Use the
+standard /mnt drive mappings, a non-root user and dedicated local drive
+paths. Disable WSL interop and keep secrets outside shared folders.
+
+This mode uses the Windows file broker and runs confined Bash and Code Mode
+inside separate bubblewrap namespaces in WSL. Host credentials are excluded.
+The script worker sees the .NET runtime and worker binaries without a workspace
+mount. FullAccess still requires explicit authorization and uses Git Bash.
+Missing WSL dependencies fail closed. Run `dotnet run -c Release --project
+Checks -- --native` with both variables set to verify the actual distribution.
+Portable CI checks argument construction only on Windows.
