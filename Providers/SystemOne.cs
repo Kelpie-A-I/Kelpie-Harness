@@ -9,7 +9,7 @@ public sealed class Snap(HttpClient client, string apiKey, double threshold = 0.
 public sealed class Jev(HttpClient client, string apiKey, double threshold = 0.8)
     : SystemOne(client, apiKey, threshold, "jev-latest", "https://api.typesafe.ai/v1/systemone");
 
-public abstract class SystemOne : IDecisionModel, IContextSelector
+public abstract class SystemOne : IConcurrentDecisions, IContextSelector
 {
     private readonly HttpClient client;
     private readonly string apiKey, model, endpoint;

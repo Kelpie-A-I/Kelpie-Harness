@@ -8,6 +8,9 @@ public interface IDecisionModel
     Task<string?> ChooseAsync(Choice choice, CancellationToken token);
 }
 
+// Opt in only for advisors that can process independent choices concurrently.
+public interface IConcurrentDecisions : IDecisionModel { }
+
 public sealed record ToolPreview(int Index, string Tool, string Input, bool Success, int Length, string Preview);
 public sealed record Retention(bool KeepCall, bool KeepResult);
 

@@ -51,7 +51,11 @@ public sealed partial class Conversation
             var output = new StringBuilder();
             await foreach (var item in profile.Provider.StreamAsync(prompt, deadline.Token))
             {
-                if (item is Usage usage) Notify("usage", JsonSerializer.Serialize(usage));
+                if (item is Usage usage)
+                {
+                    Publish(new("usage", JsonSerializer.Serialize(usage), ModelKey: model, Measured: usage), null);
+                    Save();
+                }
                 if (item is Request) throw new InvalidDataException("Branch summaries cannot invoke tools.");
                 if (item is Delta part) output.Append(part.Text);
                 if (output.Length > 6000) throw new InvalidDataException("Branch summary too long.");

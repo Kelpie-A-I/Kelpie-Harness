@@ -148,3 +148,10 @@ context, so this measures the decision path rather than compression quality.
 The simulated outage fails immediately. It does not measure timeout latency.
 These token counts exclude decision calls. Prices were unavailable and the
 sample cannot establish cost savings or a reliable latency difference.
+
+After enabling concurrent routing, skill selection and reasoning for advisors
+that explicitly support parallel calls, a [second sample](decision-parallel.jsonl)
+passed all three cases. Savant alone used 1,831 chat tokens in 5.20 s,
+Savant with Snap used 1,322 in 5.13 s and simulated outage used 1,865
+in 4.88 s. The latency difference between the first two cases is small
+relative to variation between runs.

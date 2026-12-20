@@ -66,6 +66,8 @@ internal static class WindowChecks
         await parent.RunAsync("concurrent parent progress", new());
         model.Inputs.Clear();
         var returned = await branch.ReturnAsync("test", "verification");
+        check(branch.ReportedUsage["test"].InputTokens == 30 && returned.ReportedUsage.Count == 0,
+            "Branch summaries charge the source once per request without copying its ledger");
         check(model.Inputs.Count == 2 &&
             model.Inputs.All(input => input[0] is Instructions { Tools.Count: 0 } &&
                 input[1] is User u && !u.Text.Contains("original parent context")) &&
@@ -100,6 +102,7 @@ internal static class WindowChecks
             Inputs.Add(history);
             await Task.Yield();
             yield return new Delta("summary");
+            yield return new Usage(10, 3);
         }
     }
 

@@ -6,7 +6,7 @@ using Kelpie.Runtime;
 
 internal static class DecisionBenchmark
 {
-    private sealed class Probe(IDecisionModel? inner) : IDecisionModel
+    private sealed class Probe(IDecisionModel? inner) : IConcurrentDecisions
     {
         public List<object> Samples { get; } = [];
         public HashSet<Decision> Seen { get; } = [];
@@ -14,7 +14,7 @@ internal static class DecisionBenchmark
         public async Task<string?> ChooseAsync(Choice choice, CancellationToken token)
         {
             var timer = Stopwatch.StartNew();
-            Seen.Add(choice.Point);
+            lock (Seen) Seen.Add(choice.Point);
             string? selected = null;
             bool responded = false;
             try
@@ -27,7 +27,7 @@ internal static class DecisionBenchmark
             finally
             {
                 if (!responded) Failed = true;
-                Samples.Add(new { point = choice.Point.ToString(), selected, responded, ms = timer.ElapsedMilliseconds });
+                lock (Samples) Samples.Add(new { point = choice.Point.ToString(), selected, responded, ms = timer.ElapsedMilliseconds });
             }
         }
     }

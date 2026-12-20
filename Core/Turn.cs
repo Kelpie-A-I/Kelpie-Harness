@@ -13,7 +13,19 @@ internal static class Turn
         var tools = workspace.Catalog(options.ReadOnly).ToArray();
         var catalog = workspace.Tools(options.ReadOnly);
         Session.AddTeamTools(catalog, options);
-        var first = await advisor.Suggest(Decision.Routing, prompt, tools.Concat(catalog.Keys), token);
+        var supported = profile.Efforts ?? ["low", "medium", "high"];
+        if (profile.SupportsReasoning && options.Reasoning != null && !supported.Contains(options.Reasoning))
+            throw new ArgumentException("Unsupported reasoning effort.");
+        var descriptions = skills.ToDictionary(x => x.Key, x => x.Value.Description);
+        Task<string?> SelectSkill() => advisor.Suggest(Decision.Skills,
+            prompt + "\n" + JsonSerializer.Serialize(descriptions), skills.Keys.Append("(none)"), token);
+        Task<string?> SelectEffort() => advisor.Suggest(Decision.Reasoning, prompt, supported, token);
+        var routing = advisor.Suggest(Decision.Routing, prompt, tools.Concat(catalog.Keys), token);
+        bool parallel = advisor is IConcurrentDecisions;
+        var skillTask = parallel && options.Skills == null && skills.Count > 0 ? SelectSkill() : null;
+        var effortTask = parallel && profile.SupportsReasoning && options.Reasoning == null ? SelectEffort() : null;
+        if (parallel) await Task.WhenAll(new[] { routing, skillTask, effortTask }.OfType<Task<string?>>());
+        var first = await routing;
         catalog = catalog.OrderByDescending(x => x.Key == first).ToDictionary();
         var ranked = tools.OrderByDescending(key => key == first);
         string text = "Allowed resource keys in suggested order: " + JsonSerializer.Serialize(ranked);
@@ -47,9 +59,7 @@ internal static class Turn
         var selected = options.Skills;
         if (selected == null && skills.Count > 0)
         {
-            var descriptions = skills.ToDictionary(x => x.Key, x => x.Value.Description);
-            var chosen = await advisor.Suggest(Decision.Skills,
-                prompt + "\n" + JsonSerializer.Serialize(descriptions), skills.Keys.Append("(none)"), token);
+            var chosen = await (skillTask ?? SelectSkill());
             if (chosen == null)
             {
                 if (options.CodeMode != CodeExposure.Only) catalog["skill"] = "Load an enabled skill by name.";
@@ -67,10 +77,7 @@ internal static class Turn
         string? effort = null;
         if (profile.SupportsReasoning)
         {
-            var supported = profile.Efforts ?? ["low", "medium", "high"];
-            if (options.Reasoning != null && !supported.Contains(options.Reasoning))
-                throw new ArgumentException("Unsupported reasoning effort.");
-            effort = options.Reasoning ?? await advisor.Suggest(Decision.Reasoning, prompt, supported, token);
+            effort = options.Reasoning ?? await (effortTask ?? SelectEffort());
         }
         int? budget = null;
         if (effort != null && profile.ThinkingBudgets?.TryGetValue(effort, out var tokens) == true)
