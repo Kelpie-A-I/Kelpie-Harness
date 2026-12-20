@@ -1,0 +1,10 @@
+{
+  "responses": {"Provider":"openai-responses","Model":"<responses-model>","KeyVariable":"OPENAI_API_KEY"},
+  "claude": {"Provider":"anthropic-messages","Model":"<claude-model>","KeyVariable":"ANTHROPIC_API_KEY"},
+  "google-native": {"Provider":"gemini","Model":"<bare-model-id>","KeyVariable":"GOOGLE_API_KEY"},
+  "command": {"Provider":"command-code","Model":"<chat-model>","KeyVariable":"CMD_API_KEY"},
+  "go": {"Provider":"opencode-go","Model":"<chat-model>","KeyVariable":"OPENCODE_API_KEY"},
+  "plan": {"Provider":"chatgpt","Model":"<eligible-model>","Account":"personal"},
+  "gateway": {"Provider":"custom","Model":"<gateway-model>","Endpoint":"https://gateway.example.com/v1/chat/completions","KeyVariable":"GATEWAY_API_KEY"},
+  "local-chat": {"Provider":"ollama","Model":"<installed-model>"}
+}

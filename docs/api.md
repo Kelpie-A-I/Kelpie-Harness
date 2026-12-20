@@ -222,6 +222,8 @@ User messages and recent turns remain intact. Canonical history is unchanged.
 
 ### Decision providers
 
+See [provider configuration](providers.md) for `command-code-jev` and `opencode-go-jev`.
+
 Pass `"decisionModel":"jev"` or `"decisionModel":"snap"` when opening a session
 or starting a goal. Set `TYPESAFE_API_KEY` for TypeSafe Jev and
 `SUBQ_SNAP_API_KEY` for SubQ Snap. The models endpoint reports availability
@@ -455,9 +457,9 @@ the model placeholders with identifiers available to your accounts.
 }
 ```
 
-The host uses each provider's HTTPS Chat Completions compatibility endpoint.
-Choose models supporting streaming and function calling. Provider-specific
-native features are outside this adapter. Keep the file outside the workspace
+These three aliases use HTTPS Chat Completions compatibility endpoints.
+Choose models supporting streaming and function calling. For
+native protocols and subscription login, see [providers](providers.md). Keep the file outside the workspace
 and never put API keys in it. A missing environment credential omits the
 profile. Set `"Automatic":true` only for providers authorized to receive
 session data automatically. Changes take effect for new sessions.
