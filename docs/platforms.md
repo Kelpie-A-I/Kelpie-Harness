@@ -46,3 +46,9 @@ image causes isolated calls to fail. The worker never pulls an image on demand.
 Run `dotnet run -c Release --project Checks` to exercise the complete setup.
 Windows symlink checks require permission to create symbolic links. Only the
 explicitly authorized FullAccess Bash tool executes a host shell.
+
+For an SDK-only smoke test, use `dotnet run -c Release --project Checks -- --portable`.
+This runs the core and integration fixtures without launching sandbox workers.
+The platform workflow runs this subset on Windows, macOS and Linux. Its Linux
+job also runs the complete suite in Docker. Desktop Docker integration still
+requires a full run on each target host.

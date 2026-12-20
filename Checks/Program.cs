@@ -79,6 +79,7 @@ catch (OperationCanceledException)
 }
 
 await Integration.Run(Check);
+if (args is ["--portable"]) return;
 await Modes.Run(Check);
 await Workflows.Run(Check);
 
