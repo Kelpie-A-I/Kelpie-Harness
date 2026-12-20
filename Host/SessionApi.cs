@@ -9,8 +9,8 @@ internal static class SessionApi
 {
     public sealed record Probe(string Requirement, string Resource, string Expected);
     public sealed record Goal(string Project, string Objective, Probe[] Checks, TurnOptions? Options = null,
-        ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace, int MaxAttempts = 1);
-    public sealed record Start(string Project, ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace);
+        ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace, int MaxAttempts = 1, string? DecisionModel = null);
+    public sealed record Start(string Project, ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace, string? DecisionModel = null);
     public sealed record Command(string Kind, string Text = "", Guid? Interaction = null, TurnOptions? Options = null);
 
     public static void MapSessions(this WebApplication app)
@@ -33,7 +33,7 @@ internal static class SessionApi
                 local = new { name = LocalCatalog.Model, installed = catalog.Installed != null },
                 models = config.Models().Select(x => new { id = x.Key, x.Value.Automatic, x.Value.Efforts }),
                 sandboxScopes = Enum.GetValues<SandboxScope>().Where(config.Allows),
-                snap = config.CanUseSnap
+                snap = config.CanUseSnap, jev = config.CanUseJev
             }));
 
         api.MapGet("/", (string project, Shared state) =>
@@ -61,12 +61,12 @@ internal static class SessionApi
                 || goal.Checks.Any(x => string.IsNullOrWhiteSpace(x.Requirement) ||
                     string.IsNullOrWhiteSpace(x.Resource) || string.IsNullOrWhiteSpace(x.Expected)))
                 return Results.BadRequest();
-            if (goal.Snap && !config.CanUseSnap) return Results.Conflict();
+            if (!config.Supports(goal.Snap, goal.DecisionModel)) return Results.Conflict();
             var options = goal.Options ?? new();
             var profiles = config.Models();
             if (options.Model is string manual ? !profiles.ContainsKey(manual) :
                 !profiles.Values.Any(profile => profile.Automatic)) return Results.Conflict();
-            var worker = config.Open(goal.Project, goal.Approval, goal.Snap, goal.Sandbox);
+            var worker = config.Open(goal.Project, goal.Approval, goal.Snap, goal.Sandbox, goal.DecisionModel);
             var allowed = worker.Permissions.Catalog(true).ToHashSet();
             if (goal.Checks.Any(check => !allowed.Contains(check.Resource))) return Results.BadRequest();
 
@@ -109,8 +109,8 @@ internal static class SessionApi
                 return Results.BadRequest();
             var profiles = config.Models();
             if (profiles.Count == 0) return Results.Conflict("Install or configure a model first.");
-            if (start.Snap && !config.CanUseSnap) return Results.Conflict("Snap is unavailable.");
-            var conversation = state.Open(config.Open(start.Project, start.Approval, start.Snap, start.Sandbox));
+            if (!config.Supports(start.Snap, start.DecisionModel)) return Results.Conflict("Decision model unavailable or conflicting.");
+            var conversation = state.Open(config.Open(start.Project, start.Approval, start.Snap, start.Sandbox, start.DecisionModel));
             return Results.Ok(new { conversation.Id, Models = profiles.Keys });
         });
 

@@ -8,6 +8,8 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
     private readonly string? key = Environment.GetEnvironmentVariable("KELPIE_API_KEY");
     private readonly string? url = Environment.GetEnvironmentVariable("KELPIE_CHAT_URL");
     private readonly string? snapKey = SubQ.SnapKey;
+    private readonly string? jevKey = Environment.GetEnvironmentVariable("TYPESAFE_API_KEY");
+    public bool CanUseJev => !string.IsNullOrWhiteSpace(jevKey);
     public bool CanUseSnap => !string.IsNullOrWhiteSpace(snapKey);
     public bool CanUseExternal => !string.IsNullOrWhiteSpace(RemoteName) && !string.IsNullOrWhiteSpace(key)
         && Uri.TryCreate(url, UriKind.Absolute, out var endpoint) && endpoint.Scheme == "https";
@@ -27,8 +29,19 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
     public bool Allows(SandboxScope scope) => Enum.IsDefined(scope) &&
         (scope != SandboxScope.FullAccess || Environment.GetEnvironmentVariable("KELPIE_ALLOW_HOST") == "1");
 
-    public Conversation Open(string project, ApprovalMode mode, bool snap, SandboxScope scope = SandboxScope.Workspace)
+    public bool Supports(bool snap, string? decisionModel) => decisionModel switch
     {
+        null => !snap || CanUseSnap,
+        "jev" => !snap && CanUseJev,
+        "snap" => CanUseSnap,
+        _ => false
+    };
+
+    public Conversation Open(string project, ApprovalMode mode, bool snap, SandboxScope scope = SandboxScope.Workspace, string? decisionModel = null)
+    {
+        if (!Supports(snap, decisionModel)) throw new ArgumentException("Decision model unavailable or conflicting.");
+        IDecisionModel? advisor = decisionModel == "jev" ? new Jev(client, jevKey!) :
+            snap || decisionModel == "snap" ? new Snap(client, snapKey!) : null;
         if (!Allows(scope)) throw new ArgumentException("Sandbox scope not enabled by host.");
         var sandbox = new Sandbox(scope, Environment.GetEnvironmentVariable("KELPIE_WORKSPACE"),
             allowHostAccess: scope == SandboxScope.FullAccess);
@@ -50,6 +63,6 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
         }
         var skills = Bindings.Load(grants, client);
         return new Conversation(project, new ModelCatalog(catalog.Installed != null ? "local" : "savant", Models()), grants, mode,
-            snap && CanUseSnap ? new Snap(client, snapKey!) : null, skills, sandbox);
+            advisor, skills, sandbox);
     }
 }

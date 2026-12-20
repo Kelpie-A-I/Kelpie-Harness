@@ -101,6 +101,9 @@ internal static class Integration
         var snap = new Snap(http, "fixture");
         check(await snap.Suggest(Decision.Goal, "test", ["pending", "complete"], token) == "complete",
             "Snap maps typed choice responses to allowed options");
+        var jev = new Jev(http, "jev-fixture");
+        check(await jev.Suggest(Decision.Model, "test", ["a", "b"], token) == "b",
+            "Jev uses its own endpoint, model and bearer credential");
         var mcp = new Mcp(http, new Uri("https://fixture.invalid/mcp"));
         var scope = new Workspace(new Dictionary<string, ReadGrant>
             { ["docs"] = mcp.Bind("lookup", new { folder = "docs" }, true) }, ApprovalMode.FullAccess);
@@ -331,6 +334,9 @@ internal static class Integration
                     """,
                 "/api/chat" when json.RootElement.GetProperty("messages")[0].GetProperty("images")[0]
                     .GetString() == "iVBORw==" => """{"message":{"content":"ok"},"done":true}""",
+                "/v1/systemone" when request.RequestUri.Host == "api.typesafe.ai" &&
+                    request.Headers.Authorization?.Parameter == "jev-fixture" && body.Contains("jev-latest") =>
+                    """{"answers":{"selection":{"type":"choice","choice":"option_1","confidence":0.97}}}""",
                 "/v1/systemone" when body.Contains("block_1") && body.Contains("find evidence") &&
                     body.Contains("retain this evidence") && body.Contains("obsolete") && body.Contains("noul") =>
                     """{"answers":{"block_0":{"noul":0.01},"block_1":{"noul":0.99}}}""",

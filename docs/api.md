@@ -189,3 +189,12 @@ When no usable scores arrive within ten seconds the usual indexed preview
 is used. An objective over 16,000 code units also uses the preview.
 The selector runs at request start when the configured turn window is exceeded.
 Disabling extraction retains the original turn-count decision.
+
+### Decision providers
+
+Pass `"decisionModel":"jev"` or `"decisionModel":"snap"` when opening a session
+or starting a goal. Set `TYPESAFE_API_KEY` for TypeSafe Jev and
+`SUBQ_SNAP_API_KEY` for SubQ Snap. The models endpoint reports availability
+as `jev` and `snap`. The legacy `"snap":true` remains supported. Conflicting
+selections and unavailable providers are rejected. Omitting both fields keeps
+decisions local to the harness. Provider keys are never interchangeable.

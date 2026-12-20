@@ -3,8 +3,24 @@ using System.Text.Json;
 
 namespace Kelpie.Providers;
 
-public sealed class Snap(HttpClient client, string apiKey, double threshold = 0.8) : IDecisionModel, IContextSelector
+public sealed class Snap(HttpClient client, string apiKey, double threshold = 0.8)
+    : SystemOne(client, apiKey, threshold, SubQ.SnapModel, "https://api.subq.ai/v1/systemone");
+
+public sealed class Jev(HttpClient client, string apiKey, double threshold = 0.8)
+    : SystemOne(client, apiKey, threshold, "jev-latest", "https://api.typesafe.ai/v1/systemone");
+
+public abstract class SystemOne : IDecisionModel, IContextSelector
 {
+    private readonly HttpClient client;
+    private readonly string apiKey, model, endpoint;
+    private readonly double threshold;
+
+    private protected SystemOne(HttpClient client, string apiKey, double threshold, string model, string endpoint)
+    {
+        if (!(threshold is >= 0.5 and <= 1)) throw new ArgumentOutOfRangeException(nameof(threshold));
+        (this.client, this.apiKey, this.threshold, this.model, this.endpoint) = (client, apiKey, threshold, model, endpoint);
+    }
+
     public async Task<bool?[]> SelectAsync(string objective, IReadOnlyList<ContextBlock> blocks, CancellationToken token)
     {
         if (blocks.Count is < 1 or > 256) throw new ArgumentOutOfRangeException(nameof(blocks));
@@ -47,11 +63,11 @@ public sealed class Snap(HttpClient client, string apiKey, double threshold = 0.
 
     private async Task<JsonElement> SendAsync(object state, object questions, CancellationToken token)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.subq.ai/v1/systemone")
+        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
             Content = JsonContent.Create(new
             {
-                model = SubQ.SnapModel, state, questions
+                model, state, questions
             })
         };
         request.Headers.Authorization = new("Bearer", apiKey);
