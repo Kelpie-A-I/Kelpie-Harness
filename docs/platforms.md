@@ -1,91 +1,62 @@
 # Platform setup
 
 The backend runs on .NET 10. HTTP sessions, decisions, provider adapters and
-the agent loop can run without local execution tools. Choose a worker before
-using workspace files, confined Bash or C# Code Mode.
+the agent loop can run without local execution tools.
 
-| Host | Default isolated worker | Explicit FullAccess Bash | Managed local model |
+| Host | Workspace files | Confined Bash and C# Code Mode | Explicit FullAccess Bash |
 | --- | --- | --- | --- |
-| Linux | bubblewrap and util-linux with user namespaces | /bin/bash | x64 and Arm64 |
-| Windows | Docker Desktop in Linux container mode | Git for Windows in Program Files | x64 and Arm64 |
-| macOS | Docker Desktop in Linux container mode | /bin/bash | Apple silicon |
+| Linux | bubblewrap | bubblewrap and util-linux | /bin/bash |
+| macOS | sandbox-exec | sandbox-exec | /bin/bash |
+| Windows | Windows file broker | WSL 2 with bubblewrap and util-linux | Git for Windows in Program Files |
 
-Other .NET hosts require a compatible Docker CLI and local Linux container
-engine for isolated execution. For unlisted CPU targets, run a compatible
-inference service on loopback as described in the README. The platform table
-describes implementation targets. Test on the destination machine before deployment.
+Isolated operations fail if the required backend is unavailable. The harness
+never switches an isolated operation to a host shell. Remove
+`KELPIE_RUNNER=docker` and `KELPIE_CONTAINER_USER` from older configurations.
+Linux and macOS select their sandbox automatically. Windows selects the file
+broker automatically and requires an explicit WSL distribution for confined
+processes.
 
-## Docker setup
+## Linux
 
-Use a trusted local Docker context with access to the published ScriptWorker
-directory, the system temporary directory and the dedicated project directory.
-Use real absolute paths without links. On macOS use /private/var instead of
-/var for temporary workspaces. On Windows use a local drive shared with Docker.
-Use forward slashes in tool requests. Avoid commas and quotes in mount sources.
+Install bubblewrap, util-linux, GNU coreutils and Bash. The host must allow
+bubblewrap to create user namespaces. Code Mode uses prlimit for process
+limits. Run `dotnet run -c Release --project Checks` to test the setup.
 
-Pull the pinned multi-platform runtime image once from the host.
+## macOS
 
-```sh
-docker pull mcr.microsoft.com/dotnet/runtime@sha256:3060a8127b75c80630db14cd7387cab7edab7dd8f51468baf37e03f7aceda7f8
-```
+The harness uses the system sandbox-exec utility with separate policies for
+workspace tools and C# scripts. The script has access to the runtime and
+worker directories and uses the tool broker for workspace operations. Apple
+has deprecated sandbox-exec. Use a macOS installation that still provides it.
+Run `dotnet run -c Release --project Checks -- --native` to test the setup.
 
-Set `KELPIE_RUNNER=docker` to select Docker on Linux. Set
-`KELPIE_CONTAINER_USER` to a container UID:GID matching the shared files
-when needed. Account for user namespace mappings. The default is the image
-user. Use a dedicated workspace with no sensitive data or host sockets.
+## Windows
 
-Each call gets a fresh Linux container. The worker has no external network,
-a read-only container filesystem, temporary scratch space, dropped capabilities
-and no Docker socket. Only file and shell tools mount the workspace. The C#
-worker communicates with the harness through standard streams. Docker receives
-memory and process limits. Their enforcement depends on engine cgroup support.
-The host waits up to 30 seconds for container creation before starting the
-execution deadline. Cleanup can take additional time. A missing runtime or
-image causes isolated calls to fail. The worker never pulls an image on demand.
+The file broker supports read, write, edit, ls, grep and find on local NTFS
+paths. It rejects reparse points, alternate streams and multiply linked files.
+Text reads are limited to 8 MiB. Search uses non-backtracking .NET regular
+expressions.
 
-Run `dotnet run -c Release --project Checks` to exercise the complete setup.
-Windows symlink checks require permission to create symbolic links. Only the
-explicitly authorized FullAccess Bash tool executes a host shell.
+For confined Bash and Code Mode, set `KELPIE_RUNNER=wsl` and set
+`KELPIE_WSL_DISTRO` to the exact name of a trusted WSL 2 distribution.
+Install bubblewrap, GNU coreutils, util-linux and Bash in that distribution.
+Install the .NET 10 runtime in `/usr/share/dotnet`. Use standard `/mnt`
+drive mappings, a non-root user and dedicated local workspace paths. Disable
+WSL interop and keep secrets outside shared folders.
 
-For an SDK-only smoke test, use `dotnet run -c Release --project Checks -- --portable`.
-This runs the core and integration fixtures without launching sandbox workers.
-The platform workflow runs this subset on Windows, macOS and Linux. Its Linux
-job also runs the complete suite in Docker. Desktop Docker integration still
-requires a full run on each target host.
+Confined Bash and Code Mode run inside separate bubblewrap namespaces.
+The C# worker sees the .NET runtime and worker binaries and uses the broker
+for files. FullAccess Bash requires explicit authorization and uses Git Bash.
 
-## Native execution
+Run `dotnet run -c Release --project Checks -- --native` with both WSL
+variables set to verify the actual distribution. The Windows workflow
+covers the file broker and WSL argument construction. It does not start WSL.
 
-Set `KELPIE_RUNNER=native` to opt in, then run
-`dotnet run --project Checks -c Release -- --native` on the host.
+## Portable checks and local inference
 
-* Linux uses bubblewrap and prlimit.
-* macOS uses the system sandbox-exec utility with separate profiles for
-  workspace operations and C# scripts. The script profile receives runtime
-  and worker paths only. The utility is deprecated and may be missing on
-  future OS releases. This profile permits file metadata queries and
-  runtime directory reads and does not provide container resource quotas.
-* Windows uses a managed broker with Windows file handles for read, write,
-  edit, ls, grep and find. Use a local drive with ordinary NTFS paths.
-  Reparse points, alternate streams and multiply linked files are rejected.
-  Text reads are limited to 8 MiB. Search uses non-backtracking .NET
-  regular expressions. Confined Bash and Code Mode still require Docker.
+Run `dotnet run -c Release --project Checks -- --portable` for core and
+integration fixtures that do not launch sandbox workers.
 
-Docker remains the default on macOS and Windows. A failed native call
-does not switch to an unrestricted process. The platform workflow tests
-native desktop operations and runs the full suite in Linux containers.
-
-### Windows without Docker
-
-Use `KELPIE_RUNNER=wsl` and set `KELPIE_WSL_DISTRO` to the exact name
-of a trusted WSL 2 distribution. Provision bubblewrap, GNU coreutils,
-util-linux, Bash and the .NET 10 runtime in /usr/share/dotnet. Use the
-standard /mnt drive mappings, a non-root user and dedicated local drive
-paths. Disable WSL interop and keep secrets outside shared folders.
-
-This mode uses the Windows file broker and runs confined Bash and Code Mode
-inside separate bubblewrap namespaces in WSL. Host credentials are excluded.
-The script worker sees the .NET runtime and worker binaries without a workspace
-mount. FullAccess still requires explicit authorization and uses Git Bash.
-Missing WSL dependencies fail closed. Run `dotnet run -c Release --project
-Checks -- --native` with both variables set to verify the actual distribution.
-Portable CI checks argument construction only on Windows.
+Managed local model installation targets Linux and Windows x64 and Arm64
+and Apple silicon. On other targets use a compatible inference service
+on loopback.

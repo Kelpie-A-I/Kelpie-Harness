@@ -92,7 +92,7 @@ public sealed class Sandbox
             _ => throw new IOException()
         };
         bool confined = Scope != SandboxScope.FullAccess || name != "bash";
-        using var container = confined && ContainerRunner.Enabled ? new ContainerRunner() : null;
+        if (confined) ExecutionRunner.RequireProcessIsolation();
         if (!confined && OperatingSystem.IsWindows())
             command[0] = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe");
         var start = new ProcessStartInfo(confined ? "/usr/bin/bwrap" : command[0])
@@ -100,21 +100,13 @@ public sealed class Sandbox
             RedirectStandardInput = true, RedirectStandardOutput = true,
             RedirectStandardError = true, UseShellExecute = false, WorkingDirectory = Root!
         };
-        if (container == null)
-        {
-            start.Environment.Clear();
-            if (OperatingSystem.IsWindows()) start.Environment["SystemRoot"] = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-            start.Environment["PATH"] = "/usr/bin:/bin";
-            start.Environment["LANG"] = "C.UTF-8";
-            start.Environment["HOME"] = "/tmp";
-        }
+        start.Environment.Clear();
+        if (OperatingSystem.IsWindows()) start.Environment["SystemRoot"] = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        start.Environment["PATH"] = "/usr/bin:/bin";
+        start.Environment["LANG"] = "C.UTF-8";
+        start.Environment["HOME"] = "/tmp";
         void Add(params string[] args) { foreach (var arg in args) start.ArgumentList.Add(arg); }
-        if (container != null)
-        {
-            if (name == "edit") command[0] = "dotnet";
-            await container.ConfigureAsync(start, token, Root, Changes(name) && Scope != SandboxScope.ReadOnly, timeout, command);
-        }
-        else if (confined && WslRunner.Enabled)
+        if (confined && WslRunner.Enabled)
             WslRunner.Configure(start, Root, timeout, command);
         else if (confined && MacRunner.Enabled)
             MacRunner.Configure(start, Root, Changes(name) && Scope != SandboxScope.ReadOnly, command);

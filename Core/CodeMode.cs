@@ -64,8 +64,9 @@ internal sealed class CodeMode
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
         CancellationToken token)
     {
-        if (!WslRunner.Enabled && !MacRunner.Enabled && !ContainerRunner.Enabled && (!File.Exists("/usr/bin/bwrap") || !File.Exists("/usr/bin/prlimit")))
-            return new(call.Id, false, "A Linux sandbox with bubblewrap and prlimit is required.");
+        ExecutionRunner.RequireProcessIsolation();
+        if (OperatingSystem.IsLinux() && !File.Exists("/usr/bin/prlimit"))
+            return new(call.Id, false, "Code Mode requires prlimit on Linux.");
         string source = call.Resource;
         int timeout = 60000, limit = 40000;
         if (source.StartsWith("// @options:", StringComparison.Ordinal))
@@ -106,11 +107,8 @@ internal sealed class CodeMode
                 "--", "/dotnet/dotnet", "/worker/ScriptWorker.dll"
             }
         };
-        using var container = ContainerRunner.Enabled ? new ContainerRunner() : null;
         if (WslRunner.Enabled) WslRunner.Configure(start, null, (timeout + 999) / 1000);
         else if (MacRunner.Enabled) MacRunner.Configure(start, null, false, "/dotnet/dotnet", "/worker/ScriptWorker.dll");
-        else if (container != null)
-            await container.ConfigureAsync(start, token, null, false, (timeout + 999) / 1000, "dotnet", "/worker/ScriptWorker.dll");
         else
         {
             start.Environment.Clear();

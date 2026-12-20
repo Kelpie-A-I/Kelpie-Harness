@@ -4,8 +4,6 @@ internal static class Native
 {
     public static async Task Run(Action<bool, string> check)
     {
-        if (Environment.GetEnvironmentVariable("KELPIE_RUNNER") is not ("native" or "wsl"))
-            throw new InvalidOperationException("Native runner required.");
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var folder = Directory.CreateTempSubdirectory("kelpie-native-").FullName;
         if (OperatingSystem.IsMacOS() && folder.StartsWith("/var/", StringComparison.Ordinal)) folder = "/private" + folder;
@@ -26,6 +24,9 @@ internal static class Native
                 check(!(await Call("read", ".ENV")).Success && !(await Call("read", "test:stream")).Success &&
                     !(await Call("write", """{"path":"..\\outside","content":"bad"}""")).Success, "Windows blocks protected names, streams and traversal");
                 check((await Call("grep", """{"pattern":"updated"}""")).Text.Contains("test:1:updated"), "Windows native search");
+                check(!(await Call("bash", "echo confined")).Success &&
+                    !(await Call("codemode", "return 42;")).Success,
+                    "Windows rejects confined Bash and Code Mode without WSL");
                 return;
             }
             var shell = await Call("bash", "cat ../outside; cat .env; echo changed > ../outside; echo confined");
