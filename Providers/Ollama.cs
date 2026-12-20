@@ -11,9 +11,9 @@ public sealed class Ollama(HttpClient client, string model, Uri? endpoint = null
         Instructions instructions => new { role = "system", content = instructions.Text },
         User { Images: { } images } user => new
         {
-            role = "user", content = user.Text, images = images.Select(url => url[(url.IndexOf(',') + 1)..])
+            role = "user", content = user.PromptText, images = images.Select(url => url[(url.IndexOf(',') + 1)..])
         },
-        User user => new { role = "user", content = user.Text },
+        User user => new { role = "user", content = user.PromptText },
         Assistant { Calls.Count: > 0 } answer => new
         {
             role = "assistant", content = answer.Text,

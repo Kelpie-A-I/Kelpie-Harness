@@ -285,10 +285,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             bool compact = (options.ExtractContext || options.SummarizeOverflow) && !options.EvaluationOnly;
             var context = compact ? history : await Turn.ContextAsync(history, options, advisor, token);
             var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, advisor, profile, token);
-            if (options.RetainSubagents && options.MaxSubagents > 0 && Retained() is { } saved)
-                guidance = guidance with { Text = guidance.Text +
-                    "\nSaved agents available for read-only resume: " +
-                    System.Text.Json.JsonSerializer.Serialize(saved.Where(x => x.WorktreeId == null).Select(x => new { x.Id, x.Role, x.Model })) };
+            var agents = options.RetainSubagents && options.MaxSubagents > 0
+                ? Retained()?.Where(x => x.WorktreeId == null).Select(x => new { x.Id, x.Role, x.Model }).ToArray()
+                : null;
             await EmitAsync(new("mode", options.Mode.ToString()));
             if (!cacheIds.TryGetValue(name, out var cacheId))
                 cacheIds[name] = cacheId = Guid.NewGuid().ToString("N");
@@ -335,9 +334,19 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 List<ReadCall> calls = [];
                 await EmitAsync(new("message_start", Message: new Assistant("", [])));
                 var todos = workspace.Todos.Snapshot;
-                var instructions = todos.Count == 0 ? guidance : guidance with
-                    { Text = guidance.Text + "\nSession tasks: " + System.Text.Json.JsonSerializer.Serialize(todos) };
-                IReadOnlyList<Message> requestContext = [instructions, .. context, .. pending];
+                Message[] requestContext = [guidance, .. context, .. pending];
+                // Hints are transient, untrusted data. Keep permissions and skill instructions
+                // in the system prefix and never write hints back into canonical history.
+                if (guidance.SuggestedRoute != null || todos.Count != 0 || agents is { Length: > 0 })
+                {
+                    Dictionary<string, object> hints = [];
+                    if (guidance.SuggestedRoute is string route) hints["suggestedRoute"] = route;
+                    if (todos.Count > 0) hints["sessionTasks"] = todos;
+                    if (agents is { Length: > 0 }) hints["savedAgents"] = agents;
+                    int index = Array.FindLastIndex(requestContext, m => m is User);
+                    if (index >= 0 && requestContext[index] is User user)
+                        requestContext[index] = user with { TurnData = System.Text.Json.JsonSerializer.Serialize(hints) };
+                }
                 await foreach (var item in StreamWithRecovery(profile.Provider, requestContext, prompt, token))
                 {
                     token.ThrowIfCancellationRequested();

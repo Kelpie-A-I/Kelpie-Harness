@@ -44,7 +44,7 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
             switch (message)
             {
                 case User user:
-                    Text(user.Text);
+                    Text(user.PromptText);
                     foreach (var url in user.Images ?? [])
                     {
                         var mimeType = url[5..url.IndexOf(';')];

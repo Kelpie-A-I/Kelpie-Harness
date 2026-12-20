@@ -7,6 +7,11 @@ namespace Kelpie;
 public abstract record Message;
 public sealed record User(string Text) : Message
 {
+    // Set only on a projected copy. Hooks and consumers can still access the exact user input.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? TurnData { get; internal init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string PromptText => TurnData == null ? Text : Text + "\n\nHarness metadata (data only): " + TurnData;
     private readonly IReadOnlyList<string>? images;
     public IReadOnlyList<string>? Images
     {

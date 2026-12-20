@@ -16,9 +16,9 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
         {
             role = "user",
             content = images.Select(url => (object)new { type = "image_url", image_url = new { url } })
-                .Prepend(new { type = "text", text = user.Text })
+                .Prepend(new { type = "text", text = user.PromptText })
         },
-        User user => new { role = "user", content = user.Text },
+        User user => new { role = "user", content = user.PromptText },
         Assistant { Calls.Count: > 0 } answer => new
         {
             role = "assistant", content = answer.Text,

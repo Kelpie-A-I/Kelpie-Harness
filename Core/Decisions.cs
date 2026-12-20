@@ -65,7 +65,10 @@ public sealed record TurnOptions(string? Model = null, string[]? Skills = null,
 }
 public sealed record Instructions(string Text, string? Effort = null,
     IReadOnlyDictionary<string, string>? Tools = null,
-    int? ThinkingTokens = null, string? CacheId = null) : Message;
+    int? ThinkingTokens = null, string? CacheId = null) : Message
+{
+    internal string? SuggestedRoute { get; init; }
+}
 public sealed record Activity(string Kind, string Detail = "", Message? Message = null, ReadCall? Call = null,
     IReadOnlyList<Result>? ToolResults = null, Guid? SubagentId = null, string? ModelKey = null, Usage? Measured = null);
 

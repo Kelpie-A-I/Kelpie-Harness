@@ -16,7 +16,7 @@ public sealed class Responses(HttpClient client, Uri endpoint, string model,
             switch (message)
             {
                 case User user:
-                    List<object> parts = [new { type = "input_text", text = user.Text }];
+                    List<object> parts = [new { type = "input_text", text = user.PromptText }];
                     foreach (var url in user.Images ?? []) parts.Add(new { type = "input_image", image_url = url });
                     input.Add(new { role = "user", content = parts });
                     break;

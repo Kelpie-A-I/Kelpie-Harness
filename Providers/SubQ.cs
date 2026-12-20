@@ -12,5 +12,5 @@ public static class SubQ
         Environment.GetEnvironmentVariable(variable) ?? Environment.GetEnvironmentVariable("SUBQ_API_KEY");
 
     public static ModelProfile Profile(HttpClient client, string key, bool automatic = false)
-        => new(new Chat(client, ChatEndpoint, Savant, key), automatic, true, ["low", "high", "max"]);
+        => new(new Chat(client, ChatEndpoint, Savant, key, useCacheId: true), automatic, true, ["low", "high", "max"]);
 }
