@@ -34,6 +34,7 @@ internal static class Workflows
     public static async Task Recovery(Action<bool,string> check)
     {
         string path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        if (OperatingSystem.IsMacOS() && path.StartsWith("/var/", StringComparison.Ordinal)) path = "/private" + path;
         try
         {
             var provider = new Stub([new Usage(100, 50, 20), new Request(new("add", "todo", """{"action":"add","id":"1","text":"Confirm"}"""))],

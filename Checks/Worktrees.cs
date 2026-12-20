@@ -6,6 +6,7 @@ internal static class Worktrees
     public static async Task Run(Action<bool, string> check, CancellationToken token)
     {
         string root = Directory.CreateTempSubdirectory("kelpie-trees-").FullName;
+        if (OperatingSystem.IsMacOS() && root.StartsWith("/var/", StringComparison.Ordinal)) root = "/private" + root;
         try
         {
             var source = Directory.CreateDirectory(Path.Combine(root, "repo")).FullName;
