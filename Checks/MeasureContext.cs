@@ -8,7 +8,7 @@ internal static class MeasureContext
     private const int Rounds = 3;
     private const int OperationsPerRound = 12;
     private const int RecallMaxTurns = 3;
-    private static readonly string[] ComparisonModes = ["full", "preview", "snap"];
+    private static readonly string[] ComparisonModes = ["full", "rolling", "snap"];
 
     internal static (int Chat, int Decision) RequestBudget(bool recall, bool summary, int providerMaxQuestions)
     {
@@ -16,7 +16,7 @@ internal static class MeasureContext
         if (!summary && batch < 1) throw new ArgumentOutOfRangeException(nameof(providerMaxQuestions));
         if (summary) return (Rounds * 2, 0); // At most one summary and one answer per round.
         int decisionRequestsPerRound = (OperationsPerRound + batch - 1) / batch;
-        return (Rounds * (recall ? RecallMaxTurns : ComparisonModes.Length), Rounds * decisionRequestsPerRound);
+        return (Rounds * (recall ? RecallMaxTurns : ComparisonModes.Length + 1), Rounds * decisionRequestsPerRound);
     }
 
     private sealed class RequestLimitException : InvalidOperationException
@@ -125,6 +125,7 @@ internal static class MeasureContext
                 history.Add(new Assistant("", [call]));
                 history.Add(new Result(call.Id, true, path + "\n" + string.Join("\n", lines) + "\nend " + path));
             }
+            history.Add(new Assistant("Collected the synthetic logs.", []));
             for (int n = 0; n < 3; n++)
             {
                 history.Add(new User("Progress?"));
@@ -168,8 +169,14 @@ internal static class MeasureContext
                 var task = recall ? prompt.Replace("No explanation or tools.", "Use recall to recover missing evidence in one parallel batch. No explanation.") : prompt;
                 try
                 {
-                    await session.RunAsync(task, new(ExtractContext:mode is "snap" or "preview", SummarizeOverflow:summary,
-                        ContextTokenBudget:4000, MaxTurns:recall ? RecallMaxTurns : 1, MaxCalls:16), token).ToArrayAsync(token);
+                    var options = new TurnOptions(ExtractContext: mode == "snap", SummarizeOverflow: mode is "rolling" or "summary",
+                        ContextTokenBudget: mode == "full" ? 32000 : 4000, MaxTurns: recall ? RecallMaxTurns : 1, MaxCalls: 16)
+                    {
+                        // Keep the experimental arms isolated. Production uses the
+                        // active LLM by default if advisor retention cannot fit.
+                        DecisionPolicy = mode == "snap" ? new(Context: new("decision", AllowGenerativeSummary: false)) : null
+                    };
+                    await session.RunAsync(task, options, token).ToArrayAsync(token);
                     // Optional context decisions may absorb transport failures and fall back.
                     if (meter.LimitReached) throw new RequestLimitException();
                 }

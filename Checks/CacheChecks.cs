@@ -58,9 +58,10 @@ internal sealed class CacheChecks : HttpMessageHandler, IDecisionModel
         var sliding = Fresh("a", "b");
         foreach (var text in new[] { "initial evidence", "second task", "third task", "fourth task" })
             await sliding.RunAsync(text, new("model", ContextTurns: 1)).ToArrayAsync();
-        check(Prefix(4) == Prefix(7) && data[7].GetProperty("messages")[1].GetProperty("content").GetString() == "initial evidence"
-            && data[7].GetProperty("messages")[2].GetProperty("role").GetString() == "user"
-            && sliding.History.Count == 8, "Sliding windows preserve the original text and stable tools without promoting historical data");
+        var latest = data[^1].GetProperty("messages");
+        check(Prefix(4) == Prefix(data.Count - 1) && latest[1].GetProperty("content").GetString() == "initial evidence" &&
+            latest.EnumerateArray().Any(m => m.GetProperty("content").GetString() == "second task") &&
+            sliding.History.Count == 8, "A nonshrinking checkpoint leaves the original text and stable tool prefix intact");
         check(new TokenPrice(1, 2, .1m, 1.25m).Estimate(new Usage(100, 10, 80) { CacheWriteTokens = 12 }) == .000051m,
             "Cache writes are billed separately from reads and regular input");
     }

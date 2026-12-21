@@ -226,7 +226,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         => LoopAsync(null, options, token);
 
     private async IAsyncEnumerable<ModelEvent> StreamWithRecovery(string name, ModelProfile profile, bool compacted,
-        IReadOnlyList<Message> input, string objective, bool protectedContext,
+        IReadOnlyList<Message> input, int requestLimit, Func<Instructions, int, Task<Message[]>> retry,
         [EnumeratorCancellation] CancellationToken token)
     {
         long previous = long.MaxValue;
@@ -235,15 +235,13 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         {
             token.ThrowIfCancellationRequested();
             var request = hooks?.PrepareRequest == null ? input : await hooks.PrepareRequest(input, token);
-            if (attempt > 0)
-            {
-                var size = Compaction.Estimate(request);
-                if (size >= previous) throw new ContextOverflowException("No smaller safe request available.");
-                await EmitAsync(new("context_retry", size.ToString()));
-            }
-            var observation = cache.Begin(name, profile.Cache, request, attempt > 0, compacted);
+            var size = Compaction.Estimate(request);
+            if (size > requestLimit || attempt > 0 && size >= previous)
+                throw new ContextOverflowException(ContextOverflowException.CannotFit);
+            if (attempt > 0) await EmitAsync(new("context_retry", size.ToString()));
+            var observation = cache.Begin(name, profile.Cache, request, attempt > 0, compacted || attempt > 0);
             Usage? measured = null;
-            bool completed = false;
+            bool completed = false, retryContext = false;
             try
             {
                 bool started = false;
@@ -273,11 +271,11 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                         attempt--;
                         break;
                     }
-                    catch (ContextOverflowException) when (!protectedContext && attempt == 0 &&
-                        !started && !token.IsCancellationRequested)
+                    catch (ContextOverflowException) when (!token.IsCancellationRequested)
                     {
-                        previous = Compaction.Estimate(request);
-                        input = ContextWindow.Reduce(input, objective);
+                        if (started || attempt != 0) throw new ContextOverflowException(ContextOverflowException.CannotFit);
+                        previous = size;
+                        retryContext = true;
                         break;
                     }
                     if (!more) { completed = true; yield break; }
@@ -287,6 +285,13 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 }
             }
             finally { cache.Finish(observation, measured, completed); }
+            if (retryContext)
+            {
+                // Close the rejected stream before using the same provider to
+                // write a checkpoint, including providers with a single worker.
+                int tighter = (int)Math.Min(requestLimit, size - Math.Max(64, size / 8));
+                input = await retry((Instructions)input[0], tighter);
+            }
         }
     }
 
@@ -305,15 +310,12 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         var metered = MeteredAdvisor.Wrap(advisor, ledger, policy, EmitAsync);
         options = options with { Ledger = ledger, Engine = engine, Metered = metered, DecisionPolicy = policy,
             SharedBatchAllowedByHost = mayShare };
-        if (policy.Context is { } strategy)
-            options = options with { ExtractContext = strategy.Strategy != "generative",
-                SummarizeOverflow = strategy.Strategy == "generative" || strategy.Strategy == "hybrid" && strategy.AllowGenerativeSummary };
         if (!policy.Scripts.Enabled && options.CodeMode == CodeExposure.Only)
             throw new ArgumentException("Code-only execution is disabled by policy.");
         if (!policy.Scripts.Enabled && options.CodeMode != CodeExposure.Off)
             options = options with { CodeMode = CodeExposure.Off };
         User? next = input == null ? null : new(input) { Images = options.Images };
-        if (options.MaxSubagents is < 0 or > 8 || options.ReserveTokens < 0 || options.ContextTokenBudget < 256 ||
+        if (options.ContextTurns is < 1 || options.MaxSubagents is < 0 or > 8 || options.ReserveTokens < 0 || options.ContextTokenBudget < 256 ||
             options.ReserveTokens > options.ContextTokenBudget - 256 ||
             options.KeepRecentTokens is < 1 || options.KeepRecentTokens >= options.ContextTokenBudget - options.ReserveTokens || !Enum.IsDefined(options.Mode) || !Enum.IsDefined(options.CodeMode) ||
             options.MaxCalls is < 1 or > 1024 || options.MaxTurns is < 1 or > 1024)
@@ -361,6 +363,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 throw new InvalidOperationException("Continuation requires completed tool results.");
             var prompt = input ?? history.OfType<User>().Last().Text;
             await EmitAsync(new("agent_start"));
+            if (next != null && Compaction.Estimate([next]) > options.ContextTokenBudget - options.ReserveTokens)
+                throw new ContextOverflowException(ContextOverflowException.CannotFit);
             var (name, profile) = await models.SelectAsync(options.Model, prompt + (options.Model == null && advisor != null ? models.Advice(cache) : ""), metered, token);
             if (profile.SupportsImages == false && (options.Images is { Length: > 0 } ||
                 history.OfType<User>().Any(x => x.Images is { Count: > 0 })))
@@ -382,8 +386,16 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             if (budget != null) profile = profile with { Provider = budget.Track(profile.Provider) };
             options = options with { Model = name };
             await EmitAsync(new("model", name));
-            bool compact = (options.ExtractContext || options.SummarizeOverflow) && !options.EvaluationOnly;
-            var context = compact ? history : await Turn.ContextAsync(history, options, metered, token, cache.Advice(name, profile.Cache.Rates));
+            if (!options.EvaluationOnly && policy.Context?.Strategy is not ("local" or "generative") &&
+                (!options.SummarizeOverflow || options.ExtractContext) &&
+                options.ContextTurns is int recent && history.OfType<User>().Skip(1).Any() &&
+                await metered.Suggest(Decision.Context, $"Retain up to {recent} recent turns. " + cache.Advice(name, profile.Cache.Rates),
+                    ["keep", "compact"], token) == "compact")
+                options = options with { ContextTurns = Math.Max(1, recent / 2) };
+            int requestLimit = options.ContextTokenBudget - options.ReserveTokens;
+            if (next != null && Compaction.Estimate([next]) > requestLimit)
+                throw new ContextOverflowException(ContextOverflowException.CannotFit);
+            var selector = !options.EvaluationOnly && advisor is IContextSelector ? metered as IContextSelector : null;
             var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, metered, profile, token);
             var agents = options.RetainSubagents && options.MaxSubagents > 0
                 ? Retained()?.Where(x => x.WorktreeId == null).Select(x => new { x.Id, x.Role, x.Model }).ToArray()
@@ -398,7 +410,6 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 var withRecall = new Dictionary<string, string>(guidance.Tools)
                     { ["recall"] = OutputDigest.Help };
                 guidance = guidance with { Tools = withRecall };
-                if (!compact && !ReferenceEquals(context, history)) await EmitAsync(new("context_compacted", history.Length.ToString()));
             }
             var ids = new HashSet<string>();
 
@@ -419,24 +430,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     if (SteeringMode == QueueMode.OneAtATime) break;
                 }
 
-                if (compact)
-                {
-                    prompt = pending.OfType<User>().LastOrDefault()?.Text ?? prompt;
-                    var overhead = Compaction.Estimate(pending) + Compaction.Estimate([guidance]);
-                    var available = (int)Math.Max(256L, options.ContextTokenBudget - options.ReserveTokens - overhead);
-                    var contextOptions = options with
-                    {
-                        ContextTokenBudget = available,
-                        ContextCacheVersion = workspace.DecisionCacheVersion == null ? "" : workspace.DecisionCacheVersion()
-                    };
-                    context = await compaction.ProjectAsync(history, prompt, contextOptions,
-                        advisor is IContextSelector && policy.Context?.Strategy != "local" ? metered as IContextSelector : null,
-                        profile.Provider, u => EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(u), ModelKey: name, Measured: u)), token);
-                    if (!ReferenceEquals(context, history))
-                        await EmitAsync(new("context_compacted", history.Length.ToString()));
-                }
-                if (compact && policy.Context != null && Compaction.Estimate(context) + Compaction.Estimate(pending) + Compaction.Estimate([guidance]) > options.ContextTokenBudget - options.ReserveTokens)
-                    throw new ContextOverflowException("Protected evidence exceeds the context budget.");
+                prompt = pending.OfType<User>().LastOrDefault()?.Text ?? prompt;
+                if (Compaction.Estimate([guidance, .. pending]) > requestLimit)
+                    throw new ContextOverflowException(ContextOverflowException.CannotFit);
                 var text = new StringBuilder();
                 List<ReadCall> calls = [];
                 await EmitAsync(new("message_start", Message: new Assistant("", [])));
@@ -450,7 +446,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                         workspace, skills, history, canForce && guidance.ThinkingTokens == null,
                         canReplay && hooks?.PrepareRequest == null && guidance.ThinkingTokens == null,
                         options.MaxCalls - ids.Count, profile.Cache.Rates, cache.Metrics().GetValueOrDefault(name)?.Rate ?? 0,
-                        (int)Math.Min(int.MaxValue, Compaction.Estimate(context) + Compaction.Estimate(pending) + Compaction.Estimate([guidance])), token);
+                        (int)Math.Min(int.MaxValue, Compaction.Estimate(history) + Compaction.Estimate(pending) + Compaction.Estimate([guidance])), token);
                     await EmitAsync(new("tool_routed", route.Mode.ToString()));
                     if (route.Call is { } direct)
                     {
@@ -462,24 +458,59 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     if (route.Mode is RoutingMode.Forced or RoutingMode.None)
                         turnGuide = guidance with { ToolChoice = route.Tool };
                 }
-                Message[] requestContext = [turnGuide, .. context, .. pending];
-                // Hints are transient, untrusted data. Keep permissions and skill instructions
-                // in the system prefix and never write hints back into canonical history.
-                if (turnGuide.SuggestedRoute != null || todos.Count != 0 || agents is { Length: > 0 })
+                Message[] BuildRequest(Instructions guide, Message[] projected)
                 {
+                    Message[] request = [guide, .. projected, .. pending];
+                    // Transient hints do not enter canonical history or summary input.
+                    if (guide.SuggestedRoute == null && todos.Count == 0 && agents is not { Length: > 0 }) return request;
                     Dictionary<string, object> hints = [];
-                    if (turnGuide.SuggestedRoute is string route) hints["suggestedRoute"] = route;
+                    if (guide.SuggestedRoute is string route) hints["suggestedRoute"] = route;
                     if (todos.Count > 0) hints["sessionTasks"] = todos;
                     if (agents is { Length: > 0 }) hints["savedAgents"] = agents;
-                    int index = Array.FindLastIndex(requestContext, m => m is User);
-                    if (index >= 0 && requestContext[index] is User user)
-                        requestContext[index] = user with { TurnData = System.Text.Json.JsonSerializer.Serialize(hints) };
+                    int index = Array.FindLastIndex(request, m => m is User);
+                    if (index >= 0 && request[index] is User user)
+                        request[index] = user with { TurnData = System.Text.Json.JsonSerializer.Serialize(hints) };
+                    return request;
                 }
+
+                bool usedCompaction = false;
+                async Task<Message[]> ProjectRequest(Instructions guide, int limit)
+                {
+                    // Account for the actual instruction/current-turn envelope, including
+                    // transient metadata where present. Never shrink pending input.
+                    var overhead = Compaction.Estimate(BuildRequest(guide, []));
+                    if (!pending.Any(m => m is User) && history.Any(m => m is User) &&
+                        (guide.SuggestedRoute != null || todos.Count > 0 || agents is { Length: > 0 }))
+                    {
+                        // On a tool callback the last user may live in projected history.
+                        // Reserve the metadata it would carry without counting its text twice.
+                        var envelope = new User("");
+                        overhead = Compaction.Estimate(BuildRequest(guide, [envelope])) - Compaction.Estimate([envelope]);
+                    }
+                    if (overhead > limit) throw new ContextOverflowException(ContextOverflowException.CannotFit);
+                    var contextOptions = options with
+                    {
+                        ContextTokenBudget = (int)(limit - overhead),
+                        SummaryTokenBudget = limit,
+                        ContextCacheVersion = selector == null || workspace.DecisionCacheVersion == null
+                            ? "" : workspace.DecisionCacheVersion()
+                    };
+                    var projected = await compaction.ProjectAsync(history, prompt, contextOptions, selector, profile.Provider,
+                        u => EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(u), ModelKey: name, Measured: u)), token);
+                    var request = BuildRequest(guide, projected);
+                    if (Compaction.Estimate(request) > limit)
+                        throw new ContextOverflowException(ContextOverflowException.CannotFit);
+                    usedCompaction = !ReferenceEquals(projected, history);
+                    if (usedCompaction)
+                        await EmitAsync(new("context_compacted", history.Length.ToString()));
+                    return request;
+                }
+
                 if (calls.Count == 0)
                 {
-                    // An explicit strategy already selected safe reductions; do not truncate protected evidence to retry.
-                    await foreach (var item in StreamWithRecovery(name, profile, !ReferenceEquals(context, history),
-                        requestContext, prompt, protectedContext: policy.Context != null, token))
+                    var requestContext = await ProjectRequest(turnGuide, requestLimit);
+                    await foreach (var item in StreamWithRecovery(name, profile, usedCompaction,
+                        requestContext, requestLimit, ProjectRequest, token))
                     {
                         token.ThrowIfCancellationRequested();
                         switch (item)
@@ -529,7 +560,6 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 }
                 token.ThrowIfCancellationRequested();
                 Volatile.Write(ref history, (Message[])[.. history, .. pending]);
-                context = [.. context, .. pending];
                 pending.Clear();
                 TurnCommitted?.Invoke(Snapshot());
                 var decision = hooks?.FinishTurn == null ? TurnDecision.Default :

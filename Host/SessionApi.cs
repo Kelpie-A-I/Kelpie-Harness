@@ -142,6 +142,8 @@ internal static class SessionApi
             if (master.Find(id) is not { } job) return Results.NotFound();
             var task = job.Completion;
             if (task.IsCompletedSuccessfully) return Results.Ok(task.Result);
+            if (task.Exception?.GetBaseException() is ContextOverflowException)
+                return Results.Ok(new { status = "failed", error = "context_overflow", detail = ContextOverflowException.CannotFit });
             return Results.Ok(new { status = task.IsFaulted ? "failed" : task.IsCanceled ? "cancelled" : "running" });
         });
 
@@ -231,7 +233,7 @@ internal static class SessionApi
                 return Results.NoContent();
             }
             catch (InvalidOperationException) { return Results.Conflict(); }
-            catch (ContextOverflowException) { return Results.UnprocessableEntity("Context window exceeded."); }
+            catch (ContextOverflowException) { return Results.UnprocessableEntity(ContextOverflowException.CannotFit); }
             catch (OperationCanceledException) { return Results.StatusCode(499); }
             catch (ArgumentException) { return Results.BadRequest(); }
         });

@@ -221,7 +221,8 @@ internal static class Workflows
         check(await running == "ready" && changes == 3 && ui.Permissions.Todos.Snapshot is [{Status:"completed"}],
             "Live TODO updates and user clarification share one session");
         var advisor = new DecisionsFixture();
-        var selected = new Stub([new Delta("a")], [new Delta("b")], [new Request(new("id","read","note"))],
+        var selected = new Stub([new Delta(new string('a', 2000))], [new Delta("b")], [new Delta("earlier notes")],
+            [new Request(new("id","read","note"))],
             [new Delta("verified")]);
         var worker = new Conversation("task", new("default", new Dictionary<string,ModelProfile>
         {
@@ -237,8 +238,8 @@ internal static class Workflows
             new(ContextTurns:2),token);
         var outcome = await job.Completion;
         check(outcome.Evaluation.Complete && advisor.Seen.SetEquals(Enum.GetValues<Decision>()) &&
-            selected.Inputs[2][0] is Instructions { Effort:"high" } guide && guide.Text.Contains("research selected") &&
-            selected.Inputs[2].OfType<Assistant>().Count() == 1,
+            selected.Inputs[3][0] is Instructions { Effort:"high" } guide && guide.Text.Contains("research selected") &&
+            selected.Inputs[3].OfType<Assistant>().Any(a => a.Text.Contains("earlier notes")),
             "All seven decision points operate on the same verified goal");
 
         var only = new Session(new Stub([new Request(new("x","read","change"))],[new Delta("ok")]),full);

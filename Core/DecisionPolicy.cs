@@ -59,7 +59,7 @@ public interface IDecisionPolicy { bool ShouldRoute(int candidates, int remainin
 
 public sealed record ScriptDecisions(bool Enabled = true, bool AllowScriptDecisions = true,
     int MaxRequests = 16, int MaxQuestions = 128, int MaxConcurrency = 4);
-public sealed record DecisionContext(string Strategy = "hybrid", bool AllowGenerativeSummary = false, bool PreferLocal = true);
+public sealed record DecisionContext(string Strategy = "hybrid", bool? AllowGenerativeSummary = null, bool PreferLocal = true);
 public sealed record DecisionCache(bool Enabled = true);
 public sealed record DecisionBatchPolicy(bool Enabled = true, int MaxQuestionsPerRequest = DecisionBatchPolicy.DefaultMaxQuestions,
     bool CoalesceReadOnlySubagents = false)
@@ -101,17 +101,13 @@ public sealed record DecisionPolicy(string Routing = "adaptive", bool AllowDirec
     private static DecisionContext? RestrictContext(DecisionContext? ceiling, DecisionContext? requested)
     {
         if (ceiling == null || requested == null) return ceiling ?? requested;
-        if (ceiling.Strategy == "local" || requested.Strategy == "local") return new("local");
-        if (ceiling.Strategy == "generative")
-            return requested.Strategy == "generative" ? ceiling : new("local");
-        if (requested.Strategy == "generative") return new("local");
-        if (ceiling.Strategy == "decision")
-            return requested.Strategy == "decision" ? ceiling : requested with { AllowGenerativeSummary = false };
-
-        // A hybrid ceiling cannot be relaxed into unconditional decision or generative inference.
-        return new("hybrid",
-            requested.Strategy == "hybrid" && ceiling.AllowGenerativeSummary && requested.AllowGenerativeSummary,
-            ceiling.PreferLocal || requested.PreferLocal);
+        bool? allow = ceiling.AllowGenerativeSummary == false || requested.AllowGenerativeSummary == false
+            ? false : ceiling.AllowGenerativeSummary ?? requested.AllowGenerativeSummary;
+        bool preferLocal = ceiling.PreferLocal || requested.PreferLocal;
+        if (ceiling.Strategy == "local" || requested.Strategy == "local" ||
+            ceiling.Strategy != requested.Strategy && (ceiling.Strategy == "generative" || requested.Strategy == "generative"))
+            return new("local", allow, preferLocal);
+        return new(ceiling.Strategy, allow, preferLocal);
     }
 
     internal ScriptDecisions Scripts => CodeMode ?? new();

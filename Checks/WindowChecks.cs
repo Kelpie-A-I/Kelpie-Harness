@@ -17,6 +17,9 @@ internal static class WindowChecks
         var transport = new OverflowTransport();
         using var client = new HttpClient(transport);
         var session = new Session(new Chat(client, new Uri("https://fixture.invalid/chat"), "fixture"), workspace);
+        session.Restore(session.Capture() with { Messages =
+            [new User("keep this constraint"), new Assistant(new string('o', 7000), []),
+             new User("recent task"), new Assistant("recent evidence", [])] });
         var retries = 0;
         using var subscription = session.Subscribe(activity =>
         {
@@ -24,9 +27,9 @@ internal static class WindowChecks
             return ValueTask.CompletedTask;
         });
         var reply = await session.SendAsync("inspect report").ToArrayAsync();
-        check(reply.Single() == "success" && transport.Count == 3 && retries == 1 && executions == 1 &&
+        check(reply.Single() == "success" && transport.Count == 4 && retries == 1 && executions == 1 &&
             session.History.OfType<Result>().Single().Text == large,
-            "Provider overflow shrinks the request once without replaying the tool or changing history");
+            "Provider overflow retries after one model-authored checkpoint without replaying tools or changing evidence");
 
         foreach (var partial in new[] { false, true })
         {
@@ -133,7 +136,11 @@ internal static class WindowChecks
                     data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{\"resource\":\"report\"}"}}]},"finish_reason":"tool_calls"}]}
                     data: [DONE]
                     """,
-                3 when body.Contains("shortened") => """
+                3 when body.Contains("Update a concise handoff") && body.Contains(new string('o', 100)) => """
+                    data: {"choices":[{"delta":{"content":"summary of earlier evidence"},"finish_reason":"stop"}]}
+                    data: [DONE]
+                    """,
+                4 when body.Contains("summary of earlier evidence") && body.Contains(new string('x', 5000)) => """
                     data: {"choices":[{"delta":{"content":"success"},"finish_reason":"stop"}]}
                     data: [DONE]
                     """,

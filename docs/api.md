@@ -165,60 +165,48 @@ The provider decodes the image. Chat uses image_url parts and Ollama receives
 raw base64. Images remain in user messages, including events and snapshots.
 A later model switch can send retained images to the new provider.
 
-### Rolling summary
+### Context compaction
 
-Use the following options for conventional compaction with the active language model.
+The Harness leaves a request intact while it fits. When older context needs to
+be compacted, the active session language model writes a bounded rolling
+checkpoint. The model receives the previous checkpoint and newly eligible
+complete turns in a separate request without tools. No model is selected or
+switched just to compact context. The initial user constraint, image-bearing
+user messages, and recent turns with their exact tool calls/results stay
+verbatim. Older user text is also kept verbatim when budget permits; otherwise
+it is represented in the checkpoint and available in the full canonical
+transcript. Use `recall` with the original
+zero-based index (or `2:63:4` for four lines from line 63) for exact evidence.
 
-```json
-{"kind":"send","text":"Continue the investigation","options":{"summarizeOverflow":true,"contextTokenBudget":24000}}
-```
+`contextTokenBudget` and `reserveTokens` limit estimated submitted context,
+including the current input and tool catalog; the model provider enforces its
+actual window. An optional `contextTurns` value requests an earlier semantic
+checkpoint and `keepRecentTokens` tunes what remains recent; neither permits a
+local-only truncation. `summarizeOverflow` remains accepted for compatibility.
+Summary requests have bounded tokens and time, and count against the active
+model's usage and shared token budget. Reset, restore and model changes
+invalidate the rolling checkpoint. An empty, oversized, nonshrinking,
+tool-emitting, or failed summary does not replace history. If a provider
+rejects a request before output, one smaller semantic retry is allowed; if it
+still cannot safely fit, shorten the pending input or start a fresh session.
+Partial output is not replayed.
 
-With extraction off, this authorizes an additional inference over older
-complete turns when estimated history exceeds the budget. The harness keeps
-user messages and, by default, at least six recent messages. It updates earlier notes
-with newly eligible turns, including tool inputs and results, using selected
-lines for repetitive logs. Inputs are bounded to roughly 32,000 characters
-of new material per update. Oversized turns can remain uncompressed.
-A summary cannot execute tools. Timeouts (45 seconds), invalid output and
-non-shrinking summaries fall back to local selection or the previous view.
-Reset, restore and model changes invalidate summary state. A summary may omit
-details. Use recall with original indices for verification.
-
-### Tool context compaction
-
-Enable a decision provider on the session and opt in per request. The provider
-receives the objective, tool names, input excerpts and output previews. These
-may include private data even when generation runs locally.
+An authorized context decision model can still make retention decisions:
 
 ```json
 {"kind":"send","text":"Find the failing test","options":{"extractContext":true,"contextTokenBudget":24000}}
 ```
 
-Before each inference the harness estimates committed history size using
-serialized UTF-8 bytes divided by four plus message overhead. The budget
-triggers compaction and does not guarantee a hard limit. New input, system
-instructions, image token costs and tool schemas can change actual usage.
-With both options off the original turn-window policy applies.
-
-The first message, protected suffix (six messages by default), incomplete batches, user text, assistant
-prose and results shorter than 1,500 characters are protected. Each eligible
-operation gets two yes/no questions, about the call and its full output.
-Batches contain up to 16 operations with 240-character input and 600-character
-output previews plus ellipses. Retaining output implies retaining the call.
-A call alone gets a preview with a recall index. Dropped pairs leave an index.
-The harness ranks numbered fragments across the entire output using query
-overlap and line frequency. Matching excerpts survive an archive vote.
-Uncertain answers keep dense outputs intact and compress repetitive logs.
-Without a decision provider the harness selects excerpts locally. Failed
-operations and previous recall results are protected. Use a resource such as
-`2:63:4` for four lines starting at line 63 of result 2, or `2` for the whole message.
-Decisions are cached within the session for the same objective until a change,
-reset or restore. Recall reads canonical history by message index.
-
-When extraction is on, set `summarizeOverflow` to true to authorize extra inference with the
-selected language model when older assistant prose alone exceeds the budget.
-Only older standalone assistant text sent to that model can be replaced.
-User messages and recent turns remain intact. Canonical history is unchanged.
+`extractContext` or an explicit `decision` / `hybrid` policy enables decision
+retention when a context-capable provider is configured. It receives the
+objective and bounded excerpts of older tool calls and results, potentially
+including private data. Missing, failed, or inconclusive choices do not authorize
+a local rewrite. If the decision model cannot make enough room, the active LLM
+writes the checkpoint by default. A host can set
+`decisionPolicy.context.allowGenerativeSummary: false` to forbid the extra
+language-model request; overflow then fails explicitly if earlier content
+cannot safely fit. `generative` and the legacy `local` spelling skip decision
+retention and never select a different provider.
 
 ### Decision providers
 

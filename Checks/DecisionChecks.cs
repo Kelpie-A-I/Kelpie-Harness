@@ -58,6 +58,12 @@ internal static class DecisionChecks
         }
     }
 
+    private sealed class KeepCallOnly : IContextSelector
+    {
+        public Task<Retention?[]> SelectAsync(string objective, IReadOnlyList<ToolPreview> operations, CancellationToken token) =>
+            Task.FromResult(operations.Select(_ => (Retention?)new Retention(true, false)).ToArray());
+    }
+
     private sealed class RejectProtectedEvidence : ILanguageModel
     {
         public int Requests;
@@ -77,6 +83,7 @@ internal static class DecisionChecks
         var ct = stop.Token;
         await SharedDecisionChecks.Run(check, ct);
         await FollowUpChecks.Run(check, native, ct);
+        if (!native) await SemanticContextChecks.Run(check, ct);
         await DecisionReviewChecks.Run(check, native, ct);
         var binary = new NarrowAdvisor(new(DecisionOperation.Binary, MaxQuestionsPerRequest: 2));
         var binaryEngine = new DecisionEngine(binary, new(), new(), _ => Task.CompletedTask);
@@ -241,10 +248,10 @@ internal static class DecisionChecks
         var codeOutput = string.Concat(Enumerable.Repeat("Repeated fixture data\n", 500)) + "Diagnostic observation";
         Message[] sampleHistory = [new User("inspect code"), new Assistant("", [new("code", "codemode", "return true;")]),
             new Result("code", true, codeOutput, "codemode") { ArtifactKey = artifact },
-            new User("one"), new Assistant("one", []), new User("two"), new Assistant("two", []),
+            new Assistant("Read the Code Mode output.", []), new User("one"), new Assistant("one", []), new User("two"), new Assistant("two", []),
             new User("three"), new Assistant("three", [])];
         var projection = await new Compaction(null).ProjectAsync(sampleHistory, "inspect",
-            new(ExtractContext: true, ContextTokenBudget: 512), null, new Recorder(), _ => Task.CompletedTask, ct);
+            new(ExtractContext: true, ContextTokenBudget: 1024), new KeepCallOnly(), new Recorder(), _ => Task.CompletedTask, ct);
         check(projection.OfType<Result>().Single() is { ArtifactKey: artifact } excerpt &&
             excerpt.Text.Length < codeOutput.Length && excerpt.Text.Contains(artifact, StringComparison.Ordinal),
             "Code Mode context compaction preserves the broker's full output reference");

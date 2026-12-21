@@ -86,11 +86,11 @@ internal static class DecisionReviewChecks
 
         using var noNetwork = new HttpClient();
         var max = new Kelpie.Providers.Snap(noNetwork, "unused").Capabilities.MaxQuestionsPerRequest;
-        check(MeasureContext.RequestBudget(false, false, max) is (9, 6) &&
+        check(MeasureContext.RequestBudget(false, false, max) is (12, 6) &&
             MeasureContext.RequestBudget(true, false, max) is (9, 6) &&
-            MeasureContext.RequestBudget(false, false, 8) is (9, 9) &&
+            MeasureContext.RequestBudget(false, false, 8) is (12, 9) &&
             MeasureContext.RequestBudget(false, true, max) is (6, 0),
-            "Context fixture reserves exactly 15 ordinary requests and independently caps recall and summary");
+            "Context fixture reserves 18 requests for full, rolling and decision comparisons and independently caps recall and summary");
 
         var binary = Engine(new BatchAdvisor(DecisionOperation.Binary));
         var choices = Engine(new BatchAdvisor(DecisionOperation.Choice));

@@ -16,7 +16,7 @@ Include these fields in a session or goal request. The host accepts the policy o
     "routingConfidence": 0.8,
     "maxConsecutiveDirectCalls": 1,
     "maxRequests": 128,
-    "context": { "strategy": "hybrid", "preferLocal": true, "allowGenerativeSummary": false },
+    "context": { "strategy": "hybrid" },
     "codeMode": { "enabled": true, "allowScriptDecisions": true, "maxRequests": 16, "maxQuestions": 128, "maxConcurrency": 4 },
     "batch": { "enabled": true, "maxQuestionsPerRequest": 16, "coalesceReadOnlySubagents": false },
     "cache": { "enabled": true }
@@ -26,7 +26,7 @@ Include these fields in a session or goal request. The host accepts the policy o
 
 Choose `snap` or `jev` with the corresponding host credentials. Omitting the provider keeps the conventional loop. Enabling a provider may send objectives, candidate labels, tool previews, script inputs and evidence to that service. Only enable it for data approved for disclosure. Set `allowScriptDecisions` to false to keep the script callback closed. A read-only worker cannot use it.
 
-Host caps and confidence floors take precedence. A session may tighten a host context strategy, for example by choosing local-only extraction under an explicit hybrid ceiling. It cannot turn on generative compaction or disable local-first behavior when the host forbids it. Omit the context object to retain existing extraction and summary flags. A stricter session can disable routing or direct reads. Routing alone does not control classification, approval, compaction or Goal evaluation. Off takes precedence over shadow, shadow takes precedence over hint, and a session cannot use observation-only mode to apply a route.
+Host caps and confidence floors take precedence. Context retention with a decision provider remains opt-in. Omitting the context object uses the active session language model for a rolling checkpoint when necessary; `extractContext` enables decision retention when a compatible advisor is configured. A session cannot override a host's explicit `allowGenerativeSummary: false`. A stricter session can disable routing or direct reads. Routing alone does not control classification, approval, compaction or Goal evaluation. Off takes precedence over shadow, shadow takes precedence over hint, and a session cannot use observation-only mode to apply a route.
 
 ## Tool selection
 
@@ -47,7 +47,7 @@ Script queries deduplicate identical questions, split into groups of up to 16 an
 
 ## Context and telemetry
 
-`local` extracts deterministic previews. `decision` adds semantic retention. `hybrid` can try local extraction first and only use a generative summary with explicit permission. Selecting `generative` explicitly requests conventional summarization. Retention considers call and result separately, requires at least 90% confidence for negative choices and keeps archived outputs recoverable. A shortened Code Mode result also preserves its brokered full-output key. Protected context can still exceed a model limit. With an explicit context strategy, a provider overflow is reported instead of retrying by truncating protected evidence.
+`decision` and `hybrid` try semantic retention when the authorized advisor supports context decisions. Retention considers the call and result separately; inconclusive choices never remove or shorten evidence. A shortened Code Mode result preserves its brokered full-output key. `generative` and the legacy `local` spelling use a rolling checkpoint written by the active session LLM without contacting a decision provider. `preferLocal` is retained for compatibility and no longer enables deterministic extraction. With an unavailable, declining, or insufficient advisor, the active LLM is the default checkpoint writer, unless explicitly forbidden. It receives only older complete material and prior notes in a bounded tool-free request. If protected context still cannot fit, the Harness reports overflow rather than substituting excerpts or truncating recent turns.
 
 Read `Session.DecisionUsage` or the final `decision_usage` event for request counts, questions, reported tokens, unknown usage, cache hits and estimated cost. Use `decision_started`, `decision_completed`, `decision_batch_completed`, `decision_script_questions`, `decision_cached`, `decision_skipped`, `decision_fallback`, `decision_budget_exhausted`, `tool_routed` and `direct_tool_executed` for diagnostics. Count actual model savings through paired trials. A route alone does not establish savings.
 

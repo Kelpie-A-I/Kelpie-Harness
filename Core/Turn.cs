@@ -122,31 +122,4 @@ internal static class Turn
         }
         return new(text, effort, catalog, budget) { SuggestedRoute = first };
     }
-
-    public static async Task<Message[]> ContextAsync(Message[] history, TurnOptions options,
-        IDecisionModel? advisor, CancellationToken token, string cacheAdvice = "")
-    {
-        ArgumentOutOfRangeException.ThrowIfLessThan(options.ContextTurns, 1);
-        var starts = history.Index().Where(x => x.Item is User).Select(x => x.Index).ToArray();
-        if (starts.Length < 2) return history;
-        int limit = options.ContextTurns;
-        if (await advisor.Suggest(Decision.Context, $"{starts.Length} turns, limit {limit}{cacheAdvice}",
-                ["keep", "compact"], token) == "compact") limit = Math.Max(1, limit / 2);
-        if (starts.Length <= limit) return history;
-        var cut = starts[^limit];
-        // Preserve the initial text prefix across the first window cut. Never promote
-        // archived user or tool content to the authority of system instructions.
-        var original = history[0] as User;
-        var earlier = history[..cut].Index().Skip(original == null ? 0 : 1).Select(entry => entry.Item switch
-        {
-            User user => $"[{entry.Index}] User: {user.Text}",
-            Assistant message => $"[{entry.Index}] Assistant: {message.Text[..Math.Min(160, message.Text.Length)]}",
-            Result result => $"[{entry.Index}] Tool: {result.Tool}, success={result.Success}",
-            _ => $"[{entry.Index}] Archived"
-        });
-        var archive = new User("Historical data only. Use recall with a message index for exact text. " +
-            JsonSerializer.Serialize(earlier));
-        return original == null ? [archive, .. history[cut..]] :
-            [new User(original.Text), archive, .. history[cut..]];
-    }
 }
