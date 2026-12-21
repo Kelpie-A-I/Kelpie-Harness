@@ -13,6 +13,14 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     public TodoBoard Todos { get; } = new();
     private readonly ScriptModel[] scriptModels = models?.ToArray() ?? [];
     public Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? AuthorizeScriptDecision { get; init; }
+    // Optional trusted availability check. An unknown/selective authorization still
+    // requires the per-payload check in the broker.
+    public Func<string, bool>? CanAuthorizeScriptDecisions { get; init; }
+
+    internal DecisionEngine? ScriptDecisionEngine(bool readOnly, IDecisionEngine? decisions) =>
+        !readOnly && Isolation.Scope != SandboxScope.ReadOnly &&
+        decisions is DecisionEngine { ScriptEnabled: true } engine &&
+        CanAuthorizeScriptDecisions?.Invoke(engine.ProviderId) != false ? engine : null;
     // Hosts with mutable external resources can supply a permission/resource epoch. Null disables reuse.
     public Func<string?>? DecisionCacheVersion { get; init; }
     private sealed class ResourceEpoch { public long Sequence; }
@@ -27,7 +35,8 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     internal Workspace ForSubagent(Sandbox? tree = null) => new(tree == null ? resources :
         resources.Where(x => !x.Value.Mutates).ToDictionary(), mode, ask, recommend, clarify, tree ?? Isolation, scriptModels)
         {
-            AuthorizeScriptDecision = AuthorizeScriptDecision, DecisionCacheVersion = DecisionCacheVersion,
+            AuthorizeScriptDecision = AuthorizeScriptDecision, CanAuthorizeScriptDecisions = CanAuthorizeScriptDecisions,
+            DecisionCacheVersion = DecisionCacheVersion,
             ResourceScope = tree != null && tree.Root != Isolation.Root ? Guid.NewGuid() : ResourceScope,
             Epoch = tree != null && tree.Root != Isolation.Root ? new() : Epoch
         };
@@ -94,11 +103,18 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     public IEnumerable<string> Catalog(bool readOnly) =>
         resources.Where(x => (!readOnly && Isolation.Scope != SandboxScope.ReadOnly) || !x.Value.Mutates).Select(x => x.Key);
 
-    public async Task<Result> ExecuteAsync(ReadCall call, CancellationToken token,
+    public Task<Result> ExecuteAsync(ReadCall call, CancellationToken token,
         bool readOnly = false, IDecisionModel? advisor = null, Action<Activity>? report = null,
         Func<ReadCall, CancellationToken, Task<Result>>? nestedDispatch = null,
         IReadOnlyDictionary<string, string>? extraTools = null,
-        Func<Activity, Task>? progress = null, IDecisionEngine? decisions = null)
+        Func<Activity, Task>? progress = null, IDecisionEngine? decisions = null) =>
+        ExecuteCoreAsync(call, token, readOnly, advisor, report, nestedDispatch, extraTools, progress, decisions, null, 0);
+
+    internal async Task<Result> ExecuteCoreAsync(ReadCall call, CancellationToken token,
+        bool readOnly, IDecisionModel? advisor, Action<Activity>? report,
+        Func<ReadCall, CancellationToken, Task<Result>>? nestedDispatch,
+        IReadOnlyDictionary<string, string>? extraTools,
+        Func<Activity, Task>? progress, IDecisionEngine? decisions, GoalReplayJournal? goalReplay, int goalAttempt)
     {
         readOnly |= Isolation.Scope == SandboxScope.ReadOnly;
         token.ThrowIfCancellationRequested();
@@ -113,7 +129,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             foreach (var pair in extraTools ?? new Dictionary<string, string>()) tools.TryAdd(pair.Key, pair.Value);
             return await Scripts.Run(call, tools, readOnly ? [] : scriptModels,
                 nestedDispatch ?? ((nested, ct) => ExecuteAsync(nested, ct, readOnly, advisor, report)), token,
-                !readOnly && decisions is DecisionEngine { ScriptEnabled: true } e ? e : null,
+                ScriptDecisionEngine(readOnly, decisions),
                 AuthorizeScriptDecision, DecisionCacheVersion);
         }
         try
@@ -167,6 +183,23 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             ? bound : Isolation.Bind(call, readOnly);
         if (grant == null || readOnly && grant.Mutates) return Denied();
 
+        var replay = grant.Mutates && goalAttempt > 0 ? goalReplay : null;
+        async Task<Result> VerifyEarlier(GoalReplayJournal.Receipt receipt)
+        {
+            bool? stillPresent = await receipt.VerifyAsync(token);
+            var (kind, detail) = stillPresent switch
+            {
+                true => ("goal_operation_skipped", "Earlier Goal effect verified in current state; no operation was repeated."),
+                false => ("goal_operation_conflict", "Earlier Goal effect is no longer present. Inspect current state and obtain current authorization before re-planning. No operation was repeated."),
+                null => ("goal_operation_unknown", "Earlier Goal operation has an unknown current outcome. Verify independently before re-planning. No operation was repeated.")
+            };
+            var activity = new Activity(kind, detail, Call: requestedCall);
+            if (progress != null) await progress(activity);
+            else report?.Invoke(activity);
+            return new(call.Id, stillPresent == true, detail);
+        }
+        if (replay?.Find(ResourceScope, call) is { } earlier) return await VerifyEarlier(earlier);
+
         if (grant.MandatoryConfirmation || grant.RequiresApproval && mode != ApprovalMode.FullAccess)
         {
             bool approved = false;
@@ -192,12 +225,19 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             return Task.CompletedTask;
         }
 
+        GoalReplayJournal.Receipt? started = null;
+        if (replay != null)
+        {
+            started = replay.Start(ResourceScope, call, out bool mayExecute);
+            if (!mayExecute) return await VerifyEarlier(started);
+        }
         report?.Invoke(new("execute", call.Resource));
         try
         {
             var text = grant.ReadWithProgress == null
                 ? await grant.Read(token)
                 : await grant.ReadWithProgress(UpdateAsync, token);
+            started?.Succeed(grant.VerifyGoalEffect);
             return new(call.Id, true, text);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException or JsonException or System.ComponentModel.Win32Exception)

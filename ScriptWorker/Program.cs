@@ -15,7 +15,30 @@ if (args is ["--edit", var path])
     int first = current.IndexOf(pair[0], StringComparison.Ordinal);
     if (first < 0 || current.LastIndexOf(pair[0], StringComparison.Ordinal) != first)
         throw new InvalidOperationException("Expected exactly one match.");
-    await File.WriteAllBytesAsync(path, encoding.GetBytes(current.Replace(pair[0], pair[1], StringComparison.Ordinal)));
+    var updated = encoding.GetBytes(current.Replace(pair[0], pair[1], StringComparison.Ordinal));
+    await File.WriteAllBytesAsync(path, updated);
+    Console.WriteLine(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(updated)));
+    return;
+}
+if (args is ["--file-version", var versionPath])
+{
+    using var file = new FileStream(versionPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+    long length = file.Length;
+    var lastWrite = File.GetLastWriteTimeUtc(file.SafeFileHandle);
+    if (length > 8 * 1024 * 1024) throw new IOException("File too large.");
+    var content = new byte[(int)length];
+    await file.ReadExactlyAsync(content);
+    var current = new FileInfo(versionPath);
+    if (file.ReadByte() != -1 || file.Length != length || File.GetLastWriteTimeUtc(file.SafeFileHandle) != lastWrite ||
+        !current.Exists || current.Length != length || current.LastWriteTimeUtc != lastWrite)
+        throw new IOException("File changed during verification.");
+    Console.WriteLine(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(content)));
+    return;
+}
+if (args is ["--compile-only"])
+{
+    // Used by the SDK contract check; no assembly is loaded or executed.
+    Compile(Console.In.ReadToEnd());
     return;
 }
 
@@ -27,6 +50,19 @@ Console.SetError(Console.Out);
 Bridge.Initialize(input, protocol);
 try
 {
+    var method = Assembly.Load(Compile(input.GetProperty("source").GetString()!)).GetType("Script")!.GetMethod("Run")!;
+    try
+    {
+        var value = await (Task<object?>)method.Invoke(null, null)!;
+        if (value != null) Text(value);
+    }
+    catch (Finished) { }
+    Bridge.Finish(null);
+}
+catch (Exception e) { Bridge.Finish(e.GetBaseException().Message); }
+
+static byte[] Compile(string body)
+{
     var source = """
         using System;
         using System.Collections.Generic;
@@ -37,7 +73,7 @@ try
         public static class Script {
             public static async Task<object?> Run() {
         #line 1 "script"
-        """ + "\n" + input.GetProperty("source").GetString() + "\n#line default\nreturn null; }}";
+        """ + "\n" + body + "\n#line default\nreturn null; }}";
     var paths = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator)
         .Where(p => Path.GetFileName(p) is "System.Private.CoreLib.dll" or "System.Runtime.dll"
             or "System.Linq.dll" or "System.Collections.dll" or "System.Text.Json.dll"
@@ -51,16 +87,8 @@ try
     if (!result.Success)
         throw new InvalidOperationException(string.Join("\n", result.Diagnostics
             .Where(d => d.Severity == DiagnosticSeverity.Error).Take(10)));
-    var method = Assembly.Load(buffer.ToArray()).GetType("Script")!.GetMethod("Run")!;
-    try
-    {
-        var value = await (Task<object?>)method.Invoke(null, null)!;
-        if (value != null) Text(value);
-    }
-    catch (Finished) { }
-    Bridge.Finish(null);
+    return buffer.ToArray();
 }
-catch (Exception e) { Bridge.Finish(e.GetBaseException().Message); }
 
 internal sealed class Finished : Exception;
 internal sealed class ScriptWriter : TextWriter

@@ -24,9 +24,12 @@ public sealed record ScriptDecisionAuthorization(string[] Providers, string[] Ap
 
     public static string Digest(ScriptDecisionRequest request) => Convert.ToHexString(SHA256.HashData(Encode(request)));
 
+    public bool MayAllow(string provider) =>
+        ApprovedPayloadSha256.Length > 0 && Providers.Contains(provider, StringComparer.Ordinal);
+
     public bool Allows(ScriptDecisionRequest request)
     {
-        if (!Providers.Contains(request.Provider, StringComparer.Ordinal)) return false;
+        if (!MayAllow(request.Provider)) return false;
         var bytes = Encode(request);
         return bytes.Length <= MaxEnvelopeBytes && ApprovedPayloadSha256.Contains(
             Convert.ToHexString(SHA256.HashData(bytes)), StringComparer.OrdinalIgnoreCase);

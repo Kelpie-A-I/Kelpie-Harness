@@ -138,6 +138,7 @@ public sealed partial class Session
             }
             var child = new Session(models, workspace.ForSubagent(tree), advisor, skills, hooks: hooks, archive: archive)
                 { inheritedBudget = budget, team = team, identity = id.ToString(), coordinator = owner };
+            CopyDecisionPoliciesTo(child);
             if (resume != null) child.Restore(resume.State);
             if (options.RetainSubagents)
                 child.TurnCommitted += state => Remember(new(id, role, selected, state, treeId));

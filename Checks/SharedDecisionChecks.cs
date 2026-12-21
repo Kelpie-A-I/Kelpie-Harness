@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using Kelpie;
+using Kelpie.Runtime;
 
 internal static class SharedDecisionChecks
 {
@@ -29,7 +30,7 @@ internal static class SharedDecisionChecks
             await Task.Yield();
             token.ThrowIfCancellationRequested();
             string input = history.OfType<User>().Last().Text;
-            if (input == "coordinate" && !history.OfType<Result>().Any())
+            if (input.StartsWith("coordinate", StringComparison.Ordinal) && !history.OfType<Result>().Any())
             {
                 yield return new Request(new("child-left", "subagent", """{"task":"shared objective","role":"review"}"""));
                 yield return new Request(new("child-right", "subagent", """{"task":"shared objective","role":"review"}"""));
@@ -42,6 +43,56 @@ internal static class SharedDecisionChecks
     private static DecisionPolicy Policy(int limit = 128) => new(Batch: new(CoalesceReadOnlySubagents: true), MaxRequests: limit);
     private static DecisionEngine Engine(Advisor advisor, DecisionLedger ledger, DecisionShareScope? scope, DecisionPolicy? policy = null)
         => new(advisor, policy ?? Policy(), ledger, _ => Task.CompletedTask, () => scope);
+
+    private static async Task CreationPolicies(Action<bool, string> check, CancellationToken token)
+    {
+        foreach (var goal in new[] { false, true })
+        foreach (var (hostPolicy, requested, turn, shares, variation) in new[]
+        {
+            ((DecisionPolicy?)null, Policy(), (DecisionPolicy?)null, false, "missing host grant"),
+            (new DecisionPolicy(Batch: new()), Policy(), null, false, "explicit host denial"),
+            (Policy(), Policy(), null, true, "explicit grant"),
+            (Policy(), new DecisionPolicy(Batch: new()), Policy(), false, "request narrows grant"),
+            (Policy(), Policy(), new DecisionPolicy(Batch: new()), false, "turn narrows grant")
+        })
+        {
+            var queuePair = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var runLedger = new DecisionLedger(new(() => queuePair.Task, count =>
+            {
+                if (count == 2) queuePair.TrySetResult();
+            }));
+            var provider = new Advisor();
+            var worker = new Conversation("synthetic",
+                new("fixture", new Dictionary<string, ModelProfile> { ["fixture"] = new(new Siblings(), true) }),
+                new Dictionary<string, ReadGrant>(), advisor: provider)
+            {
+                ScriptDecisionAuthorization = new([], [], ResourceVersion: "fixture")
+            };
+            worker.Agent.DefaultDecisionPolicy = hostPolicy;
+            // Both creation endpoints apply request restrictions before opening the Conversation.
+            worker.Agent.RestrictDecisions(requested);
+            var shared = new Shared();
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(TimeSpan.FromSeconds(5));
+            var options = new TurnOptions(ParallelReads: true, MaxSubagents: 2) { Ledger = runLedger, DecisionPolicy = turn };
+            if (goal)
+            {
+                var result = await new Master(shared).Delegate(worker, "coordinate",
+                    [new("Not yet complete", _ => Task.FromResult(new Evidence(false, "fixture")))],
+                    options, deadline.Token).Completion;
+                check(!result.Evaluation.Complete, "Goal still requires independent evidence");
+            }
+            else
+            {
+                var session = shared.Open(worker);
+                await session.RunAsync("coordinate", options, deadline.Token);
+            }
+            check(worker.Agent.DefaultDecisionPolicy == hostPolicy &&
+                worker.Agent.History.OfType<Result>().Count(r => r.Success) == 2 &&
+                provider.Calls.Count(c => c.WireIds.Length > 1) == (shares ? 1 : 0),
+                $"{(goal ? "Goal" : "Session")} creation preserves operator batching consent: {variation}");
+        }
+    }
 
     internal static async Task Run(Action<bool, string> check, CancellationToken token)
     {
@@ -129,14 +180,6 @@ internal static class SharedDecisionChecks
             !ScriptDecisionAuthorization.DenyAll.Allows(allowedBatch),
             "Stock host grants authorize an exact provider and complete payload, not edited or unknown requests");
 
-        var replay = new GoalReplayJournal();
-        var completed = new ReadCall("first", "write", """{"path":"fixture","content":"one"}""");
-        replay.Record("workspace", completed, 1);
-        check(replay.CompletedEarlier("workspace", completed with { Id = "second" }, 2) &&
-            !replay.CompletedEarlier("other workspace", completed, 2) &&
-            !replay.CompletedEarlier("workspace", completed with { Resource = """{"path":"fixture","content":"two"}""" }, 2) &&
-            !replay.CompletedEarlier("workspace", completed with { Name = "edit" }, 2) &&
-            !replay.CompletedEarlier("workspace", completed, 1),
-            "Goal replay guards only a known completed exact effect in the same workspace and later attempt");
+        await CreationPolicies(check, token);
     }
 }

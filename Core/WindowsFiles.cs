@@ -58,7 +58,7 @@ internal static class WindowsFiles
     }
 
     public static async Task<string> Run(string root, string name, string path, string text, string replacement,
-        int offset, int count, CancellationToken token)
+        int offset, int count, CancellationToken token, Action<string>? recordWrittenVersion = null)
     {
         var segments = path.Split('/').Where(s => s != ".").ToArray();
         bool listing = name is "ls" or "grep" or "find";
@@ -82,6 +82,11 @@ internal static class WindowsFiles
             using var handle = Open(target, false, write, name == "write");
             using var file = new FileStream(handle, write ? FileAccess.ReadWrite : FileAccess.Read);
             var encoding = new UTF8Encoding(false, true);
+            if (name == "file_version")
+            {
+                if (file.Length > 8 * 1024 * 1024) throw new IOException("File too large.");
+                return Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(file, token));
+            }
             if (name != "write")
             {
                 if (file.Length > 8 * 1024 * 1024) throw new IOException("File too large.");
@@ -102,6 +107,8 @@ internal static class WindowsFiles
             file.Position = 0;
             file.SetLength(0);
             await file.WriteAsync(bytes, CancellationToken.None);
+            if (recordWrittenVersion != null)
+                recordWrittenVersion(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)));
             return "Updated " + path;
         }
         finally { while (locks.TryPop(out var item)) item.Dispose(); }

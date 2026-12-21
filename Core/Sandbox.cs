@@ -77,12 +77,25 @@ public sealed class Sandbox
             offset < 1 || count < 1 || count > 10000 || timeout is < 1 or > 300 ||
             call.Name is "bash" or "powershell" or "shell" or "edit" or "grep" or "find" && string.IsNullOrWhiteSpace(text)) return null;
 
-        return new(token => Run(call.Name, "./" + path, text, replacement, offset, count, timeout, token),
-            RequiresApproval: Changes(call.Name), Mutates: Changes(call.Name));
+        // For literal edits, the trusted helper reports the digest of the bytes it wrote.
+        // Literal writes have a postcondition known from the original operation itself.
+        string? expectedVersion = call.Name == "write" ?
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text))) : null;
+        return new(token => Run(call.Name, "./" + path, text, replacement, offset, count, timeout, token,
+                call.Name == "edit" ? version => expectedVersion = version : null),
+            RequiresApproval: Changes(call.Name), Mutates: Changes(call.Name))
+        {
+            VerifyGoalEffect = call.Name is "write" or "edit" ? async token =>
+            {
+                if (expectedVersion == null) return null;
+                var observed = await Run("file_version", "./" + path, "", "", 1, 1, Math.Min(timeout, 10), token);
+                return string.Equals(expectedVersion, observed, StringComparison.Ordinal);
+            } : null
+        };
     }
 
     private async Task<string> Run(string name, string path, string text, string replacement,
-        int offset, int count, int timeout, CancellationToken token)
+        int offset, int count, int timeout, CancellationToken token, Action<string>? recordWrittenVersion = null)
     {
         if (name == "shell") name = DefaultShell;
         if (name is "powershell" or "cmd" || name == "bash" && OperatingSystem.IsWindows() && !WslRunner.Enabled && Scope != SandboxScope.FullAccess)
@@ -101,7 +114,8 @@ public sealed class Sandbox
         {
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
             limit.CancelAfter(TimeSpan.FromSeconds(timeout));
-            return await WindowsFiles.Run(Root!, name, path, text, replacement, offset, count, limit.Token);
+            return await WindowsFiles.Run(Root!, name, path, text, replacement, offset, count, limit.Token,
+                recordWrittenVersion);
         }
         string[] command = name switch
         {
@@ -111,6 +125,7 @@ public sealed class Sandbox
             "grep" => ["/usr/bin/grep", "-rnE", "-e", text, path],
             "write" => ["/bin/bash", "-c", "set -e; mkdir -p -- \"$(dirname -- \"$1\")\"; cat > \"$1\"", "write", path],
             "edit" => ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--edit", path],
+            "file_version" => ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--file-version", path],
             "bash" => ["/bin/bash", "--noprofile", "--norc", "-c", text.Replace("\r\n", "\n")],
             _ => throw new IOException()
         };
@@ -123,6 +138,7 @@ public sealed class Sandbox
             RedirectStandardInput = true, RedirectStandardOutput = true,
             RedirectStandardError = true, UseShellExecute = false, WorkingDirectory = Root!
         };
+        if (name == "write") start.StandardInputEncoding = new UTF8Encoding(false);
         start.Environment.Clear();
         if (OperatingSystem.IsWindows()) start.Environment["SystemRoot"] = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         start.Environment["PATH"] = "/usr/bin:/bin";
@@ -148,7 +164,7 @@ public sealed class Sandbox
                 if (Directory.Exists(target)) Add("--tmpfs", "/workspace/" + item, "--remount-ro", "/workspace/" + item);
                 else if (File.Exists(target)) Add("--ro-bind", "/dev/null", "/workspace/" + item);
             }
-            if (name == "edit")
+            if (name is "edit" or "file_version")
             {
                 var runtime = new DirectoryInfo(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory());
                 var dotnet = runtime.Parent!.Parent!.Parent!.FullName;
@@ -197,6 +213,13 @@ public sealed class Sandbox
             if (truncated) output = output[..524288] + "\n...\n" + output[^524288..];
             if (name == "bash") return JsonSerializer.Serialize(new { output, truncated, exit_code = process.ExitCode });
             if (process.ExitCode != 0 && !(name == "grep" && process.ExitCode == 1)) throw new IOException();
+            if (name is "edit" or "file_version")
+            {
+                var version = output.TrimEnd('\r', '\n');
+                if (version.Length != 64 || !version.All(char.IsAsciiHexDigit)) throw new IOException("File version unavailable.");
+                if (name == "file_version") return version;
+                recordWrittenVersion?.Invoke(version);
+            }
             return Changes(name) ? "Updated " + path : output;
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { throw new IOException("Timed out."); }

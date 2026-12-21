@@ -52,6 +52,7 @@ public sealed partial class Conversation
                 token.ThrowIfCancellationRequested();
                 return ValueTask.FromResult(ScriptDecisionAuthorization?.Allows(request) ?? true);
             },
+            CanAuthorizeScriptDecisions = provider => ScriptDecisionAuthorization?.MayAllow(provider) ?? true,
             DecisionCacheVersion = () => ScriptDecisionAuthorization == null ? "" : ScriptDecisionAuthorization.ResourceVersion
         };
         Agent = new Session(models, Permissions, advisor, skills, activity => Publish(activity, null), archive: archive);
@@ -63,7 +64,7 @@ public sealed partial class Conversation
         {
             if (current != null || !waiting.IsEmpty) throw new InvalidOperationException("Session is active.");
             var copy = createBranch();
-            copy.Agent.DefaultDecisionPolicy = Agent.DefaultDecisionPolicy;
+            Agent.CopyDecisionPoliciesTo(copy.Agent);
             var snapshot = Agent.Capture();
             copy.Agent.Restore(snapshot with { Delegates = null, CacheIds = null });
             copy.origin = new(this, Agent.ArchiveId, copy.Agent.ArchiveId, snapshot.Messages.Length);

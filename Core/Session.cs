@@ -19,11 +19,22 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     private readonly PromptCacheManager cache = new();
     private DecisionLedger? currentLedger;
     public DecisionUsage? DecisionUsage => currentLedger?.Usage;
+    // Operator defaults and request restrictions are different trust boundaries.
     public DecisionPolicy? DefaultDecisionPolicy { get; set; }
+    private DecisionPolicy? requestedDecisionPolicy;
     public void RestrictDecisions(DecisionPolicy? requested)
     {
         requested?.Validate();
-        DefaultDecisionPolicy = DefaultDecisionPolicy?.Restrict(requested) ?? requested;
+        requestedDecisionPolicy = requestedDecisionPolicy?.Restrict(requested) ?? requested;
+    }
+
+    internal DecisionPolicy EffectiveDecisions(DecisionPolicy? requested) =>
+        (DefaultDecisionPolicy ?? new DecisionPolicy()).Restrict(requestedDecisionPolicy).Restrict(requested);
+
+    internal void CopyDecisionPoliciesTo(Session destination)
+    {
+        destination.DefaultDecisionPolicy = DefaultDecisionPolicy;
+        destination.requestedDecisionPolicy = requestedDecisionPolicy;
     }
     public Dictionary<string, CacheObservation> CacheMetrics => cache.Metrics();
     private readonly object lifecycle = new();
@@ -135,8 +146,6 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         await EmitAsync(new("tool_execution_start", Call: call));
         var mutates = workspace.MayMutate(call);
         bool affectsDecisions = mutates || call.Name is "todo" or "subagent" or "subagent_start";
-        var replay = mutates && !options.ReadOnly ? options.GoalReplay : null;
-        var resourceScope = workspace.Isolation.Root ?? workspace.ResourceScope.ToString("N");
         if (affectsDecisions)
         {
             options.Engine?.Invalidate();
@@ -153,11 +162,6 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             };
             if (options.EvaluationOnly || blocked || hooks?.BeforeTool != null && !await hooks.BeforeTool(call, token))
                 result = new(call.Id, false, "Tool disabled by session policy.");
-            else if (replay?.CompletedEarlier(resourceScope, call, options.GoalAttempt) == true)
-            {
-                await EmitAsync(new("goal_operation_skipped", "completed in an earlier attempt", Call: call));
-                result = new(call.Id, true, "Already completed in an earlier Goal attempt; no operation was repeated.");
-            }
             else if (call.Name is "subagent_send" or "subagent_inbox")
                 result = team?.Exchange(identity, call) ?? new(call.Id, false, "Messaging disabled.");
             else if (call.Name == "subagent_status" && options.MaxSubagents > 0 && call.Resource == "{}")
@@ -180,9 +184,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 AddTeamTools(extras, options);
                 if (history.Length > 0) extras["recall"] = OutputDigest.Help;
                 if (skills.Count > 0 && options.Skills == null) extras["skill"] = "Load an enabled skill by name.";
-                result = await workspace.ExecuteAsync(call, token, options.ReadOnly, options.Metered, report,
-                    (child, ct) => Dispatch(child, options, ct, true), extras, EmitAsync, options.Engine);
-                if (result.Success) replay?.Record(resourceScope, call, options.GoalAttempt);
+                result = await workspace.ExecuteCoreAsync(call, token, options.ReadOnly, options.Metered, report,
+                    (child, ct) => Dispatch(child, options, ct, true), extras, EmitAsync, options.Engine,
+                    options.GoalReplay, options.GoalAttempt);
             }
             if (hooks?.AfterTool != null && result.Success)
                 result = await hooks.AfterTool(call, result, token);
@@ -289,11 +293,11 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     private async IAsyncEnumerable<string> LoopAsync(string? input, TurnOptions options,
         [EnumeratorCancellation] CancellationToken token = default)
     {
-        var policy = DefaultDecisionPolicy?.Restrict(options.DecisionPolicy) ?? options.DecisionPolicy ?? new();
-        policy.Validate();
+        var policy = EffectiveDecisions(options.DecisionPolicy);
         var ledger = options.Ledger ?? new DecisionLedger();
-        bool mayShare = options.IsDelegate ? options.SharedBatchAllowedByHost :
+        bool operatorAllowsSharing = options.IsDelegate ? options.SharedBatchAllowedByHost :
             DefaultDecisionPolicy?.Batch is { Enabled: true, CoalesceReadOnlySubagents: true };
+        bool mayShare = operatorAllowsSharing && policy.Batch is { Enabled: true, CoalesceReadOnlySubagents: true };
         Func<DecisionShareScope?>? sharing = mayShare && options.IsDelegate && options.ReadOnly
             ? workspace.ShareScope : null;
         var engine = advisor is IBatchDecisionModel provider && !options.EvaluationOnly

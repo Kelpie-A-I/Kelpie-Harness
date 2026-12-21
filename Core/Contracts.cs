@@ -73,4 +73,10 @@ public delegate Task<bool> Confirm(ReadCall call, CancellationToken token);
 public sealed record ReadGrant(Func<CancellationToken, Task<string>> Read,
     bool RequiresApproval = true, bool EligibleForAutomaticApproval = false,
     bool Mutates = false, bool MandatoryConfirmation = false,
-    Func<Func<string, Task>, CancellationToken, Task<string>>? ReadWithProgress = null);
+    Func<Func<string, Task>, CancellationToken, Task<string>>? ReadWithProgress = null)
+{
+    // Optional host-owned, read-only check for the exact effect of this bound operation.
+    // True verifies current state; false means the effect is absent; null means it is unknown.
+    // Never provide a verifier for an irreversible or otherwise ambiguous operation.
+    public Func<CancellationToken, Task<bool?>>? VerifyGoalEffect { get; init; }
+}

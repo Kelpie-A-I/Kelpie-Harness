@@ -5,6 +5,7 @@ namespace Kelpie;
 
 internal sealed class Compaction(ToolArchive? archive)
 {
+    internal const int QuestionsPerOperation = 2;
     private readonly RollingSummary rolling = new();
     public Guid Id { get; private init; } = Guid.NewGuid();
     private readonly Dictionary<int, Retention?> cache = [];
@@ -82,8 +83,9 @@ internal sealed class Compaction(ToolArchive? archive)
                         result.Text.Length, digest.Text));
             }
         }
-        int maxQuestions = options.Engine?.MaxQuestionsPerRequest ?? options.DecisionPolicy?.BatchSize ?? 16;
-        if (maxQuestions < 2) selector = null;
+        int maxQuestions = options.Engine?.MaxQuestionsPerRequest ?? options.DecisionPolicy?.BatchSize ??
+            DecisionBatchPolicy.DefaultMaxQuestions;
+        if (maxQuestions < QuestionsPerOperation) selector = null;
         if (selector != null)
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -100,7 +102,7 @@ internal sealed class Compaction(ToolArchive? archive)
                 });
                 request = JsonSerializer.Serialize(new { objective = request, untrustedTimeline = timeline });
             }
-            foreach (var batch in pending.Chunk(maxQuestions / 2))
+            foreach (var batch in pending.Chunk(maxQuestions / QuestionsPerOperation))
             {
                 try
                 {

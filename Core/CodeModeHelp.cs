@@ -1,0 +1,47 @@
+namespace Kelpie;
+
+internal static class CodeModeHelp
+{
+    internal const string ReadExample = """return await Tools.Read("note");""";
+    internal const string ChoiceExample = """
+        if (!Decisions.Available || !Decisions.Capabilities.Contains("classify")) return "?";
+        string note = await Tools.Read("note");
+        string? category = await Decisions.Classify(note, new[] { "Access", "Billing" });
+        return category ?? "?";
+        """;
+    internal const string BinaryExample = """
+        if (!Decisions.Available || !Decisions.Capabilities.Contains("evaluate")) return "?";
+        bool? relevant = await Decisions.Evaluate("Is this about access?", "Sign-in failed.");
+        return relevant == null ? "?" : relevant.Value ? "yes" : "no";
+        """;
+
+    internal static string Describe(DecisionEngine? engine)
+    {
+        const string tools = "Run a C# async method body without Markdown fences. " +
+            "Task<string> Tools.Read(string path); Task<JsonElement> Tools.Call(string name, object? args = null); " +
+            "AllTools, SearchTools, Text(value), Store(key, value), Load<T>(key) and return. " +
+            "No direct host filesystem or network. Example: " + ReadExample;
+        if (engine == null) return tools;
+        var operations = engine.Capabilities.Operations;
+        var help = tools + "\nOptional, host-authorized decision callbacks. " +
+            "bool Decisions.Available; string[] Decisions.Capabilities; DecisionUsage Decisions.Usage. " +
+            "Check availability and capabilities before use; the host still authorizes each payload. " +
+            "Task<DecisionAnswer[]> Decisions.Batch(DecisionQuestion[] questions, string state = \"\"); " +
+            "new DecisionQuestion(string Id, string Prompt, string[]? Options = null). " +
+            "The answers preserve question order and have string Id, int? Index, double Confidence, string? Fallback. " +
+            "An absent Index is inconclusive; check Confidence (at least 0.8) before using an index. ";
+        if (operations.HasFlag(DecisionOperation.Choice))
+            help += "Choice questions have two or more options; Index is the zero-based option index. " +
+                "Task<string?> Decisions.Choose(string prompt, string[] options); " +
+                "Task<string?> Decisions.Classify(string text, string[] categories). " +
+                "Both return the selected option text, not its index, or null when inconclusive. Compare the returned string to the labels. " +
+                "\nChoice example (read once):\n" + ChoiceExample;
+        if (operations.HasFlag(DecisionOperation.Binary))
+            help += "\nFor binary questions omit Options; Index 0 is false and 1 is true. " +
+                "Task<bool?> Decisions.Evaluate(string question, string text) returns true, false or null. " +
+                "Task<string[]> Decisions.SelectMany(string prompt, string[] candidates) retains uncertain candidates. " +
+                "Task<string[]> Decisions.Rank(string prompt, string[] candidates) orders by relevance. " +
+                "\nBinary example:\n" + BinaryExample;
+        return help + "\nPrefer local C# for exact matches; keep tool results in variables rather than reading them again.";
+    }
+}

@@ -56,8 +56,8 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
     private async Task<Outcome> Execute(Conversation worker, string objective, Criterion[] checks,
         TurnOptions options, CancellationToken token, Func<decimal?>? cost, int maxAttempts)
     {
-        var policy = worker.Agent.DefaultDecisionPolicy?.Restrict(options.DecisionPolicy) ?? options.DecisionPolicy ?? new();
-        var ledger = new DecisionLedger();
+        var policy = worker.Agent.EffectiveDecisions(options.DecisionPolicy);
+        var ledger = options.Ledger ?? new DecisionLedger();
         options = options with { Ledger = ledger, DecisionPolicy = policy, GoalReplay = new GoalReplayJournal() };
         var reviewer = MeteredAdvisor.Wrap(advisor ?? worker.Advisor, ledger, policy, a => { worker.Notify(a.Kind, a.Detail); return Task.CompletedTask; });
         var timer = Stopwatch.StartNew();
@@ -90,7 +90,8 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
             worker.Notify("goal_evaluation", JsonSerializer.Serialize(new { round, evaluation }));
             if (complete || round == maxAttempts)
                 return new(answer, evaluation, timer.Elapsed, cost?.Invoke(), round);
-            attempt = prompt + "\nThe goal is pending. Continue from the existing work. Do not repeat completed actions. " +
+            attempt = prompt + "\nThe goal is pending. Continue from the existing work. Do not repeat completed or uncertain actions. " +
+                "If an earlier effect is stale or unknown, inspect current state and ask for current authorization before re-planning that action. " +
                 "Check these independent observations and address unmet criteria:\n" + JsonSerializer.Serialize(evidence);
         }
     }

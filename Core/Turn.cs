@@ -20,11 +20,13 @@ internal static class Turn
         Task<string?> SelectSkill() => advisor.Suggest(Decision.Skills,
             prompt + "\n" + JsonSerializer.Serialize(descriptions), descriptions.Keys.Append("(none)"), token);
         Task<string?> SelectEffort() => advisor.Suggest(Decision.Reasoning, prompt, supported, token);
-        var useHint = options.DecisionPolicy?.Routing != "off" &&
-            (options.Engine?.Routes != true || options.DecisionPolicy?.Routing == "hint");
+        string routingMode = options.DecisionPolicy?.Routing ?? "adaptive";
+        // Legacy recommendations are prompt hints, not structured shadow proposals.
+        bool useLegacyRouting = routingMode == "hint" ||
+            routingMode == "adaptive" && options.Engine?.Routes != true;
         var candidates = options.CodeMode == CodeExposure.Only ? new[] { "codemode" } :
             tools.Concat(catalog.Keys.Order(StringComparer.Ordinal)).Concat(options.CodeMode == CodeExposure.Off ? [] : ["codemode"]);
-        var routing = useHint ? advisor.Suggest(Decision.Routing, prompt, candidates, token) : Task.FromResult<string?>(null);
+        var routing = useLegacyRouting ? advisor.Suggest(Decision.Routing, prompt, candidates, token) : Task.FromResult<string?>(null);
         bool parallel = advisor is IConcurrentDecisions;
         bool needSkill = options.Skills == null && skills.Count > 0;
         bool needEffort = profile.SupportsReasoning && options.Reasoning == null && supported.Count > 1;
@@ -84,10 +86,7 @@ internal static class Turn
             catalog.Clear();
         }
         if (options.CodeMode != CodeExposure.Off)
-            catalog["codemode"] = "Run a C# async body. Use await Tools.Read(\"note\"), Tools.Call(name,args), AllTools, SearchTools, Text, Store, Load<T> and return. No host filesystem or network.";
-        if (options.CodeMode != CodeExposure.Off && !options.ReadOnly &&
-            workspace.Isolation.Scope != SandboxScope.ReadOnly && options.Engine?.ScriptEnabled == true)
-            catalog["codemode"] += " Decisions.Available exposes async decision helpers: Decisions.SelectMany(objective,string[]), Choose(prompt,string[]), Classify(text,string[]), Evaluate(question,text), Rank(prompt,string[]) and Batch(DecisionQuestion[],string state = \"\"). Use new DecisionQuestion(stringId,prompt,stringOptions) and read DecisionAnswer.Index (nullable int, zero-based). Prefer local filters for exact matches.";
+            catalog["codemode"] = CodeModeHelp.Describe(workspace.ScriptDecisionEngine(options.ReadOnly, options.Engine));
         var selected = options.Skills;
         if (selected == null && skills.Count > 0)
         {

@@ -93,15 +93,14 @@ External services and MCP callbacks remain responsible for their own isolation.
 The [decision policy](decision-engine.md) controls access to the session provider. A script never receives its credentials. Check availability before sending data through the host broker.
 
 ```csharp
-var tickets = new[] { "Sign-in fails", "Invoice appears twice" };
-if (!Decisions.Available) return tickets;
-var questions = tickets.Select((text, i) =>
-    new DecisionQuestion(i.ToString(), "Classify this ticket: " + text,
-        new[] { "Authentication", "Billing" })).ToArray();
-var answers = await Decisions.Batch(questions);
-return new { answers, usage = Decisions.Usage };
+if (!Decisions.Available || !Decisions.Capabilities.Contains("classify")) return "?";
+string note = await Tools.Read("note");
+string? category = await Decisions.Classify(note, new[] { "Access", "Billing" });
+return category ?? "?";
 ```
 
-Use `Decisions.Capabilities` to inspect the operations. `Choose(prompt, options)` and `Classify(text, categories)` return a string or null. `Evaluate(question, text)` returns a nullable boolean. `SelectMany(objective, candidates)` keeps uncertain candidates. `Rank(objective, candidates)` orders by binary relevance and preserves ties. For raw batches, check both the nullable index and confidence before acting. No callback invokes a generative model implicitly.
+Use `Decisions.Capabilities` to inspect the operations. `Choose` and `Classify` return `Task<string?>`: compare the awaited string to the option labels, not to an integer; `null` means inconclusive. `Evaluate` returns `Task<bool?>`. `SelectMany` and `Rank` return `Task<string[]>`. `SelectMany` keeps uncertain candidates; `Rank` orders by binary relevance and preserves ties.
+
+`Decisions.Batch(DecisionQuestion[] questions, string state = "")` returns `Task<DecisionAnswer[]>` in question order. For binary questions omit `Options` (0 means false and 1 means true). For choice questions supply at least two options; the result is a zero-based option index. For both, check the nullable `Index` and confidence (at least 0.8) before acting. A broker denial is not an inconclusive classification. No callback invokes a generative model implicitly.
 
 The default limits are 128 logical questions, 16 provider calls and four concurrent callbacks shared with Models. Each SDK call counts toward the 128 internal call limit. Each provider request has a ten-second deadline within the script deadline. The host can lower these limits. Read-only scripts have no external model callbacks.

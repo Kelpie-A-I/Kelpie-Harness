@@ -111,7 +111,8 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
     }
     internal bool ScriptEnabled => Capabilities.Operations != DecisionOperation.None && policy.MaxRequests > 0 &&
         policy.Scripts is { Enabled: true, AllowScriptDecisions: true, MaxRequests: > 0, MaxQuestions: > 0 } &&
-        (policy.MaxCostUsd == null || provider is IBoundedDecisionCost);
+        (policy.MaxCostUsd is not decimal cap ||
+            provider is IBoundedDecisionCost { MaximumRequestUsd: >= 0 } bounded && bounded.MaximumRequestUsd <= cap);
     internal bool Routes => provider is IToolDecisionModel &&
         Capabilities.Supports(DecisionOperation.Choice) && Capabilities.MaxOptionsPerQuestion >= 3;
     private readonly ConcurrentDictionary<string, DecisionAnswer> cache = new();

@@ -21,6 +21,22 @@ internal static class Native
             check(write.Success && (await Call("read", "test")).Text == "sample", "Native worker writes and reads");
             check((await Call("edit", """{"path":"test","oldText":"sample","newText":"updated"}""")).Success &&
                 File.ReadAllText(Path.Combine(root, "test")) == "updated", "Native worker edits a unique match");
+            var replayJournal = new GoalReplayJournal();
+            async Task<Result> LiteralEffect(string id, string name, string args, int attempt) =>
+                await workspace.ExecuteCoreAsync(new(id, name, args), deadline.Token, false, null, null,
+                    null, null, null, null, replayJournal, attempt);
+            const string create = """{"path":"goal.txt","content":"fixture"}""";
+            const string update = """{"path":"goal.txt","oldText":"fixture","newText":"verified"}""";
+            check((await LiteralEffect("write", "write", create, 1)).Success &&
+                (await LiteralEffect("verify write", "write", create, 2)).Success &&
+                (await LiteralEffect("edit", "edit", update, 2)).Success &&
+                (await LiteralEffect("verify edit", "edit", update, 3)).Success,
+                "Native Goal file receipts verify exact current content without reapplying the edit");
+            File.WriteAllText(Path.Combine(root, "goal.txt"), "external change");
+            var conflict = await LiteralEffect("verify stale", "edit", update, 4);
+            check(!conflict.Success && conflict.Text.Contains("no longer present", StringComparison.Ordinal) &&
+                File.ReadAllText(Path.Combine(root, "goal.txt")) == "external change",
+                "Native Goal file receipts fail closed when the current contents change");
             if (OperatingSystem.IsWindows() && Environment.GetEnvironmentVariable("KELPIE_RUNNER") != "wsl")
             {
                 check(!(await Call("read", ".ENV")).Success && !(await Call("read", "test:stream")).Success &&

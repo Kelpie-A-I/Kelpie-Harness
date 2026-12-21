@@ -61,8 +61,11 @@ public sealed record ScriptDecisions(bool Enabled = true, bool AllowScriptDecisi
     int MaxRequests = 16, int MaxQuestions = 128, int MaxConcurrency = 4);
 public sealed record DecisionContext(string Strategy = "hybrid", bool AllowGenerativeSummary = false, bool PreferLocal = true);
 public sealed record DecisionCache(bool Enabled = true);
-public sealed record DecisionBatchPolicy(bool Enabled = true, int MaxQuestionsPerRequest = 16,
-    bool CoalesceReadOnlySubagents = false);
+public sealed record DecisionBatchPolicy(bool Enabled = true, int MaxQuestionsPerRequest = DecisionBatchPolicy.DefaultMaxQuestions,
+    bool CoalesceReadOnlySubagents = false)
+{
+    public const int DefaultMaxQuestions = 16;
+}
 
 public sealed record DecisionPolicy(string Routing = "adaptive", bool AllowDirectReads = true,
     double DirectConfidence = .95, double RoutingConfidence = .8, int MaxConsecutiveDirectCalls = 1,
@@ -112,7 +115,7 @@ public sealed record DecisionPolicy(string Routing = "adaptive", bool AllowDirec
     }
 
     internal ScriptDecisions Scripts => CodeMode ?? new();
-    internal int BatchSize => Batch?.Enabled == false ? 1 : Batch?.MaxQuestionsPerRequest ?? 16;
+    internal int BatchSize => Batch?.Enabled == false ? 1 : Batch?.MaxQuestionsPerRequest ?? DecisionBatchPolicy.DefaultMaxQuestions;
     public bool ShouldRoute(int candidates, int remainingCalls, bool repeated) =>
         Routing != "off" && candidates > 0 && remainingCalls > 0 && !repeated;
     public void Validate()
