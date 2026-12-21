@@ -63,9 +63,16 @@ execution. External SDKs, installed modules and build tools may be absent.
 
 Windows PowerShell 5.1 runs with module autoloading disabled because module
 discovery can time out inside AppContainer. The tool description flags this
-limited mode. Use .NET methods such as
-`[Console]::WriteLine([IO.File]::ReadAllText('test'))`. Commands such as
-`Get-Content` and `Test-Path` may be unavailable. PowerShell 7 takes priority.
+limited mode. Kelpie imports the management assembly explicitly. Use absolute
+snapshot paths for commands such as `Get-Content` and `Set-Content` because the
+PowerShell provider location can differ from the process working directory.
+
+```powershell
+$file = [IO.Path]::Combine([Environment]::CurrentDirectory, 'test')
+Get-Content -LiteralPath $file
+```
+
+Other modules may be unavailable. PowerShell 7 takes priority.
 
 Git Bash can fail during MSYS initialization inside AppContainer. In that
 case the confined catalog omits that installation. Use the detected Windows
@@ -101,7 +108,10 @@ variables set. This checks the standard WSL 2 kernel marker, the workspace
 mount, absence of /mnt/c and /init, protected files and Code Mode. Custom
 kernels without a WSL2 release marker will fail this diagnostic. On Linux,
 `--wsl-policy` exercises the namespace policy only. The Windows workflow
-covers the file broker, native Code Mode and WSL argument construction. It does not start WSL.
+runs native checks first, then provisions Ubuntu 24.04 under WSL 2 with
+interop disabled and runs the integration checks as an unprivileged user.
+The WSL Code Mode process disables ReadyToRun so the Linux runtime can
+compile the Windows SDK compiler assemblies from their managed code.
 
 ## Portable checks and local inference
 
