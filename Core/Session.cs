@@ -20,6 +20,11 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     private DecisionLedger? currentLedger;
     public DecisionUsage? DecisionUsage => currentLedger?.Usage;
     public DecisionPolicy? DefaultDecisionPolicy { get; set; }
+    public void RestrictDecisions(DecisionPolicy? requested)
+    {
+        requested?.Validate();
+        DefaultDecisionPolicy = DefaultDecisionPolicy?.Restrict(requested) ?? requested;
+    }
     public Dictionary<string, CacheObservation> CacheMetrics => cache.Metrics();
     private readonly object lifecycle = new();
     private TaskCompletionSource? idle;
@@ -190,6 +195,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         IReadOnlyList<Message> input, string objective, [EnumeratorCancellation] CancellationToken token)
     {
         long previous = long.MaxValue;
+        bool choiceRetried = false;
         for (int attempt = 0; attempt < 2; attempt++)
         {
             token.ThrowIfCancellationRequested();
@@ -211,6 +217,16 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 {
                     bool more;
                     try { more = await stream.MoveNextAsync(); }
+                    catch (HttpRequestException e) when (!choiceRetried && !started && !token.IsCancellationRequested &&
+                        e.StatusCode is System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.UnprocessableEntity &&
+                        input.OfType<Instructions>().Any(x => x.ToolChoice != null))
+                    {
+                        choiceRetried = true;
+                        input = input.Select(m => m is Instructions g ? g with { ToolChoice = null } : m).ToArray();
+                        await EmitAsync(new("decision_fallback", "provider rejected tool choice"));
+                        attempt--;
+                        break;
+                    }
                     catch (ContextOverflowException) when (attempt == 0 && !started && !token.IsCancellationRequested)
                     {
                         previous = Compaction.Estimate(request);
@@ -370,14 +386,14 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     var route = await router.Select(engine, guidance, pending.OfType<User>().LastOrDefault()?.Text ?? prompt,
                         workspace, skills, history, canForce && guidance.ThinkingTokens == null,
                         canReplay && hooks?.PrepareRequest == null && guidance.ThinkingTokens == null,
-                        options.MaxCalls - ids.Count, token);
+                        options.MaxCalls - ids.Count, profile.Cache.Rates, cache.Metrics().GetValueOrDefault(name)?.Rate ?? 0,
+                        (int)Math.Min(int.MaxValue, Compaction.Estimate(context) + Compaction.Estimate(pending) + Compaction.Estimate([guidance])), token);
                     await EmitAsync(new("tool_routed", route.Mode.ToString()));
                     if (route.Call is { } direct)
                     {
                         if (!ids.Add(direct.Id)) throw new InvalidDataException("Duplicate direct call.");
                         calls.Add(direct);
                         isDirect = true;
-
                     }
                     if (route.Mode == RoutingMode.Hint) turnGuide = guidance with { SuggestedRoute = route.Tool };
                     if (route.Mode is RoutingMode.Forced or RoutingMode.None)
@@ -398,29 +414,29 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 }
                 if (calls.Count == 0)
                 {
-                await foreach (var item in StreamWithRecovery(name, profile, !ReferenceEquals(context, history), requestContext, prompt, token))
-                {
-                    token.ThrowIfCancellationRequested();
-                    switch (item)
+                    await foreach (var item in StreamWithRecovery(name, profile, !ReferenceEquals(context, history), requestContext, prompt, token))
                     {
-                        case Usage usage:
-                            await EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(usage), ModelKey: name, Measured: usage));
-                            break;
-                        case Delta delta:
-                            text.Append(delta.Text);
-                            await EmitAsync(new("message_update", delta.Text));
-                            yield return delta.Text;
-                            break;
-                        case Request request when request.Call != null:
-                            if (string.IsNullOrWhiteSpace(request.Call.Id) ||
-                                !ids.Add(request.Call.Id) || ids.Count > options.MaxCalls)
-                                throw new InvalidDataException("Invalid call ID or tool limit exceeded.");
-                            calls.Add(request.Call);
-                            break;
-                        default:
-                            throw new InvalidDataException("Unexpected model event.");
+                        token.ThrowIfCancellationRequested();
+                        switch (item)
+                        {
+                            case Usage usage:
+                                await EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(usage), ModelKey: name, Measured: usage));
+                                break;
+                            case Delta delta:
+                                text.Append(delta.Text);
+                                await EmitAsync(new("message_update", delta.Text));
+                                yield return delta.Text;
+                                break;
+                            case Request request when request.Call != null:
+                                if (string.IsNullOrWhiteSpace(request.Call.Id) ||
+                                    !ids.Add(request.Call.Id) || ids.Count > options.MaxCalls)
+                                    throw new InvalidDataException("Invalid call ID or tool limit exceeded.");
+                                calls.Add(request.Call);
+                                break;
+                            default:
+                                throw new InvalidDataException("Unexpected model event.");
+                        }
                     }
-                }
 
                 }
                 token.ThrowIfCancellationRequested();

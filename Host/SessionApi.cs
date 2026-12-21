@@ -109,7 +109,7 @@ internal static class SessionApi
             if (options.Model is string manual ? !profiles.ContainsKey(manual) :
                 !profiles.Values.Any(profile => profile.Automatic)) return Results.Conflict();
             var worker = config.Open(goal.Project, goal.Approval, goal.Snap, goal.Sandbox, goal.DecisionModel);
-            worker.Agent.DefaultDecisionPolicy = goal.DecisionPolicy;
+            worker.Agent.RestrictDecisions(goal.DecisionPolicy);
             var allowed = worker.Permissions.Catalog(true).ToHashSet();
             if (goal.Checks.Any(check => !allowed.Contains(check.Resource))) return Results.BadRequest();
 
@@ -171,7 +171,7 @@ internal static class SessionApi
             try
             {
                 start.DecisionPolicy?.Validate();
-                fresh.Agent.DefaultDecisionPolicy = start.DecisionPolicy;
+                fresh.Agent.RestrictDecisions(start.DecisionPolicy);
                 var conversation = recover is Guid id ? state.Recover(id, fresh) : state.Open(fresh);
                 return Results.Ok(new { conversation.Id, Models = profiles.Keys });
             }

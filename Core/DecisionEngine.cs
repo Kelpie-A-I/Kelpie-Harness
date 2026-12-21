@@ -7,6 +7,9 @@ namespace Kelpie;
 internal sealed class DecisionLedger : IDecisionMeter
 {
     private int requests, questions, hits, unknown;
+    private double latency;
+    internal void Observe(double ms) { lock (Sync) latency = latency == 0 ? ms : latency * .75 + ms * .25; }
+    internal double Latency { get { lock (Sync) return latency; } }
     private long tokens;
     private decimal? cost = 0;
     internal readonly object Sync = new();
@@ -43,6 +46,14 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
 {
     public DecisionUsage Usage => ledger.Usage;
     internal DecisionPolicy Policy => policy;
+    internal bool WorthRouting(CacheRates? rates, double hits, int inputSize, int decisionChars)
+    {
+        if (ledger.Latency > 5000) return false;
+        if (provider.InputPricePerMillion is not decimal price || rates == null) return true;
+        var fraction = (decimal)Math.Clamp(hits, 0, 1);
+        var marginal = rates.Input * (1 - fraction) + (rates.Read ?? rates.Input) * fraction;
+        return price * (decisionChars / 4m + 80) < inputSize * marginal;
+    }
     internal bool Routes => provider is IToolDecisionModel;
     private readonly ConcurrentDictionary<string, DecisionAnswer> cache = new();
     internal void Invalidate() => cache.Clear();
@@ -97,6 +108,7 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
             try
             {
                 var response = await provider.BatchAsync(state, batch, stop.Token).WaitAsync(stop.Token);
+                ledger.Observe(timer.Elapsed.TotalMilliseconds);
                 ledger.Finish(response.InputTokens, response.OutputTokens, response.CostUsd);
                 for (var j = 0; j < batch.Length; j++)
                 {
@@ -113,6 +125,7 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
             }
             catch (Exception) when (!token.IsCancellationRequested)
             {
+                ledger.Observe(timer.Elapsed.TotalMilliseconds);
                 ledger.Finish(null, null, null);
                 Event("decision_fallback", "timeout or provider error");
                 break;

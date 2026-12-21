@@ -9,6 +9,7 @@ public sealed record DecisionUsage(int Requests, int Questions, long Tokens, int
 public interface IBatchDecisionModel : IDecisionModel
 {
     string DecisionModelId { get; }
+    decimal? InputPricePerMillion => null;
     Task<DecisionBatch> BatchAsync(string state, IReadOnlyList<DecisionQuestion> questions, CancellationToken token);
 }
 public interface IToolDecisionModel : IBatchDecisionModel { }

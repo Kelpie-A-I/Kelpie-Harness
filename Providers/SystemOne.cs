@@ -71,6 +71,11 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolD
     }
 
     public string DecisionModelId => model;
+    public decimal? InputPricePerMillion { get; init; }
+    public decimal? OutputPricePerMillion { get; init; }
+    private decimal? Estimate(long? input, long? output) => input.HasValue && InputPricePerMillion >= 0 &&
+        OutputPricePerMillion >= 0 && (output.HasValue || OutputPricePerMillion == 0)
+        ? (input * InputPricePerMillion + (output ?? 0) * OutputPricePerMillion) / 1_000_000m : null;
 
     public async Task<DecisionBatch> BatchAsync(string state, IReadOnlyList<DecisionQuestion> questions, CancellationToken token)
     {
@@ -109,7 +114,7 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolD
         long? Usage(string key) => response.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object &&
             usage.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var value) &&
             value >= 0 ? value : null;
-        return new(results.ToArray(), Usage("input_tokens"), Usage("output_tokens"));
+        return new(results.ToArray(), Usage("input_tokens"), Usage("output_tokens"), Estimate(Usage("input_tokens"), Usage("output_tokens")));
     }
 
     private async Task<JsonElement> SendAsync(object state, object questions, CancellationToken token) =>
@@ -133,7 +138,7 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolD
         {
             long? Count(string name) => usage.TryGetProperty(name, out var item) && item.ValueKind == JsonValueKind.Number &&
                 item.TryGetInt64(out var value) ? value : null;
-            DecisionAccounting.Report(Count("input_tokens"), Count("output_tokens"));
+            DecisionAccounting.Report(Count("input_tokens"), Count("output_tokens"), Estimate(Count("input_tokens"), Count("output_tokens")));
         }
         return root.Clone();
     }

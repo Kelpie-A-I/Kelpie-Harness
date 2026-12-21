@@ -55,10 +55,11 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
     public Conversation Open(string project, ApprovalMode mode, bool snap, SandboxScope scope = SandboxScope.Workspace, string? decisionModel = null)
     {
         if (!Supports(snap, decisionModel)) throw new ArgumentException("Decision model unavailable or conflicting.");
+        var tariff = Prices.GetValueOrDefault(decisionModel ?? (snap ? "snap" : ""));
         IDecisionModel? advisor = decisionModel == "command-code-jev" ? new CommandCodeDecision(client, commandKey!) :
             decisionModel == "opencode-go-jev" ? new OpenCodeDecision(client, goKey!) :
-            decisionModel == "jev" ? new Jev(client, jevKey!) :
-            snap || decisionModel == "snap" ? new Snap(client, snapKey!) : null;
+            decisionModel == "jev" ? new Jev(client, jevKey!) { InputPricePerMillion = tariff?.Input, OutputPricePerMillion = tariff?.Output } :
+            snap || decisionModel == "snap" ? new Snap(client, snapKey!) { InputPricePerMillion = tariff?.Input, OutputPricePerMillion = tariff?.Output } : null;
         if (!Allows(scope)) throw new ArgumentException("Sandbox scope not enabled by host.");
         var sandbox = new Sandbox(scope, Environment.GetEnvironmentVariable("KELPIE_WORKSPACE"),
             allowHostAccess: scope == SandboxScope.FullAccess);
@@ -87,7 +88,17 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
         var skills = Bindings.Load(grants, client);
         var profiles = Models();
         var fallback = profiles.FirstOrDefault(p => p.Value.Automatic).Key ?? "savant";
-        return new Conversation(project, new ModelCatalog(fallback, profiles), grants, mode,
+        var conversation = new Conversation(project, new ModelCatalog(fallback, profiles), grants, mode,
             advisor, skills, sandbox, archive: archive);
+        if (Environment.GetEnvironmentVariable("KELPIE_DECISION_POLICY") is string json)
+        {
+            var policy = System.Text.Json.JsonSerializer.Deserialize<DecisionPolicy>(json,
+                new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)
+                { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow })
+                ?? throw new ArgumentException("Expected decision policy.");
+            policy.Validate();
+            conversation.Agent.DefaultDecisionPolicy = policy;
+        }
+        return conversation;
     }
 }

@@ -85,7 +85,7 @@ internal static class DecisionChecks
             var llm = new Recorder();
             var session = new Session(new("test", new Dictionary<string, ModelProfile> { ["test"] = new(llm, true) }),
                 workspace, new Advisor(selection, confidence), report: events.Add);
-            await session.RunAsync("Read note", new() { DecisionPolicy = new(Routing: mode) }, ct).ToArrayAsync(ct);
+            await session.RunAsync("Inspect the resource", new() { DecisionPolicy = new(Routing: mode) }, ct).ToArrayAsync(ct);
             check(events.First(e => e.Kind == "tool_routed").Detail == expected && reads == (expected == "Direct" ? 1 : 0)
                 && llm.Choice == (expected == "Forced" ? "codemode" : expected == "None" ? "none" : null) &&
                 (expected != "Hint" || llm.Hint?.Contains("read") == true), $"Decision route {expected} ({mode}, {confidence}, {selection})");
