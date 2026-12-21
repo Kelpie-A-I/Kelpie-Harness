@@ -1,4 +1,6 @@
 using Kelpie;
+if (args is ["--sdk-bench"]) { Environment.ExitCode = await DecisionSdkBench.Run(); return; }
+if (args is ["--engine-bench" or "--engine-smoke"]) { Environment.ExitCode = await EngineBench.Run(args[0] == "--engine-smoke" ? 1 : 5); return; }
 if (args is ["--cache-suite" or "--cache-local" or "--cache-sliding"])
 {
     Environment.ExitCode = await CacheSuite.Run(args[0] == "--cache-local", args[0] == "--cache-sliding");
