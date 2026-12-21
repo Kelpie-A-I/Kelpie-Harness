@@ -1,0 +1,139 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+
+namespace Kelpie;
+
+// Shared by a root run, including all children and goal attempts.
+internal sealed class DecisionLedger : IDecisionMeter
+{
+    private int requests, questions, hits, unknown;
+    private long tokens;
+    private decimal? cost = 0;
+    internal readonly object Sync = new();
+    public DecisionUsage Usage { get { lock (Sync) return new(requests, questions, tokens, unknown, hits, cost); } }
+    internal void Hit() { lock (Sync) hits++; }
+    internal bool Reserve(DecisionPolicy policy, int count)
+    {
+        lock (Sync)
+        {
+            // Token estimates are not upper bounds on provider billing.
+            if (requests >= policy.MaxRequests || policy.MaxCostUsd != null) return false;
+            requests++;
+            questions += count;
+            unknown++;
+            return true;
+        }
+    }
+    internal void Finish(long? input, long? output, decimal? usd)
+    {
+        lock (Sync)
+        {
+            if (input >= 0)
+            {
+                unknown--;
+                tokens = checked(tokens + input.Value + Math.Max(0, output ?? 0));
+            }
+            cost += usd;
+        }
+    }
+}
+
+internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolicy policy, DecisionLedger ledger,
+    Action<Activity> report) : IDecisionEngine
+{
+    public DecisionUsage Usage => ledger.Usage;
+    internal DecisionPolicy Policy => policy;
+    internal bool Routes => provider is IToolDecisionModel;
+    private readonly ConcurrentDictionary<string, DecisionAnswer> cache = new();
+    internal void Invalidate() => cache.Clear();
+    internal void Event(string kind, string detail) => report(new(kind, detail));
+
+    public Task<DecisionAnswer[]> DecideAsync(string state, DecisionQuestion[] questions, CancellationToken token)
+        => Query(state, questions, token);
+
+    internal async Task<DecisionAnswer[]> Query(string state, DecisionQuestion[] questions,
+        CancellationToken token, ScriptQuota? quota = null, bool reusable = false)
+    {
+        token.ThrowIfCancellationRequested();
+        if (state.Length > 65536 || questions.Length is < 1 or > 128 ||
+            questions.Any(q => q == null || string.IsNullOrWhiteSpace(q.Id) || string.IsNullOrWhiteSpace(q.Prompt) ||
+                q.Options is { Length: < 2 or > 2500 } || q.Options?.Any(string.IsNullOrWhiteSpace) == true) ||
+            questions.DistinctBy(q => q.Id).Count() != questions.Length ||
+            JsonSerializer.SerializeToUtf8Bytes(questions).Length > 262144)
+            throw new InvalidOperationException("Invalid decision batch.");
+        quota?.Questions(questions.Length);
+        var result = questions.Select(q => new DecisionAnswer(q.Id, null, 0)).ToArray();
+        var groups = Enumerable.Range(0, questions.Length).GroupBy(i =>
+            JsonSerializer.Serialize(new { questions[i].Prompt, questions[i].Options })).ToArray();
+        var pending = new List<(string Key, int[] Indices)>();
+        foreach (var group in groups)
+        {
+            string key = reusable && policy.Cache?.Enabled != false
+                ? Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                    System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { provider.DecisionModelId, state, group.Key })))) : "";
+            if (key.Length > 0 && cache.TryGetValue(key, out var hit))
+            {
+                ledger.Hit();
+                Event("decision_cached", "batch");
+                foreach (var i in group) result[i] = hit with { Id = questions[i].Id };
+            }
+            else pending.Add((key, group.ToArray()));
+        }
+        foreach (var chunk in pending.Chunk(policy.BatchSize))
+        {
+            token.ThrowIfCancellationRequested();
+            var batch = chunk.Select(g => questions[g.Indices[0]]).ToArray();
+            quota?.Request();
+            if (!ledger.Reserve(policy, batch.Length))
+            {
+                Event("decision_budget_exhausted", "request or cost limit");
+                if (quota != null) throw new InvalidOperationException("Decision budget exhausted.");
+                break;
+            }
+            Event("decision_started", quota == null ? "agent" : "script");
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+            stop.CancelAfter(TimeSpan.FromSeconds(10));
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                var response = await provider.BatchAsync(state, batch, stop.Token).WaitAsync(stop.Token);
+                ledger.Finish(response.InputTokens, response.OutputTokens, response.CostUsd);
+                for (var j = 0; j < batch.Length; j++)
+                {
+                    var q = batch[j];
+                    var matches = response.Answers.Where(a => a.Id == q.Id).Take(2).ToArray();
+                    if (matches.Length != 1 || matches[0] is not { Index: int index, Confidence: >= 0 and <= 1 } answer ||
+                        index < 0 || index >= (q.Options?.Length ?? 2)) continue;
+                    foreach (var i in chunk[j].Indices) result[i] = answer with { Id = questions[i].Id };
+                    if (chunk[j].Key.Length > 0 && cache.Count < 512 && answer.Confidence >= .8)
+                        cache[chunk[j].Key] = answer;
+                }
+                Event("decision_batch_completed", JsonSerializer.Serialize(new { count = batch.Length, response.InputTokens,
+                    response.OutputTokens, response.CostUsd, ms = timer.ElapsedMilliseconds }));
+            }
+            catch (Exception) when (!token.IsCancellationRequested)
+            {
+                ledger.Finish(null, null, null);
+                Event("decision_fallback", "timeout or provider error");
+                break;
+            }
+        }
+        token.ThrowIfCancellationRequested();
+        return result;
+    }
+}
+
+internal sealed class ScriptQuota(ScriptDecisions limits)
+{
+    private int requests, questions;
+    public void Questions(int count)
+    {
+        if (Interlocked.Add(ref questions, count) > limits.MaxQuestions)
+            throw new InvalidOperationException("Script question limit reached.");
+    }
+    public void Request()
+    {
+        if (Interlocked.Increment(ref requests) > limits.MaxRequests)
+            throw new InvalidOperationException("Script request limit reached.");
+    }
+}

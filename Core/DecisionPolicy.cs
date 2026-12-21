@@ -1,0 +1,48 @@
+namespace Kelpie;
+
+public enum RoutingMode { Direct, Forced, Hint, None, Passthrough }
+public sealed record DecisionQuestion(string Id, string Prompt, string[]? Options = null);
+public sealed record DecisionAnswer(string Id, int? Index, double Confidence);
+public sealed record DecisionBatch(DecisionAnswer[] Answers, long? InputTokens = null, long? OutputTokens = null, decimal? CostUsd = null);
+public sealed record DecisionUsage(int Requests, int Questions, long Tokens, int UnknownUsage, int Hits, decimal? CostUsd);
+
+public interface IBatchDecisionModel : IDecisionModel
+{
+    string DecisionModelId { get; }
+    Task<DecisionBatch> BatchAsync(string state, IReadOnlyList<DecisionQuestion> questions, CancellationToken token);
+}
+public interface IToolDecisionModel : IBatchDecisionModel { }
+public interface IDecisionMeter { DecisionUsage Usage { get; } }
+public interface IDecisionEngine : IDecisionMeter
+{
+    Task<DecisionAnswer[]> DecideAsync(string state, DecisionQuestion[] questions, CancellationToken token);
+}
+public interface IToolChoiceProvider { bool SupportsToolChoice { get; } }
+public interface IDecisionPolicy { bool ShouldRoute(int candidates, int remainingCalls, bool repeated); }
+
+public sealed record ScriptDecisions(bool Enabled = true, bool AllowScriptDecisions = true,
+    int MaxRequests = 16, int MaxQuestions = 128, int MaxConcurrency = 4);
+public sealed record DecisionContext(string Strategy = "hybrid", bool AllowGenerativeSummary = false, bool PreferLocal = true);
+public sealed record DecisionCache(bool Enabled = true);
+public sealed record DecisionBatchPolicy(bool Enabled = true, int MaxQuestionsPerRequest = 16);
+
+public sealed record DecisionPolicy(string Routing = "adaptive", bool AllowDirectReads = true,
+    double DirectConfidence = .95, double RoutingConfidence = .8, int MaxConsecutiveDirectCalls = 1,
+    ScriptDecisions? CodeMode = null, DecisionContext? Context = null, DecisionCache? Cache = null,
+    DecisionBatchPolicy? Batch = null, int MaxRequests = 128, decimal? MaxCostUsd = null) : IDecisionPolicy
+{
+    internal ScriptDecisions Scripts => CodeMode ?? new();
+    internal int BatchSize => Batch?.Enabled == false ? 1 : Batch?.MaxQuestionsPerRequest ?? 16;
+    public bool ShouldRoute(int candidates, int remainingCalls, bool repeated) =>
+        Routing != "off" && candidates > 0 && remainingCalls > 0 && !repeated;
+    public void Validate()
+    {
+        if (Routing is not ("adaptive" or "hint" or "shadow" or "off") ||
+            Context != null && Context.Strategy is not ("hybrid" or "decision" or "local" or "generative") ||
+            DirectConfidence is not (>= .95 and <= 1) || RoutingConfidence is not (>= .8 and <= 1) ||
+            MaxConsecutiveDirectCalls is < 0 or > 1 || MaxRequests is < 0 or > 128 || MaxCostUsd < 0 ||
+            Scripts.MaxRequests is < 0 or > 16 || Scripts.MaxQuestions is < 0 or > 128 ||
+            Scripts.MaxConcurrency is < 1 or > 4 || BatchSize is < 1 or > 16)
+            throw new ArgumentException("Invalid decision policy.");
+    }
+}

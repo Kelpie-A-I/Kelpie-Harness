@@ -62,12 +62,16 @@ public sealed record TurnOptions(string? Model = null, string[]? Skills = null,
     int SubagentDepth = 1, int? SubagentTimeoutSeconds = null,
     Dictionary<string, string>? SubagentRoles = null, bool RetainSubagents = false)
 {
+    public DecisionPolicy? DecisionPolicy { get; init; }
+    internal DecisionLedger? Ledger { get; init; }
     internal bool IsDelegate { get; init; }
 }
 public sealed record Instructions(string Text, string? Effort = null,
     IReadOnlyDictionary<string, string>? Tools = null,
     int? ThinkingTokens = null, string? CacheId = null) : Message
 {
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? ToolChoice { get; init; }
     internal string? SuggestedRoute { get; init; }
 }
 public sealed record Activity(string Kind, string Detail = "", Message? Message = null, ReadCall? Call = null,
