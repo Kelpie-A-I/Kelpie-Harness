@@ -21,6 +21,7 @@ internal static class Functions
                 "subagent" or "subagent_start" => "task role? model? resume?",
                 "subagent_send" => "to message",
                 "subagent_wait" => "id",
+                "subagent_report" => "id offset? limit?",
                 "subagent_inbox" or "subagent_status" => "",
                 "ask_user" => "question",
                 "codemode" => "code",
@@ -51,7 +52,7 @@ internal static class Functions
         "codemode" => new { code = call.Resource },
         "ask_user" => new { question = call.Resource },
         "tool_search" => new { query = call.Resource },
-        "subagent" or "subagent_start" or "subagent_send" or "subagent_wait" or "subagent_inbox" or "subagent_status" or "bash" or "shell" or "powershell" or "write" or "edit" or "todo" or "ls" or "find" or "grep" when call.Resource.StartsWith('{')
+        "subagent" or "subagent_start" or "subagent_send" or "subagent_wait" or "subagent_report" or "subagent_inbox" or "subagent_status" or "bash" or "shell" or "powershell" or "write" or "edit" or "todo" or "ls" or "find" or "grep" when call.Resource.StartsWith('{')
             => JsonSerializer.Deserialize<JsonElement>(call.Resource),
         "read" when call.Resource.StartsWith('{') && IsFileRequest(call.Resource)
             => JsonSerializer.Deserialize<JsonElement>(call.Resource),

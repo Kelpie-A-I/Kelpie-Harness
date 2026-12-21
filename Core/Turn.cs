@@ -26,8 +26,34 @@ internal static class Turn
             tools.Concat(catalog.Keys.Order(StringComparer.Ordinal)).Concat(options.CodeMode == CodeExposure.Off ? [] : ["codemode"]);
         var routing = useHint ? advisor.Suggest(Decision.Routing, prompt, candidates, token) : Task.FromResult<string?>(null);
         bool parallel = advisor is IConcurrentDecisions;
-        var skillTask = parallel && options.Skills == null && skills.Count > 0 ? SelectSkill() : null;
-        var effortTask = parallel && profile.SupportsReasoning && options.Reasoning == null ? SelectEffort() : null;
+        bool needSkill = options.Skills == null && skills.Count > 0;
+        bool needEffort = profile.SupportsReasoning && options.Reasoning == null && supported.Count > 1;
+        Task<string?>? skillTask = null, effortTask = null;
+        if (needSkill && needEffort && options.Engine is { MaxQuestionsPerRequest: >= 2 } engine &&
+            engine.Capabilities.Supports(DecisionOperation.Choice) &&
+            descriptions.Count < Math.Min(2500, engine.Capabilities.MaxOptionsPerQuestion) &&
+            supported.Count <= Math.Min(2500, engine.Capabilities.MaxOptionsPerQuestion))
+        {
+            var skillNames = descriptions.Keys.Append("(none)").ToArray();
+            var efforts = supported.ToArray();
+            var state = JsonSerializer.Serialize(new { objective = prompt, skillDescriptions = descriptions });
+            if (state.Length <= 65536)
+            {
+                var batch = engine.Query(state, [
+                    new("skill", "Which enabled skill is most relevant, if any?", skillNames),
+                    new("reasoning", "Which reasoning effort is appropriate for the task?", efforts)
+                ], token);
+                async Task<string?> FromBatch(int index, string[] values)
+                {
+                    var answer = (await batch)[index];
+                    return answer is { Index: int selected, Confidence: >= .8 } ? values[selected] : null;
+                }
+                skillTask = FromBatch(0, skillNames);
+                effortTask = FromBatch(1, efforts);
+            }
+        }
+        skillTask ??= parallel && needSkill ? SelectSkill() : null;
+        effortTask ??= parallel && profile.SupportsReasoning && options.Reasoning == null ? SelectEffort() : null;
         if (parallel) await Task.WhenAll(new[] { routing, skillTask, effortTask }.OfType<Task<string?>>());
         var first = await routing;
         catalog = catalog.OrderBy(x => x.Key, StringComparer.Ordinal).ToDictionary();

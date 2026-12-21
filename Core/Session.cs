@@ -120,6 +120,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             if (active != null) throw new InvalidOperationException("This session is busy.");
             Volatile.Write(ref history, []);
             lock (retained) retained.Clear();
+            reports.Clear();
             steering.Clear();
             followUps.Clear();
             cache.Restore(null);
@@ -132,7 +133,10 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     {
         token.ThrowIfCancellationRequested();
         await EmitAsync(new("tool_execution_start", Call: call));
-        bool affectsDecisions = workspace.MayMutate(call) || call.Name is "todo" or "subagent" or "subagent_start";
+        var mutates = workspace.MayMutate(call);
+        bool affectsDecisions = mutates || call.Name is "todo" or "subagent" or "subagent_start";
+        var replay = mutates && !options.ReadOnly ? options.GoalReplay : null;
+        var resourceScope = workspace.Isolation.Root ?? workspace.ResourceScope.ToString("N");
         if (affectsDecisions) options.Engine?.Invalidate();
         Result result;
         try
@@ -145,6 +149,11 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             };
             if (options.EvaluationOnly || blocked || hooks?.BeforeTool != null && !await hooks.BeforeTool(call, token))
                 result = new(call.Id, false, "Tool disabled by session policy.");
+            else if (replay?.CompletedEarlier(resourceScope, call, options.GoalAttempt) == true)
+            {
+                await EmitAsync(new("goal_operation_skipped", "completed in an earlier attempt", Call: call));
+                result = new(call.Id, true, "Already completed in an earlier Goal attempt; no operation was repeated.");
+            }
             else if (call.Name is "subagent_send" or "subagent_inbox")
                 result = team?.Exchange(identity, call) ?? new(call.Id, false, "Messaging disabled.");
             else if (call.Name == "subagent_status" && options.MaxSubagents > 0 && call.Resource == "{}")
@@ -152,6 +161,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     jobs.Select(pair => new { id = pair.Key, completed = pair.Value.IsCompleted })));
             else if (call.Name == "subagent_wait")
                 result = await WaitAsync(call, token);
+            else if (call.Name == "subagent_report")
+                result = options.MaxSubagents > 0 ? ReadReport(call) : new(call.Id, false, "Delegation disabled.");
             else if (call.Name is "subagent" or "subagent_start")
                 result = await DelegateAsync(call, options, token);
             else if (call.Name == "skill" && options.Skills == null &&
@@ -167,6 +178,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 if (skills.Count > 0 && options.Skills == null) extras["skill"] = "Load an enabled skill by name.";
                 result = await workspace.ExecuteAsync(call, token, options.ReadOnly, options.Metered, report,
                     (child, ct) => Dispatch(child, options, ct, true), extras, EmitAsync, options.Engine);
+                if (result.Success) replay?.Record(resourceScope, call, options.GoalAttempt);
             }
             if (hooks?.AfterTool != null && result.Success)
                 result = await hooks.AfterTool(call, result, token);

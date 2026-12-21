@@ -74,6 +74,24 @@ internal static class Workflows
             var recoveredGoal = new Shared(new CheckpointStore(path)).Recover(goalWorker.Id, Fresh("goals"));
             check(recoveredGoal.LastGoal is { Status: "complete", Outcome.Evaluation.Complete: true } saved &&
                 saved.Id == job.Id, "Goal evidence and final verdict survive restart");
+            int effect = 0, evaluations = 0, skipped = 0;
+            var retryModel = new Stub([new Request(new("first", "read", "effect"))], [new Delta("first attempt")],
+                [new Request(new("second", "read", "effect"))], [new Delta("finished")], [new Delta("complete")]);
+            var retryWorker = new Conversation("replay", new("test", new Dictionary<string, ModelProfile>
+                { ["test"] = new(retryModel, true) }), new Dictionary<string, ReadGrant>
+                { ["effect"] = new(_ => Task.FromResult((++effect).ToString()), RequiresApproval: false, Mutates: true) });
+            using var observe = retryWorker.Agent.Subscribe(e =>
+            {
+                if (e.Kind == "goal_operation_skipped") skipped++;
+                return ValueTask.CompletedTask;
+            });
+            var retriedGoal = await new Master(new Shared()).Delegate(retryWorker, "apply synthetic effect",
+                [new("obtain independent evidence", _ => Task.FromResult(new Evidence(++evaluations == 2, "fixture evidence")))],
+                new(), default, maxAttempts: 2).Completion;
+            check(retriedGoal is { Attempts: 2, Evaluation.Complete: true } &&
+                effect == 1 && skipped == 1 && evaluations == 2,
+                "Goal retry does not repeat a known successful effect and still rechecks evidence");
+
             byte[] key = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
             var migrated = new CheckpointStore(Path.Combine(path, "migrated"), key: key);
             check(migrated.ImportLegacy(path) == 2 && new Shared(migrated).Recover(original.Id, Fresh("one"))

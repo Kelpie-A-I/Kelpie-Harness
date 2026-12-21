@@ -167,7 +167,7 @@ public static class Tools
     public static Task<JsonElement> Call(string name, object? args = null) => Bridge.Call(name, args ?? new { });
     public static async Task<string> Read(string path) => (await Call("read", path)).ToString();
     public static async Task<string[]> Find(string pattern, string path = ".") =>
-        (await Call("find", new { path, pattern })).ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        (await Call("find", new { path, pattern })).ToString().Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries);
     public static async Task<string> Grep(string pattern, string path = ".") =>
         (await Call("grep", new { path, pattern })).ToString();
     public static async Task<string> Ls(string path = ".") => (await Call("ls", path)).ToString();

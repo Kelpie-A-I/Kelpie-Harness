@@ -54,3 +54,11 @@ Read `Session.DecisionUsage` or the final `decision_usage` event for request cou
 Batch adapters advertise binary and choice support and their limits through `IBatchDecisionModel.Capabilities`. The engine applies the lower of the provider and host limits, checks options and the serialized decision envelope before a request, and splits eligible questions by count and size. Unsupported questions carry an inconclusive answer and a stable fallback reason without preventing valid siblings from running. Snap 1.3's [server limit](https://docs.subq.ai/endpoints/decisions-api/) does not raise the Harness's 16-question physical request limit; Jev and compatible adapters use conservative host defaults.
 
 `Decisions.Capabilities` now reflects the configured adapter. The host can set `Workspace.AuthorizeScriptDecision` to approve the provider, state and questions before each script decision is eligible for transmission or cache reuse. The callback is also inherited by temporary delegates. The existing script policy still lets a host disable all script-initiated decisions, and read-only workers cannot call the provider.
+
+## Shared coordination and retries
+
+When both skill selection and reasoning level need a decision, eligible adapters can answer them in one same-state batch. Each choice remains independent and an explicit user selection still wins. Child requests share the root decision budget and report consumption with the child identifier.
+
+Under an explicit decision or hybrid context policy, a long child report can be projected using relevance scores over bounded excerpts. This can disclose those excerpts to the configured decision provider; choose local context to avoid it. The original report remains available to the parent using scoped `subagent_report` reads. Compact excerpts are not independent verification.
+
+Within one Goal run, later attempts skip exact mutating calls known to have completed in the same workspace, but run fresh independent evidence checks. This does not infer semantic equivalence between commands or guarantee exactly-once delivery for an interrupted external request; ambiguous checkpoint recovery still requires review.

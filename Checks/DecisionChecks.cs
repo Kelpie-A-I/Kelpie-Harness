@@ -29,17 +29,30 @@ internal static class DecisionChecks
         }
     }
 
+    private sealed class ReportAdvisor : IBatchDecisionModel
+    {
+        public string DecisionModelId => "report-fixture";
+        public Task<string?> ChooseAsync(Choice choice, CancellationToken token) => Task.FromResult<string?>(null);
+        public Task<DecisionBatch> BatchAsync(string state, IReadOnlyList<DecisionQuestion> questions, CancellationToken token)
+            => Task.FromResult(new DecisionBatch(questions.Select(q =>
+                new DecisionAnswer(q.Id, q.Prompt.Contains("RETAIN_EVIDENCE", StringComparison.Ordinal) ? 1 : 0, .99))
+                .ToArray(), 1, 0));
+    }
+
     private sealed class Recorder(bool force = true, bool? replay = null) : ILanguageModel, IToolChoiceProvider
     {
         public bool SupportsToolChoice => force;
         public bool SupportsSyntheticToolCalls => replay ?? force;
         public string? Choice;
         public string? Hint;
+        public string? Effort;
         public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
             [EnumeratorCancellation] CancellationToken token)
         {
             await Task.Yield();
-            Choice = history.OfType<Instructions>().First().ToolChoice;
+            var guidance = history.OfType<Instructions>().First();
+            Choice = guidance.ToolChoice;
+            Effort = guidance.Effort;
             Hint = history.OfType<User>().Last().TurnData;
             yield return new Delta("done");
         }
@@ -196,6 +209,24 @@ internal static class DecisionChecks
             check(overflowModel.Requests == 2 && overflowSession.History.OfType<Result>().Single().Text == content,
                 "An explicit context policy does not retry by truncating protected recent evidence");
         }
+
+        var sharedAdvisor = new NarrowAdvisor(new());
+        var tuned = new Recorder();
+        var batched = new Session(new("test", new Dictionary<string, ModelProfile>
+            { ["test"] = new(tuned, true, SupportsReasoning: true, Efforts: ["low", "high"]) }),
+            new Workspace(new Dictionary<string, ReadGrant>()), sharedAdvisor,
+            new Dictionary<string, Skill> { ["research"] = new("one synthetic skill", _ => Task.FromResult("fixture")) });
+        await batched.RunAsync("Process fixture", new(Model: "test"), ct).ToArrayAsync(ct);
+        check(sharedAdvisor.Sizes.SequenceEqual([2]) && tuned.Effort == "high",
+            "Independent skill and reasoning choices share one same-state batch");
+
+        var reportEngine = new DecisionEngine(new ReportAdvisor(), new(), new(), _ => Task.CompletedTask);
+        var originalReport = "opening" + new string('d', 22000) + " RETAIN_EVIDENCE";
+        var projectedReport = await Session.ProjectReport(originalReport, "review synthetic evidence",
+            new TurnOptions { Engine = reportEngine, DecisionPolicy = new(Context: new("decision")) }, ct);
+        check(projectedReport.Length <= 16000 && projectedReport.Contains("RETAIN_EVIDENCE") &&
+            projectedReport.Contains("subagent_report") && reportEngine.Usage.Requests > 0,
+            "An authorized report projection prioritizes late evidence and points to the intact child report");
 
         var routeLedger = new DecisionLedger();
         var adaptiveEngine = new DecisionEngine(advisor, new(), routeLedger, _ => Task.CompletedTask);
