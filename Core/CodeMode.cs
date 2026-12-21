@@ -42,12 +42,12 @@ internal sealed class CodeMode
 
     public async Task<Result> Run(ReadCall call, Dictionary<string, string> catalog,
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
-        CancellationToken token)
+        CancellationToken token, DecisionEngine? engine = null)
     {
         await gate.WaitAsync(token);
         try
         {
-            return await Execute(call, catalog, models, invoke, token);
+            return await Execute(call, catalog, models, invoke, token, engine);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
@@ -62,7 +62,7 @@ internal sealed class CodeMode
 
     private async Task<Result> Execute(ReadCall call, Dictionary<string, string> catalog,
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
-        CancellationToken token)
+        CancellationToken token, DecisionEngine? engine)
     {
         bool windows = OperatingSystem.IsWindows() && !WslRunner.Enabled;
         if (!windows) ExecutionRunner.RequireProcessIsolation();
@@ -127,7 +127,9 @@ internal sealed class CodeMode
         var stdout = native?.Output ?? worker!.StandardOutput;
         using var cancelWorker = native == null ? default : ct.Register(native.Stop);
         using var writer = new SemaphoreSlim(1);
-        using var modelSlots = new SemaphoreSlim(4);
+        var limits = engine?.Policy.Scripts ?? new();
+        var quota = new ScriptQuota(limits);
+        using var modelSlots = new SemaphoreSlim(limits.MaxConcurrency);
         var jobs = new List<Task>();
         async Task Respond(JsonElement request)
         {
@@ -138,7 +140,20 @@ internal sealed class CodeMode
             object value = "Invalid tool request.";
             try
             {
-                if (name is "classify" or "generateImages")
+                if (name == "decisions" && engine != null)
+                {
+                    var questions = args.GetProperty("questions").Deserialize<DecisionQuestion[]>()!;
+                    var state = args.GetProperty("state").GetString()!;
+                    await modelSlots.WaitAsync(ct);
+                    try
+                    {
+                        var answers = await engine.Query(state, questions, ct, quota, true);
+                        value = new { answers, usage = engine.Usage };
+                        ok = true;
+                    }
+                    finally { modelSlots.Release(); }
+                }
+                else if (name is "classify" or "generateImages")
                 {
                     var target = args.GetProperty("model");
                     var type = name == "classify" ? "classifier" : "image";
@@ -174,7 +189,7 @@ internal sealed class CodeMode
         {
             var input = new
             {
-                source, store,
+                source, store, decisions = engine != null,
                 catalog = catalog.Select(x => new { name = x.Key, description = x.Value }),
                 models = models.Select(x => new { type = x.Type, provider = x.Provider, id = x.Id, name = x.Id })
             };

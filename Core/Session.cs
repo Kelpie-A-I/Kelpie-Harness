@@ -153,7 +153,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 if (history.Length > 0) extras["recall"] = OutputDigest.Help;
                 if (skills.Count > 0 && options.Skills == null) extras["skill"] = "Load an enabled skill by name.";
                 result = await workspace.ExecuteAsync(call, token, options.ReadOnly, advisor, report,
-                    (child, ct) => Dispatch(child, options, ct, true), extras, EmitAsync);
+                    (child, ct) => Dispatch(child, options, ct, true), extras, EmitAsync, options.Engine);
             }
             if (hooks?.AfterTool != null && result.Success)
                 result = await hooks.AfterTool(call, result, token);
@@ -227,6 +227,12 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     private async IAsyncEnumerable<string> LoopAsync(string? input, TurnOptions options,
         [EnumeratorCancellation] CancellationToken token = default)
     {
+        var policy = options.DecisionPolicy ?? new();
+        policy.Validate();
+        var ledger = options.Ledger ?? new DecisionLedger();
+        var engine = advisor is IBatchDecisionModel provider && !options.EvaluationOnly
+            ? new DecisionEngine(provider, policy, ledger, a => EmitAsync(a).GetAwaiter().GetResult()) : null;
+        options = options with { Ledger = ledger, Engine = engine };
         User? next = input == null ? null : new(input) { Images = options.Images };
         if (options.MaxSubagents is < 0 or > 8 || options.ReserveTokens < 0 || options.ContextTokenBudget < 256 ||
             options.ReserveTokens > options.ContextTokenBudget - 256 ||

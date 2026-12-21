@@ -75,7 +75,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
         bool readOnly = false, IDecisionModel? advisor = null, Action<Activity>? report = null,
         Func<ReadCall, CancellationToken, Task<Result>>? nestedDispatch = null,
         IReadOnlyDictionary<string, string>? extraTools = null,
-        Func<Activity, Task>? progress = null)
+        Func<Activity, Task>? progress = null, IDecisionEngine? decisions = null)
     {
         readOnly |= Isolation.Scope == SandboxScope.ReadOnly;
         token.ThrowIfCancellationRequested();
@@ -89,7 +89,8 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             var tools = Tools(readOnly);
             foreach (var pair in extraTools ?? new Dictionary<string, string>()) tools.TryAdd(pair.Key, pair.Value);
             return await Scripts.Run(call, tools, readOnly ? [] : scriptModels,
-                nestedDispatch ?? ((nested, ct) => ExecuteAsync(nested, ct, readOnly, advisor, report)), token);
+                nestedDispatch ?? ((nested, ct) => ExecuteAsync(nested, ct, readOnly, advisor, report)), token,
+                !readOnly && decisions is DecisionEngine { Policy.Scripts: { Enabled: true, AllowScriptDecisions: true } } e ? e : null);
         }
         try
         {
