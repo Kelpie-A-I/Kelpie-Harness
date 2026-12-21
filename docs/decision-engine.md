@@ -1,0 +1,50 @@
+# Decision engine
+
+Use a decision model for a bounded choice. Keep exact filters and calculations local. The chat model writes scripts, plans work and answers the user. See [measured tradeoffs](decision-benchmarks.md).
+
+## Configuration
+
+Include these fields in a session or goal request. The host accepts the policy object alone as JSON in `KELPIE_DECISION_POLICY`. SDK hosts can set `Session.DefaultDecisionPolicy` and clients can supply `TurnOptions.DecisionPolicy`.
+
+```json
+{
+  "decisionModel": "snap",
+  "decisionPolicy": {
+    "routing": "adaptive",
+    "allowDirectReads": true,
+    "directConfidence": 0.95,
+    "routingConfidence": 0.8,
+    "maxConsecutiveDirectCalls": 1,
+    "maxRequests": 128,
+    "context": { "strategy": "hybrid", "preferLocal": true, "allowGenerativeSummary": false },
+    "codeMode": { "enabled": true, "allowScriptDecisions": true, "maxRequests": 16, "maxQuestions": 128, "maxConcurrency": 4 },
+    "batch": { "enabled": true, "maxQuestionsPerRequest": 16 },
+    "cache": { "enabled": true }
+  }
+}
+```
+
+Choose `snap` or `jev` with the corresponding host credentials. Omitting the provider keeps the conventional loop. Enabling a provider may send objectives, candidate labels, tool previews, script inputs and evidence to that service. Only enable it for data approved for disclosure. Set `allowScriptDecisions` to false to keep the script callback closed. A read-only worker cannot use it.
+
+Host caps and confidence floors take precedence. A host-specified context strategy takes precedence as a unit. Omit the context object to retain existing extraction and summary flags. A stricter session can disable routing or direct reads. Routing alone does not control classification, approval, compaction or Goal evaluation.
+
+## Tool selection
+
+- `adaptive` uses the exposed catalog after Code Mode filtering. It skips repeated objectives except after discovery, avoids back-to-back direct calls and considers estimated marginal input cost, prompt cache hits and recent decision latency when available. A single explicitly named registered resource gets a binary confirmation question.
+- `hint` requests a transient recommendation. `shadow` measures structured proposals without applying them. `off` skips tool routing.
+- `Direct` requires at least 95% confidence and safe history replay. The host resolves a closed index to a read grant, a bound file from recent discovery, root listing, task list, skill or agent status. Expose external reads only as trusted non-mutating grants. A provider cannot supply a path, script, command or permission. Normal dispatch handles hooks, sandbox, approvals and results.
+- `Forced` selects a tool and the chat model supplies arguments. `None` asks for a response without tools. Both require compatible provider support. `Hint` leaves the tool choice open. `Passthrough` preserves normal generation. Low confidence, unsupported options and missing providers fall back conservatively. Code Mode itself always requires chat-generated or host-supplied code.
+
+## Contracts and budgets
+
+Pass a custom `IDecisionModel` to the session for the existing model, skill, context, routing, reasoning, approval and Goal choices. Implement `IContextSelector` for retention, `IBatchDecisionModel` for the script API and `IToolDecisionModel` for structured routing. Return exactly one answer per stable ID with a zero-based index and finite confidence in [0,1]. Binary questions use 0 for false and 1 for true. Unknown or ambiguous answers remain inconclusive. Honor cancellation and report usage in the batch or via `DecisionAccounting.Report` for legacy decisions.
+
+The root ledger reserves requests before dispatch across children and Goal attempts. Missing usage stays unknown. A hard `maxCostUsd` requires a trusted `IBoundedDecisionCost` maximum per request. Without a bound even a priced provider is blocked. Unreported charges retain their reservation. Keep independent Goal evidence checks enabled.
+
+Script queries deduplicate identical questions, split into groups of up to 16 and preserve logical order. The engine caches confident reusable answers within a run by provider identity, state, question, options and invalidation generation. It does not reuse approvals or Goal completion. Context retention has a separate cache. Prompt cache statistics measure chat prefix reuse.
+
+## Context and telemetry
+
+`local` extracts deterministic previews. `decision` adds semantic retention. `hybrid` can try local extraction first and only use a generative summary with explicit permission. Selecting `generative` explicitly requests conventional summarization. Retention considers call and result separately, requires at least 90% confidence for negative choices and keeps archived outputs recoverable. Protected context can still exceed a model limit.
+
+Read `Session.DecisionUsage` or the final `decision_usage` event for request counts, questions, reported tokens, unknown usage, cache hits and estimated cost. Use `decision_started`, `decision_completed`, `decision_batch_completed`, `decision_script_questions`, `decision_cached`, `decision_skipped`, `decision_fallback`, `decision_budget_exhausted`, `tool_routed` and `direct_tool_executed` for diagnostics. Count actual model savings through paired trials. A route alone does not establish savings.

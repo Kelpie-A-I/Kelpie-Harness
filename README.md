@@ -73,6 +73,10 @@ disables the session API. Use a trusted single-user computer.
   `KELPIE_MODEL` and `KELPIE_API_KEY` with explicit model ID `external`.
   For an existing local Ollama model use `dotnet run --project Demo -- MODEL`.
 
+## Decision engine
+
+[Configure adaptive routing](docs/decision-engine.md), [use decisions in C# scripts](docs/code-mode.md#decision-callbacks) or [compare live SubQ trials](docs/decision-benchmarks.md).
+
 ## Verification
 
 | Command | Scope |

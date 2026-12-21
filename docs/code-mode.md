@@ -87,3 +87,21 @@ hard links to private data, secrets or additional filesystems inside it.
 Permission prompts are separate. Selecting the FullAccess approval policy never
 changes the sandbox. Ask and Plan enforce read-only behavior at dispatch.
 External services and MCP callbacks remain responsible for their own isolation.
+
+## Decision callbacks
+
+The [decision policy](decision-engine.md) controls access to the session provider. A script never receives its credentials. Check availability before sending data through the host broker.
+
+```csharp
+var tickets = new[] { "Sign-in fails", "Invoice appears twice" };
+if (!Decisions.Available) return tickets;
+var questions = tickets.Select((text, i) =>
+    new DecisionQuestion(i.ToString(), "Classify this ticket: " + text,
+        new[] { "Authentication", "Billing" })).ToArray();
+var answers = await Decisions.Batch(questions);
+return new { answers, usage = Decisions.Usage };
+```
+
+Use `Decisions.Capabilities` to inspect the operations. `Choose(prompt, options)` and `Classify(text, categories)` return a string or null. `Evaluate(question, text)` returns a nullable boolean. `SelectMany(objective, candidates)` keeps uncertain candidates. `Rank(objective, candidates)` orders by binary relevance and preserves ties. For raw batches, check both the nullable index and confidence before acting. No callback invokes a generative model implicitly.
+
+The default limits are 128 logical questions, 16 provider calls and four concurrent callbacks shared with Models. Each SDK call counts toward the 128 internal call limit. Each provider request has a ten-second deadline within the script deadline. The host can lower these limits. Read-only scripts have no external model callbacks.

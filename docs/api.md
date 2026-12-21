@@ -222,6 +222,8 @@ User messages and recent turns remain intact. Canonical history is unchanged.
 
 ### Decision providers
 
+See [Decision engine](decision-engine.md) for session and Goal policy fields, host ceilings, routing, compaction and usage events.
+
 See [provider configuration](providers.md) for `command-code-jev` and `opencode-go-jev`.
 
 Pass `"decisionModel":"jev"` or `"decisionModel":"snap"` when opening a session
