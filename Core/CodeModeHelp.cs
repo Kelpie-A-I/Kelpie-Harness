@@ -2,7 +2,11 @@ namespace Kelpie;
 
 internal static class CodeModeHelp
 {
-    internal const string ReadExample = """return await Tools.Read("note");""";
+    internal const string ReadExample = """
+        var inputs = new System.Collections.Generic.List<string>();
+        foreach (var key in new[] { "first", "second" }) inputs.Add(await Tools.Read(key));
+        return inputs.ConvertAll(text => text.Length);
+        """;
     internal const string ChoiceExample = """
         if (!Decisions.Available || !Decisions.Capabilities.Contains("classify")) return "?";
         string note = await Tools.Read("note");
@@ -20,9 +24,9 @@ internal static class CodeModeHelp
         const string tools = "Run a C# async method body without Markdown fences. " +
             "Task<string> Tools.Read(string path); Task<JsonElement> Tools.Call(string name, object? args = null); " +
             "AllTools, SearchTools, Text(value), Store(key, value), Load<T>(key) and return. " +
-            "For a collection, read each input once, process all items and return the requested final format in one script. " +
+            "For a collection, read each input once in a single loop. Never sample a key in a separate script when reads are limited. Process all items and return the requested final format in the same script. " +
             "If a result is uncertain, include the relevant source text in the script output instead of a placeholder. " +
-            "No direct host filesystem or network. Example: " + ReadExample;
+            "No direct host filesystem or network. Example for lengths (replace keys and transformation): " + ReadExample;
         if (engine == null) return tools;
         var operations = engine.Capabilities.Operations;
         var help = tools + "\nOptional, host-authorized decision callbacks. " +
