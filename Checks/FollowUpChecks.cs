@@ -7,7 +7,7 @@ internal static class FollowUpChecks
 {
     private const string MatchArgs = """{"path":"state.txt","expected":"fixed"}""";
 
-    private sealed class VerificationModel : ILanguageModel
+    private sealed class VerificationModel(bool shell = false) : ILanguageModel
     {
         private int step;
         public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
@@ -17,6 +17,7 @@ internal static class FollowUpChecks
             token.ThrowIfCancellationRequested();
             yield return step++ switch
             {
+                0 or 2 when shell => new Request(new($"grep-{step}", "bash", "grep -q fixed state.txt")),
                 0 => new Request(new("verify-before", "verify_text", MatchArgs)),
                 1 => new Request(new("write", "write", """{"path":"state.txt","content":"fixed"}""")),
                 2 => new Request(new("verify-after", "verify_text", MatchArgs)),
@@ -43,6 +44,37 @@ internal static class FollowUpChecks
     {
         using var document = JsonDocument.Parse(result.Text);
         return document.RootElement.GetProperty("exit_code").GetInt32();
+    }
+
+    private static async Task RepeatApproval(string root, Action<bool, string> check, CancellationToken token)
+    {
+        int requests = 0;
+        var space = new Workspace(new Dictionary<string, ReadGrant>(), ApprovalMode.FullAccess,
+            (_, _) => Task.FromResult(++requests == 2), sandbox: new Sandbox(root: root));
+        var journal = new GoalReplayJournal();
+        Task<Result> Invoke(string name, string data, int attempt = 1) => space.ExecuteCoreAsync(
+            new(Guid.NewGuid().ToString(), name, data), token, false, null, null, null, null, null, null, journal, attempt);
+        const string command = "grep -q fixed state.txt";
+        var first = await Invoke("bash", command);
+        var write = await Invoke("write", """{"path":"state.txt","content":"updated"}""");
+        var nextAttempt = await Invoke("bash", command, 2);
+        var denied = await Invoke("bash", command);
+        var approved = await Invoke("bash", command);
+        var duplicate = await Invoke("bash", command);
+        check(first.Success && write.Success && !nextAttempt.Success && !denied.Success &&
+            approved.Success && ExitCodeOfShell(approved) == 1 && !duplicate.Success && requests == 2,
+            "A fresh shell approval applies once after an edit and cannot replay across attempts");
+
+        var receipt = journal.Start(space.ResourceScope, new("a", "shell", "check"), out var initial, 1);
+        check(initial && !receipt.CanRecheck(1, 1), "Uncertain invocations cannot be retried after edits");
+        receipt.Succeed(null, 0);
+        int winners = 0;
+        Parallel.For(0, 16, i =>
+        {
+            journal.Start(space.ResourceScope, new(i.ToString(), "shell", "check"), out bool won, 1, receipt);
+            if (won) Interlocked.Increment(ref winners);
+        });
+        check(winners == 1, "Only one concurrent verification replaces a prior receipt");
     }
 
     public static async Task Run(Action<bool, string> check, bool native, CancellationToken token)
@@ -135,6 +167,32 @@ internal static class FollowUpChecks
 
             if (OperatingSystem.IsLinux())
             {
+                foreach (bool goal in new[] { false, true })
+                {
+                    var path = Path.Combine(root, "state.txt");
+                    await File.WriteAllTextAsync(path, "initial", token);
+                    var isolated = new Sandbox(root: root)
+                    {
+                        RepeatableGoalChecks = new HashSet<(string, string)> { ("bash", "grep -q fixed state.txt") }
+                    };
+                    var worker = new Conversation("check", new ModelCatalog("fixture", new Dictionary<string, ModelProfile>
+                        { ["fixture"] = new(new VerificationModel(true), true) }), new Dictionary<string, ReadGrant>(),
+                        ApprovalMode.FullAccess, sandbox: isolated);
+                    if (goal)
+                    {
+                        var outcome = await new Master(new Shared()).Delegate(worker, "Check, edit and check again",
+                            [new("Current file passes", async ct => new Evidence(
+                                await File.ReadAllTextAsync(path, ct) == "fixed", "verified"))], new(), token).Completion;
+                        check(outcome.Evaluation.Complete, "Repeated shell verification completes the Goal");
+                    }
+                    else await worker.RunAsync("Check, edit and check again", new(), token);
+                    var commands = worker.Agent.History.OfType<Result>().Where(r => r.Tool == "bash").ToArray();
+                    check(commands.Length == 2 && commands.All(r => r.Success) &&
+                        commands.Select(ExitCodeOfShell).SequenceEqual([1, 0]),
+                        $"An authorized check runs twice around a write (Goal={goal})");
+                }
+                await RepeatApproval(root, check, token);
+
                 int approvals = 0;
                 var confined = new Workspace(new Dictionary<string, ReadGrant>(), ApprovalMode.Ask,
                     (_, _) => { approvals++; return Task.FromResult(true); }, sandbox: new Sandbox(root: root));

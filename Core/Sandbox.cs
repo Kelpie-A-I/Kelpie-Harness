@@ -10,6 +10,8 @@ public enum CodeExposure { On, Only, Off }
 
 public sealed class Sandbox
 {
+    // Host-only exact matches. These never bypass normal first-use approval.
+    public IReadOnlySet<(string Tool, string Command)>? RepeatableGoalChecks { get; init; }
     public WorkerTrees? Trees { get; init; }
     public SandboxScope Scope { get; }
     public string? Root { get; }
@@ -91,6 +93,7 @@ public sealed class Sandbox
                 call.Name == "edit" ? version => expectedVersion = version : null),
             RequiresApproval: Changes(call.Name), Mutates: Changes(call.Name))
         {
+            ShellCommand = call.Name is "bash" or "powershell" or "shell" ? text : null,
             VerifyGoalEffect = call.Name is "write" or "edit" ? async token =>
             {
                 if (expectedVersion == null) return null;

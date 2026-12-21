@@ -75,6 +75,7 @@ public sealed record ReadGrant(Func<CancellationToken, Task<string>> Read,
     bool Mutates = false, bool MandatoryConfirmation = false,
     Func<Func<string, Task>, CancellationToken, Task<string>>? ReadWithProgress = null)
 {
+    internal string? ShellCommand { get; init; }
     // Optional host-owned, read-only check for the exact effect of this bound operation.
     // True verifies current state; false means the effect is absent; null means it is unknown.
     // Never provide a verifier for an irreversible or otherwise ambiguous operation.

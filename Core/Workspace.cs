@@ -202,9 +202,22 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             else report?.Invoke(activity);
             return new(call.Id, stillPresent == true, detail);
         }
-        if (replay?.Find(ResourceScope, call) is { } earlier) return await VerifyEarlier(earlier);
+        var earlier = replay?.Find(ResourceScope, call);
+        if (earlier != null)
+        {
+            if (grant.ShellCommand is not string command ||
+                !earlier.CanRecheck(goalAttempt, replay!.Revision(ResourceScope)))
+                return await VerifyEarlier(earlier);
 
-        if (grant.MandatoryConfirmation || grant.RequiresApproval && mode != ApprovalMode.FullAccess)
+            // A file change makes verification useful, but cannot authorize a shell.
+            // Never use an automatic approval recommendation for a repeat.
+            if (Isolation.RepeatableGoalChecks?.Contains((call.Name, command)) != true)
+            {
+                if (ask == null) return await VerifyEarlier(earlier);
+                if (!await ask(call, token)) return new(call.Id, false, "Repeat approval denied.");
+            }
+        }
+        else if (grant.MandatoryConfirmation || grant.RequiresApproval && mode != ApprovalMode.FullAccess)
         {
             bool approved = false;
             if (!grant.MandatoryConfirmation && mode == ApprovalMode.ApproveForMe &&
@@ -232,7 +245,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
         GoalReplayJournal.Receipt? started = null;
         if (replay != null)
         {
-            started = replay.Start(ResourceScope, call, out bool mayExecute);
+            started = replay.Start(ResourceScope, call, out bool mayExecute, goalAttempt, earlier);
             if (!mayExecute) return await VerifyEarlier(started);
         }
         report?.Invoke(new("execute", call.Resource));
@@ -241,7 +254,11 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             var text = grant.ReadWithProgress == null
                 ? await grant.Read(token)
                 : await grant.ReadWithProgress(UpdateAsync, token);
-            started?.Succeed(grant.VerifyGoalEffect);
+            if (started != null)
+            {
+                if (call.Name is "write" or "edit") replay!.Changed(ResourceScope);
+                started.Succeed(grant.VerifyGoalEffect, replay!.Revision(ResourceScope));
+            }
             return new(call.Id, true, text);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException or JsonException or System.ComponentModel.Win32Exception)

@@ -8,11 +8,25 @@ namespace Kelpie;
 // partially succeeded. It is not proof that the expected effect still exists.
 internal sealed class GoalReplayJournal
 {
-    internal sealed class Receipt
+    private readonly ConcurrentDictionary<Guid, long> revisions = new();
+    internal void Changed(Guid scope) => revisions.AddOrUpdate(scope, 1, (_, n) => n + 1);
+    internal long Revision(Guid scope) => revisions.GetValueOrDefault(scope);
+
+    internal sealed class Receipt(int attempt)
     {
         private Func<CancellationToken, Task<bool?>>? verify;
-        internal void Succeed(Func<CancellationToken, Task<bool?>>? postcondition) =>
+        private long completedRevision = -1;
+        internal void Succeed(Func<CancellationToken, Task<bool?>>? postcondition, long revision)
+        {
             Volatile.Write(ref verify, postcondition);
+            Volatile.Write(ref completedRevision, revision);
+        }
+
+        internal bool CanRecheck(int currentAttempt, long revision)
+        {
+            long completed = Volatile.Read(ref completedRevision);
+            return currentAttempt == attempt && completed >= 0 && revision > completed;
+        }
 
         internal async Task<bool?> VerifyAsync(CancellationToken token)
         {
@@ -35,9 +49,15 @@ internal sealed class GoalReplayJournal
 
     internal Receipt? Find(Guid scope, ReadCall call) => issued.GetValueOrDefault(Key(scope, call));
 
-    internal Receipt Start(Guid scope, ReadCall call, out bool mayExecute)
+    internal Receipt Start(Guid scope, ReadCall call, out bool mayExecute, int attempt = 0, Receipt? replace = null)
     {
-        var proposed = new Receipt();
+        var proposed = new Receipt(attempt);
+        if (replace != null)
+        {
+            // Two callers may have received approval for the same prior receipt.
+            mayExecute = issued.TryUpdate(Key(scope, call), proposed, replace);
+            return mayExecute ? proposed : issued[Key(scope, call)];
+        }
         var actual = issued.GetOrAdd(Key(scope, call), proposed);
         mayExecute = ReferenceEquals(actual, proposed);
         return actual;

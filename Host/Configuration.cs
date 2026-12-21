@@ -8,6 +8,27 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
         System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, TokenPrice>>(
             Environment.GetEnvironmentVariable("KELPIE_TOKEN_PRICES") ?? "{}") ?? [];
 
+    private readonly HashSet<(string, string)> repeatableChecks = LoadChecks();
+
+    private static HashSet<(string, string)> LoadChecks()
+    {
+        var json = Environment.GetEnvironmentVariable("KELPIE_REPEATABLE_GOAL_CHECKS") ?? "{}";
+        var entries = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string[]>>(json)
+            ?? throw new ArgumentException("Invalid Goal check configuration.");
+        HashSet<(string, string)> checks = [];
+        foreach (var (tool, commands) in entries)
+        {
+            if (tool is not ("bash" or "powershell" or "shell") || commands == null)
+                throw new ArgumentException("Expected a shell tool and an array of commands.");
+            foreach (var command in commands)
+            {
+                if (string.IsNullOrWhiteSpace(command)) throw new ArgumentException("Empty Goal check.");
+                checks.Add((tool, command));
+            }
+        }
+        return checks;
+    }
+
     private CacheRates? Rates(string alias) => Prices.TryGetValue(alias, out var price)
         ? new(price.Input, price.Cached, price.CacheWrite) : null;
 
@@ -62,11 +83,11 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
             snap || decisionModel == "snap" ? new Snap(client, snapKey!) { InputPricePerMillion = tariff?.Input, OutputPricePerMillion = tariff?.Output } : null;
         if (!Allows(scope)) throw new ArgumentException("Sandbox scope not enabled by host.");
         var sandbox = new Sandbox(scope, Environment.GetEnvironmentVariable("KELPIE_WORKSPACE"),
-            allowHostAccess: scope == SandboxScope.FullAccess);
+            allowHostAccess: scope == SandboxScope.FullAccess) { RepeatableGoalChecks = repeatableChecks };
         if (sandbox.Root != null && scope != SandboxScope.ReadOnly &&
             Environment.GetEnvironmentVariable("KELPIE_WORKTREES") is string directory)
             sandbox = new Sandbox(scope, sandbox.Root, allowHostAccess: scope == SandboxScope.FullAccess)
-                { Trees = new WorkerTrees(sandbox.Root, directory) };
+                { RepeatableGoalChecks = repeatableChecks, Trees = new WorkerTrees(sandbox.Root, directory) };
         var grants = new Dictionary<string, ReadGrant>
         {
             ["note"] = new(_ => Task.FromResult("The lighthouse opens at sunrise."), EligibleForAutomaticApproval: true)
