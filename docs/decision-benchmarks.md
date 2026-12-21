@@ -108,3 +108,13 @@ The synthetic `--engine-bench` rerun was interrupted by the benchmark environmen
 Both baseline and adaptive passed all five named-read trials. Adaptive halved Savant calls while total HTTP requests stayed at 10. Baseline had partial cache reuse; adaptive had none in this rerun. These are workload-specific measurements and do not establish general cost savings. The SDK variant used direct reads; it did not exercise semantic decisions inside a script.
 
 The benchmark host blocked bubblewrap's network namespace initialization, so the four Code Mode rows are not valid performance measurements or evidence of a Code Mode regression. The native platform workflow used separate runners and passed. This rerun does not replace the historical benchmarks above or complete the planned benchmark matrix.
+
+### Generated C# attempt diagnostics
+
+`--code-comparison` reports `scriptAttempts` per trial. Each entry counts nested tool
+requests, read requests, successful reads, repeated successful reads of the same
+resource inside that invocation, and decision SDK requests. A read of the same
+resource in a later invocation is fresh and belongs to that invocation. The
+optional failure category and compiler diagnostic IDs contain no script source,
+output, arguments, paths, or runtime error messages. The workload, scoring,
+exact-read and logical-call checks are unchanged.

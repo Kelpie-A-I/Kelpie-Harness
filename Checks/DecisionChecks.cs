@@ -76,6 +76,7 @@ internal static class DecisionChecks
         using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var ct = stop.Token;
         await SharedDecisionChecks.Run(check, ct);
+        await FollowUpChecks.Run(check, native, ct);
         await DecisionReviewChecks.Run(check, native, ct);
         var binary = new NarrowAdvisor(new(DecisionOperation.Binary, MaxQuestionsPerRequest: 2));
         var binaryEngine = new DecisionEngine(binary, new(), new(), _ => Task.CompletedTask);

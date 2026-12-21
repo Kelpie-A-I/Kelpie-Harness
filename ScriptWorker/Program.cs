@@ -22,18 +22,38 @@ if (args is ["--edit", var path])
 }
 if (args is ["--file-version", var versionPath])
 {
-    using var file = new FileStream(versionPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+    Console.WriteLine(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(await ReadStableFile(versionPath))));
+    return;
+}
+if (args is ["--verify-text", var verifyPath])
+{
+    try
+    {
+        string expected = JsonSerializer.Deserialize<string>(Console.In.ReadToEnd()) ?? throw new InvalidDataException();
+        var content = new UTF8Encoding(false, true).GetString(await ReadStableFile(verifyPath));
+        Console.WriteLine("kelpie-verify-text-v1");
+        Environment.ExitCode = content.Equals(expected, StringComparison.Ordinal) ? 0 : 1;
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException or DecoderFallbackException or JsonException)
+    {
+        Environment.ExitCode = 2;
+    }
+    return;
+}
+
+static async Task<byte[]> ReadStableFile(string filePath)
+{
+    using var file = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
     long length = file.Length;
     var lastWrite = File.GetLastWriteTimeUtc(file.SafeFileHandle);
     if (length > 8 * 1024 * 1024) throw new IOException("File too large.");
     var content = new byte[(int)length];
     await file.ReadExactlyAsync(content);
-    var current = new FileInfo(versionPath);
+    var current = new FileInfo(filePath);
     if (file.ReadByte() != -1 || file.Length != length || File.GetLastWriteTimeUtc(file.SafeFileHandle) != lastWrite ||
         !current.Exists || current.Length != length || current.LastWriteTimeUtc != lastWrite)
         throw new IOException("File changed during verification.");
-    Console.WriteLine(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(content)));
-    return;
+    return content;
 }
 if (args is ["--compile-only"])
 {
@@ -59,7 +79,11 @@ try
     catch (Finished) { }
     Bridge.Finish(null);
 }
-catch (Exception e) { Bridge.Finish(e.GetBaseException().Message); }
+catch (Exception e)
+{
+    var error = e.GetBaseException();
+    Bridge.Finish(error.Message, error);
+}
 
 static byte[] Compile(string body)
 {
@@ -85,12 +109,17 @@ static byte[] Compile(string body)
     using var buffer = new MemoryStream();
     var result = compilation.Emit(buffer);
     if (!result.Success)
-        throw new InvalidOperationException(string.Join("\n", result.Diagnostics
-            .Where(d => d.Severity == DiagnosticSeverity.Error).Take(10)));
+        throw new ScriptCompilationFailure(result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)
+            .Take(10).ToArray());
     return buffer.ToArray();
 }
 
 internal sealed class Finished : Exception;
+internal sealed class ScriptCompilationFailure(Diagnostic[] diagnostics)
+    : Exception(string.Join("\n", diagnostics.Select(d => d.ToString())))
+{
+    internal string[] Codes { get; } = diagnostics.Select(d => d.Id).Distinct().ToArray();
+}
 internal sealed class ScriptWriter : TextWriter
 {
     public override Encoding Encoding => Encoding.UTF8;
@@ -147,10 +176,21 @@ internal static class Bridge
             Output.Append(value);
         }
     }
-    public static void Finish(string? error)
+    public static void Finish(string? error, Exception? exception = null)
     {
+        var category = exception switch
+        {
+            null => null,
+            ScriptCompilationFailure => "compiler",
+            ArgumentException => "runtime_argument",
+            InvalidOperationException => "runtime_invalid_operation",
+            NullReferenceException => "runtime_null_reference",
+            ArithmeticException => "runtime_arithmetic",
+            _ => "runtime_other"
+        };
         lock (Output) lock (Values)
-            channel.WriteLine(JsonSerializer.Serialize(new { ok = error == null,
+            channel.WriteLine(JsonSerializer.Serialize(new { ok = error == null, category,
+                codes = (exception as ScriptCompilationFailure)?.Codes,
                 output = Output.ToString().TrimEnd('\n'), error, store = Values }));
     }
 }

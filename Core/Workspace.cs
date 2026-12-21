@@ -9,6 +9,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     IReadOnlyList<ScriptModel>? models = null)
 {
     internal readonly CodeMode Scripts = new();
+    internal Action<ScriptAttemptReport>? ObserveScripts { get; init; }
     public Sandbox Isolation { get; } = sandbox ?? new();
     public TodoBoard Todos { get; } = new();
     private readonly ScriptModel[] scriptModels = models?.ToArray() ?? [];
@@ -57,6 +58,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             tools["read"] = "Read {resource} by key or {path,offset?,limit?} in the workspace.";
             tools["ls"] = "List directory entries using {path}.";
             tools["grep"] = "Search workspace text using {path,pattern}.";
+            tools["verify_text"] = "Check exact UTF-8 file contents with {path,expected}. Read-only and repeatable after edits; returns matches and exit_code (0 match, 1 mismatch).";
             tools["find"] = "Find files using {path,pattern} and a glob.";
             if (!readOnly)
             {
@@ -130,7 +132,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             return await Scripts.Run(call, tools, readOnly ? [] : scriptModels,
                 nestedDispatch ?? ((nested, ct) => ExecuteAsync(nested, ct, readOnly, advisor, report)), token,
                 ScriptDecisionEngine(readOnly, decisions),
-                AuthorizeScriptDecision, DecisionCacheVersion);
+                AuthorizeScriptDecision, DecisionCacheVersion, ObserveScripts);
         }
         try
         {
@@ -193,6 +195,8 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
                 false => ("goal_operation_conflict", "Earlier Goal effect is no longer present. Inspect current state and obtain current authorization before re-planning. No operation was repeated."),
                 null => ("goal_operation_unknown", "Earlier Goal operation has an unknown current outcome. Verify independently before re-planning. No operation was repeated.")
             };
+            if (stillPresent == null && Isolation.Root != null && call.Name is "bash" or "shell" or "powershell")
+                detail += " For exact file-content verification, use the read-only verify_text tool instead.";
             var activity = new Activity(kind, detail, Call: requestedCall);
             if (progress != null) await progress(activity);
             else report?.Invoke(activity);

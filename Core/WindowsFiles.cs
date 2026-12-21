@@ -90,6 +90,17 @@ internal static class WindowsFiles
             if (name != "write")
             {
                 if (file.Length > 8 * 1024 * 1024) throw new IOException("File too large.");
+                if (name == "verify_text")
+                {
+                    var content = new byte[(int)file.Length];
+                    await file.ReadExactlyAsync(content, token);
+                    try
+                    {
+                        var observedText = encoding.GetString(content);
+                        return Sandbox.VerificationResult(observedText.Equals(text, StringComparison.Ordinal) ? 0 : 1);
+                    }
+                    catch (DecoderFallbackException) { throw new IOException("Expected a UTF-8 file."); }
+                }
                 using var reader = new StreamReader(file, encoding, false, leaveOpen: true);
                 string value = await reader.ReadToEndAsync(token);
                 if (name == "read")

@@ -27,7 +27,9 @@ internal static class CodeComparison
                 x => new ReadGrant(_ => { Interlocked.Increment(ref reads); return Task.FromResult(x.Item); }, false));
             var events = new List<Kelpie.Activity>();
             var semantic = mode is "semantic" or "batch";
-            var session = new Session(models, new Workspace(grants), semantic ? advisor : null, report: events.Add);
+            var attempts = new List<ScriptAttemptReport>();
+            var workspace = new Workspace(grants) { ObserveScripts = attempts.Add };
+            var session = new Session(models, workspace, semantic ? advisor : null, report: events.Add);
             var prompt = "Read each ticket0 through ticket4 exactly once. Classify authentication as A, billing as B. " +
                 "Return exactly the five letters in order without spaces. " + (mode switch
                 {
@@ -59,6 +61,9 @@ internal static class CodeComparison
             all &= valid && compliant;
             process.Refresh();
             Console.WriteLine(JsonSerializer.Serialize(new { round, mode, valid, compliant, error, reads, decisions, logical,
+                scriptAttempts = attempts.Select((record, i) => new { attempt = i + 1, record.ToolRequests,
+                    record.ReadRequests, record.SuccessfulReads, record.RepeatedReads, record.DecisionRequests,
+                    record.Failure, record.CompilerCodes }),
                 requests = budget.Count - start, ms = watch.ElapsedMilliseconds,
                 inferences = usage.Length, tools = events.Count(x => x.Kind == "tool_execution_start"),
                 input = usage.Sum(x => x.InputTokens), output = usage.Sum(x => x.OutputTokens), cached = usage.Sum(x => x.CachedTokens),

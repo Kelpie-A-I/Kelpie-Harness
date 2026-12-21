@@ -44,28 +44,42 @@ internal sealed class CodeMode
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
         CancellationToken token, DecisionEngine? engine = null,
         Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision = null,
-        Func<string?>? cacheVersion = null)
+        Func<string?>? cacheVersion = null, Action<ScriptAttemptReport>? observe = null)
     {
         await gate.WaitAsync(token);
+        var trace = observe == null ? null : new ScriptAttemptTrace();
         try
         {
-            return await Execute(call, catalog, models, invoke, token, engine, authorizeDecision, cacheVersion);
+            var result = await Execute(call, catalog, models, invoke, token, engine, authorizeDecision, cacheVersion, trace);
+            if (!result.Success) trace?.Fail("host_rejected");
+            return result;
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
+            trace?.Fail("timeout");
             return new(call.Id, false, "Script deadline exceeded.");
+        }
+        catch (OperationCanceledException)
+        {
+            trace?.Fail("canceled");
+            throw;
         }
         catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception or JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
         {
+            trace?.Fail("worker_unavailable_or_protocol");
             return new(call.Id, false, "Code Mode worker unavailable or invalid response.");
         }
-        finally { gate.Release(); }
+        finally
+        {
+            try { if (trace != null) observe!(trace.Snapshot()); }
+            finally { gate.Release(); }
+        }
     }
 
     private async Task<Result> Execute(ReadCall call, Dictionary<string, string> catalog,
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
         CancellationToken token, DecisionEngine? engine,
-        Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision, Func<string?>? cacheVersion)
+        Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision, Func<string?>? cacheVersion, ScriptAttemptTrace? trace)
     {
         bool windows = OperatingSystem.IsWindows() && !WslRunner.Enabled;
         if (!windows) ExecutionRunner.RequireProcessIsolation();
@@ -139,6 +153,7 @@ internal sealed class CodeMode
             var id = request.GetProperty("id").GetInt32();
             var name = request.GetProperty("name").GetString()!;
             var args = request.GetProperty("args");
+            trace?.Request(name);
             bool ok = false;
             object value = "Invalid tool request.";
             try
@@ -190,7 +205,8 @@ internal sealed class CodeMode
                     var result = await invoke(new($"{call.Id}.{id}", name, resource), ct);
                     ok = result.Success;
                     value = result.Text;
-                    if (ok && name is "bash" or "shell" or "powershell" or "tool_search" or "todo" || ok && name.StartsWith("mcp__"))
+                    if (ok && name == "read") trace?.ReadSucceeded(resource);
+                    if (ok && name is "bash" or "shell" or "powershell" or "tool_search" or "todo" or "verify_text" || ok && name.StartsWith("mcp__"))
                         value = JsonSerializer.Deserialize<JsonElement>(result.Text);
                 }
             }
@@ -237,7 +253,11 @@ internal sealed class CodeMode
                     outputs[key] = output;
                     output = output[..(limit / 2)] + $"\n[Full output: {key}]\n" + output[^(limit / 2)..];
                 }
-                if (!success) output += "\nScript error: " + message.GetProperty("error").GetString();
+                if (!success)
+                {
+                    trace?.WorkerFailure(message);
+                    output += "\nScript error: " + message.GetProperty("error").GetString();
+                }
                 return new(call.Id, success, output, call.Name) { ArtifactKey = key };
             }
             throw new IOException("Worker exited.");
