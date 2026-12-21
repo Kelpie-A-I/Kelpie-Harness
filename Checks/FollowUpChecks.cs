@@ -79,6 +79,19 @@ internal static class FollowUpChecks
 
     public static async Task Run(Action<bool, string> check, bool native, CancellationToken token)
     {
+        foreach (var exposure in new[] { CodeExposure.Only, CodeExposure.On, CodeExposure.Off })
+        {
+            var guide = await Turn.PrepareAsync(new TurnOptions(CodeMode: exposure), "Read once",
+                new Dictionary<string, Skill>(), new Workspace(new Dictionary<string, ReadGrant>()),
+                null, new(new VerificationModel(), true), token);
+            bool only = exposure == CodeExposure.Only;
+            check(guide.Text.Contains("call read with its exact resource key") == !only &&
+                guide.Text.Contains("via Tools.Read") == only &&
+                (exposure == CodeExposure.Off ? !guide.Tools!.ContainsKey("codemode") :
+                    guide.Tools!["codemode"].Contains("read each input once")),
+                $"Read guidance matches exposed tools ({exposure})");
+        }
+
         var first = new ScriptAttemptTrace();
         var second = new ScriptAttemptTrace();
         foreach (var attempt in new[] { first, first, second })

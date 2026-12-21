@@ -60,7 +60,11 @@ internal static class Turn
         var first = await routing;
         catalog = catalog.OrderBy(x => x.Key, StringComparer.Ordinal).ToDictionary();
         string text = "Allowed resource keys: " + JsonSerializer.Serialize(tools);
-        text += "\nWhen asked to read a resource, call read with its exact resource key before answering. Use the returned text as evidence.";
+        text += options.CodeMode == CodeExposure.Only
+            ? "\nRead requested resources via Tools.Read with exact keys in codemode. Respect read counts across scripts. " +
+              "For local classification, match likely synonyms and examples of each category, not just category names. " +
+              "Return ambiguous inputs alongside partial results so you can resolve them without another read."
+            : "\nWhen asked to read a resource, call read with its exact resource key before answering. Use the returned text as evidence.";
         text += options.Mode switch
         {
             ActionMode.Ask => "\nAnswer the user's question using read-only investigation. Ask for clarification when needed.",

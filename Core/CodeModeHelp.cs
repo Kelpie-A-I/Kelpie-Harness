@@ -20,6 +20,8 @@ internal static class CodeModeHelp
         const string tools = "Run a C# async method body without Markdown fences. " +
             "Task<string> Tools.Read(string path); Task<JsonElement> Tools.Call(string name, object? args = null); " +
             "AllTools, SearchTools, Text(value), Store(key, value), Load<T>(key) and return. " +
+            "For a collection, read each input once, process all items and return the requested final format in one script. " +
+            "If a result is uncertain, include the relevant source text in the script output instead of a placeholder. " +
             "No direct host filesystem or network. Example: " + ReadExample;
         if (engine == null) return tools;
         var operations = engine.Capabilities.Operations;

@@ -41,6 +41,8 @@ Pass a custom `IDecisionModel` to the session for the existing model, skill, con
 
 The root ledger reserves requests before dispatch across children and Goal attempts. Missing usage stays unknown. A hard `maxCostUsd` requires a trusted `IBoundedDecisionCost` maximum per request. Without a bound even a priced provider is blocked. If measured spend exceeds a provider's guaranteed reservation, additional decision requests fail closed for that run. Unreported charges retain their reservation. Keep independent Goal evidence checks enabled.
 
+In Code Mode only, the model receives instructions to use `Tools.Read` with exact resource keys. For a collection, process each input once and return enough evidence to resolve uncertain classifications from the first result. This guidance reduces redundant reads. It does not enforce an access quota. The broker still checks each invocation and allows fresh observations of mutable resources. Use a host grant with its own counter if a strict quota is required.
+
 Script queries deduplicate identical questions, split into groups of up to 16 and preserve logical order. The engine caches confident reusable answers within a run by provider identity, state, question, options and invalidation generation. It does not reuse approvals or Goal completion. A host can supply `Workspace.DecisionCacheVersion` for mutable permission or resource epochs; a null epoch disables reuse. The broker invalidates scoped decisions when a potentially mutating operation begins and ends, even on an error. Context retention has a separate cache. Prompt cache statistics measure chat prefix reuse.
 
 ## Context and telemetry
