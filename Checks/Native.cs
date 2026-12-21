@@ -48,7 +48,6 @@ internal static class Native
                 var legacy = new WindowsShell(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"), true);
                 var legacyResult = await legacy.Run(root,
                     "if (![IO.File]::Exists('.env')) { [IO.File]::WriteAllText('copy',[IO.File]::ReadAllText('test')); [Console]::WriteLine([IO.File]::ReadAllText('copy')) }", 30, deadline.Token);
-                Console.WriteLine("Windows PowerShell sample: " + legacyResult[..Math.Min(legacyResult.Length, 800)]);
                 check(WindowsShell.Probe(legacy) != null && legacyResult.Contains("updated") && !File.Exists(Path.Combine(root, "copy")) &&
                     File.ReadAllText(Path.Combine(root, "test")) == "updated", "Windows PowerShell supports isolated snapshots");
                 var host = new Workspace(new Dictionary<string, ReadGrant>(), ApprovalMode.FullAccess,
@@ -61,8 +60,8 @@ internal static class Native
                     try {
                         $a = [Reflection.Assembly]::Load('Microsoft.PowerShell.Commands.Management, Version=3.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35')
                         Import-Module -Assembly $a
-                        Set-Location -LiteralPath ([Environment]::CurrentDirectory)
-                        if (Test-Path test) { [Console]::WriteLine((Get-Content test)) } else { [Console]::WriteLine("No relative test file") }
+                        $file = [IO.Path]::Combine([Environment]::CurrentDirectory, 'test')
+                        [Console]::WriteLine((Get-Content -LiteralPath $file))
                     } catch { [Console]::WriteLine($_.Exception.Message) }
                     """, 30, deadline.Token);
                 Console.WriteLine("Legacy management assembly: " + modules[..Math.Min(400, modules.Length)]);
@@ -110,6 +109,7 @@ internal static class Native
                     grep -qi wsl2 /proc/sys/kernel/osrelease &&
                     [[ "$(cat test)" == updated ]] && echo wsl_verified
                     """);
+                Console.WriteLine("WSL shell diagnostic: " + kernel.Text[..Math.Min(400, kernel.Text.Length)]);
                 check(kernel.Success && kernel.Text.Contains("wsl_verified"),
                     "WSL 2 shell sees only the mounted workspace and no host drive or interop launcher");
             }
