@@ -83,3 +83,28 @@ Provider cache state was not forced. Positive cached input can represent partial
 |code|batch|0|5|—|16015|
 |engineering|baseline|0|5|—|11138|
 |engineering|adaptive|0|5|—|12520|
+
+## Validation of the routing hardening (2026-12-21)
+
+Tested [5e60c5f](https://github.com/Kelpie-A-I/Kelpie-Harness/commit/5e60c5f284bd2ceb1b999cd2c47cfa0433dceef1). The complete Release solution built with no warnings or errors, and 196 local portable checks passed. The [platform workflow](https://github.com/Kelpie-A-I/Kelpie-Harness/actions/runs/50827203320) passed portable and native isolation checks on Linux, macOS and Windows, including the separate Windows WSL 2 step.
+
+The live `--subq` and `--subq-agents` checks passed with Savant 1.4 and Snap 1.3 on synthetic inputs: 2 HTTP requests without the advisor, 3 with the advisor, and 7 for the delegation check (12 total). Jev passed offline provider contract checks; no credential was available for a live Jev run.
+
+### Partial routing rerun
+
+The synthetic `--engine-bench` rerun was interrupted by the benchmark environment's network policy. It emitted [37 of 40 planned rows](decision-routing-5e60c5f.jsonl), logging 90 HTTP requests across those rows. Counts and medians below cover only the recorded rows. Input, cached input, output, and decision tokens are sums; cached input is a subset of input.
+
+|Mode|Rows|Passed|HTTP requests|Savant calls|Input|Cached input|Output|Decision tokens|Median ms|
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|baseline|5|5|10|10|6125|2048|465|0|5605|
+|adaptive|5|5|10|5|3695|0|76|655|1172|
+|sdk|5|5|10|5|4140|256|61|655|1003|
+|code|4|0|15|15|8526|3968|1456|0|7073|
+|context|4|4|8|8|5644|3840|301|0|2062|
+|hint|4|4|12|8|5644|4480|285|532|2119|
+|outage|5|5|10|10|7055|4480|404|0|1921|
+|shadow|5|5|15|10|7055|3840|372|655|2483|
+
+Both baseline and adaptive passed all five named-read trials. Adaptive halved Savant calls while total HTTP requests stayed at 10. Baseline had partial cache reuse; adaptive had none in this rerun. These are workload-specific measurements and do not establish general cost savings. The SDK variant used direct reads; it did not exercise semantic decisions inside a script.
+
+The benchmark host blocked bubblewrap's network namespace initialization, so the four Code Mode rows are not valid performance measurements or evidence of a Code Mode regression. The native platform workflow used separate runners and passed. This rerun does not replace the historical benchmarks above or complete the planned benchmark matrix.
