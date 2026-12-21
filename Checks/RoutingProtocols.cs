@@ -89,6 +89,28 @@ internal static class RoutingProtocols
                 $"Native {protocol} tool choice honors protocol capabilities");
         }
 
+        const string savant = """
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"id1","function":{"name":"read","arguments":"{\"resource\":"}}]}}]}
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"note\"}"}}]},"finish_reason":"stop"}]}
+            data: [DONE]
+            """;
+        foreach (var (choice, remote, valid) in new (string?, bool, bool)[]
+            { ("read", true, true), (null, true, false), ("write", true, false), ("read", false, false) })
+        {
+            using var http = new HttpClient(new Wire(savant));
+            var chat = new Chat(http, remote ? SubQ.ChatEndpoint : endpoint, SubQ.Savant);
+            Message[] history = [new Instructions("fixture", Tools: new Dictionary<string, string>
+                { ["read"] = "Read.", ["write"] = "Write." }) { ToolChoice = choice }, new User("fixture")];
+            bool parsed = false;
+            try
+            {
+                var frames = await chat.StreamAsync(history, default).ToArrayAsync();
+                parsed = frames is [Request { Call: { Id: "id1", Name: "read", Resource: "note" } }];
+            }
+            catch (InvalidDataException) when (!valid) { }
+            check(parsed == valid, $"Savant stop requires its exact forced call ({choice}, official endpoint={remote})");
+        }
+
         var fallbackWire = new Wire(chatSse, rejectFirst: true);
         using var fallbackClient = new HttpClient(fallbackWire);
         var fallbackModel = new Chat(fallbackClient, endpoint, "fixture");
