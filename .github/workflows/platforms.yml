@@ -39,17 +39,18 @@ jobs:
       - name: Exercise desktop isolation
         if: runner.os != 'Linux'
         run: dotnet run --no-build -c Release --project Checks -- --native
-      - name: Probe WSL 2 on an ephemeral Windows runner
-        if: runner.os == 'Windows' && github.event_name == 'push'
-        timeout-minutes: 5
+      - name: Exercise WSL 2 isolation
+        if: runner.os == 'Windows'
+        timeout-minutes: 8
         shell: pwsh
+        env:
+          KELPIE_RUNNER: wsl
+          KELPIE_WSL_DISTRO: Ubuntu-24.04
         run: |
-          $feature = Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform
-          Write-Host "VirtualMachinePlatform $($feature.State)"
-          wsl.exe --status
+          $PSNativeCommandUseErrorActionPreference = $true
           wsl.exe --install --distribution Ubuntu-24.04 --no-launch --web-download
-          if ($LASTEXITCODE -eq 0) {
-            wsl.exe -d Ubuntu-24.04 -u root --exec uname -r
-          }
-          Write-Host "WSL provisioning exit code $LASTEXITCODE"
-          exit 0
+          wsl.exe -d Ubuntu-24.04 -u root --exec bash .github/workflows/setup-wsl.sh
+          wsl.exe --terminate Ubuntu-24.04
+          Start-Sleep -Seconds 5
+          wsl.exe -d Ubuntu-24.04 --exec id
+          dotnet run --no-build -c Release --project Checks -- --wsl
