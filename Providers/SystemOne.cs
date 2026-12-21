@@ -38,7 +38,7 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolD
             if (answers.TryGetProperty(key, out var item) && item.ValueKind == JsonValueKind.Object &&
                 item.TryGetProperty("noul", out var value) && value.ValueKind == JsonValueKind.Number &&
                 value.TryGetDouble(out var p) && p is >= 0 and <= 1)
-                return p >= threshold ? true : 1 - p >= threshold ? false : null;
+                return p >= threshold ? true : 1 - p >= Math.Max(.9, threshold) ? false : null;
             return null;
         }
         var decisions = new Retention?[operations.Count];
@@ -125,9 +125,16 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolD
             })
         };
         request.Headers.Authorization = new("Bearer", apiKey);
-        using var response = retry ? await InferenceHttp.SendAsync(client, request, token) : await client.SendAsync(request, token);
+        using var response = retry && !DecisionAccounting.IsMetered ? await InferenceHttp.SendAsync(client, request, token) : await client.SendAsync(request, token);
         response.EnsureSuccessStatusCode();
         using var document = await response.Content.ReadFromJsonAsync<JsonDocument>(token);
-        return document!.RootElement.Clone();
+        var root = document!.RootElement;
+        if (root.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
+        {
+            long? Count(string name) => usage.TryGetProperty(name, out var item) && item.ValueKind == JsonValueKind.Number &&
+                item.TryGetInt64(out var value) ? value : null;
+            DecisionAccounting.Report(Count("input_tokens"), Count("output_tokens"));
+        }
+        return root.Clone();
     }
 }

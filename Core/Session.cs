@@ -17,6 +17,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     public Guid ArchiveId => compaction.Id;
     private Message[] history = [];
     private readonly PromptCacheManager cache = new();
+    private DecisionLedger? currentLedger;
+    public DecisionUsage? DecisionUsage => currentLedger?.Usage;
+    public DecisionPolicy? DefaultDecisionPolicy { get; set; }
     public Dictionary<string, CacheObservation> CacheMetrics => cache.Metrics();
     private readonly object lifecycle = new();
     private TaskCompletionSource? idle;
@@ -152,7 +155,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 AddTeamTools(extras, options);
                 if (history.Length > 0) extras["recall"] = OutputDigest.Help;
                 if (skills.Count > 0 && options.Skills == null) extras["skill"] = "Load an enabled skill by name.";
-                result = await workspace.ExecuteAsync(call, token, options.ReadOnly, advisor, report,
+                result = await workspace.ExecuteAsync(call, token, options.ReadOnly, options.Metered, report,
                     (child, ct) => Dispatch(child, options, ct, true), extras, EmitAsync, options.Engine);
             }
             if (hooks?.AfterTool != null && result.Success)
@@ -227,12 +230,18 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     private async IAsyncEnumerable<string> LoopAsync(string? input, TurnOptions options,
         [EnumeratorCancellation] CancellationToken token = default)
     {
-        var policy = options.DecisionPolicy ?? new();
+        var policy = DefaultDecisionPolicy?.Restrict(options.DecisionPolicy) ?? options.DecisionPolicy ?? new();
         policy.Validate();
         var ledger = options.Ledger ?? new DecisionLedger();
         var engine = advisor is IBatchDecisionModel provider && !options.EvaluationOnly
             ? new DecisionEngine(provider, policy, ledger, a => EmitAsync(a).GetAwaiter().GetResult()) : null;
-        options = options with { Ledger = ledger, Engine = engine };
+        var metered = MeteredAdvisor.Wrap(advisor, ledger, policy, a => EmitAsync(a).GetAwaiter().GetResult());
+        options = options with { Ledger = ledger, Engine = engine, Metered = metered, DecisionPolicy = policy };
+        if (policy.Context is { } strategy)
+            options = options with { ExtractContext = strategy.Strategy != "generative",
+                SummarizeOverflow = strategy.Strategy == "generative" || strategy.Strategy == "hybrid" && strategy.AllowGenerativeSummary };
+        if (!policy.Scripts.Enabled && options.CodeMode != CodeExposure.Off)
+            options = options with { CodeMode = CodeExposure.Off };
         User? next = input == null ? null : new(input) { Images = options.Images };
         if (options.MaxSubagents is < 0 or > 8 || options.ReserveTokens < 0 || options.ContextTokenBudget < 256 ||
             options.ReserveTokens > options.ContextTokenBudget - 256 ||
@@ -256,6 +265,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         lock (lifecycle)
         {
             if (active != null) throw new InvalidOperationException("This session is busy.");
+            currentLedger = ledger;
             delegated = 0;
             if (!options.IsDelegate)
                 team = options.AllowSubagentMessages && options.MaxSubagents > 0 ? new() : null;
@@ -281,7 +291,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 throw new InvalidOperationException("Continuation requires completed tool results.");
             var prompt = input ?? history.OfType<User>().Last().Text;
             await EmitAsync(new("agent_start"));
-            var (name, profile) = await models.SelectAsync(options.Model, prompt + (options.Model == null && advisor != null ? models.Advice(cache) : ""), advisor, token);
+            var (name, profile) = await models.SelectAsync(options.Model, prompt + (options.Model == null && advisor != null ? models.Advice(cache) : ""), metered, token);
             if (profile.SupportsImages == false && (options.Images is { Length: > 0 } ||
                 history.OfType<User>().Any(x => x.Images is { Count: > 0 })))
                 throw new ArgumentException("This model cannot process image history.");
@@ -296,12 +306,13 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             var canForce = profile.Provider is IToolChoiceProvider { SupportsToolChoice: true } &&
                 profile.Cache.Strategy != CacheStrategy.Ephemeral;
             var router = new Router();
+            var canReplay = profile.Provider is not IToolChoiceProvider || canForce;
             if (budget != null) profile = profile with { Provider = budget.Track(profile.Provider) };
             options = options with { Model = name };
             await EmitAsync(new("model", name));
             bool compact = (options.ExtractContext || options.SummarizeOverflow) && !options.EvaluationOnly;
-            var context = compact ? history : await Turn.ContextAsync(history, options, advisor, token, cache.Advice(name, profile.Cache.Rates));
-            var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, advisor, profile, token);
+            var context = compact ? history : await Turn.ContextAsync(history, options, metered, token, cache.Advice(name, profile.Cache.Rates));
+            var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, metered, profile, token);
             var agents = options.RetainSubagents && options.MaxSubagents > 0
                 ? Retained()?.Where(x => x.WorktreeId == null).Select(x => new { x.Id, x.Role, x.Model }).ToArray()
                 : null;
@@ -341,28 +352,32 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     prompt = pending.OfType<User>().LastOrDefault()?.Text ?? prompt;
                     var overhead = Compaction.Estimate(pending) + Compaction.Estimate([guidance]);
                     var available = (int)Math.Max(256L, options.ContextTokenBudget - options.ReserveTokens - overhead);
-                    context = await compaction.ProjectAsync(history, prompt, options with { ContextTokenBudget = available }, advisor as IContextSelector,
+                    context = await compaction.ProjectAsync(history, prompt, options with { ContextTokenBudget = available }, advisor is IContextSelector && policy.Context?.Strategy != "local" ? metered as IContextSelector : null,
                         profile.Provider, u => EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(u), ModelKey: name, Measured: u)), token);
                     if (!ReferenceEquals(context, history))
                         await EmitAsync(new("context_compacted", history.Length.ToString()));
                 }
+                if (compact && policy.Context != null && Compaction.Estimate(context) > options.ContextTokenBudget - options.ReserveTokens)
+                    throw new ContextOverflowException("Protected evidence exceeds the context budget.");
                 var text = new StringBuilder();
                 List<ReadCall> calls = [];
                 await EmitAsync(new("message_start", Message: new Assistant("", [])));
                 var todos = workspace.Todos.Snapshot;
                 var turnGuide = guidance;
+                bool isDirect = false;
                 if (engine?.Routes == true && policy.Routing is "adaptive" or "shadow" && iterations < options.MaxTurns)
                 {
                     var route = await router.Select(engine, guidance, pending.OfType<User>().LastOrDefault()?.Text ?? prompt,
-                        workspace, skills, pending, canForce && guidance.ThinkingTokens == null,
-                        hooks?.PrepareRequest == null && guidance.ThinkingTokens == null,
+                        workspace, skills, history, canForce && guidance.ThinkingTokens == null,
+                        canReplay && hooks?.PrepareRequest == null && guidance.ThinkingTokens == null,
                         options.MaxCalls - ids.Count, token);
                     await EmitAsync(new("tool_routed", route.Mode.ToString()));
                     if (route.Call is { } direct)
                     {
                         if (!ids.Add(direct.Id)) throw new InvalidDataException("Duplicate direct call.");
                         calls.Add(direct);
-                        await EmitAsync(new("direct_tool_executed", direct.Name));
+                        isDirect = true;
+
                     }
                     if (route.Mode == RoutingMode.Hint) turnGuide = guidance with { SuggestedRoute = route.Tool };
                     if (route.Mode is RoutingMode.Forced or RoutingMode.None)
@@ -382,6 +397,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                         requestContext[index] = user with { TurnData = System.Text.Json.JsonSerializer.Serialize(hints) };
                 }
                 if (calls.Count == 0)
+                {
                 await foreach (var item in StreamWithRecovery(name, profile, !ReferenceEquals(context, history), requestContext, prompt, token))
                 {
                     token.ThrowIfCancellationRequested();
@@ -406,6 +422,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     }
                 }
 
+                }
                 token.ThrowIfCancellationRequested();
                 var answer = new Assistant(text.ToString(), calls.AsReadOnly());
                 pending.Add(answer);
@@ -413,6 +430,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 var toolResults = new List<Result>(calls.Count);
                 async Task AddResultAsync(Result result)
                 {
+                    if (isDirect && result.Success) await EmitAsync(new("direct_tool_executed", result.Tool));
                     toolResults.Add(result);
                     await AddAsync(result);
                 }
@@ -452,6 +470,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             try
             {
                 await DrainAsync(finished, stop);
+                if (advisor != null) await EmitAsync(new("decision_usage", System.Text.Json.JsonSerializer.Serialize(ledger.Usage)));
                 if (budget != null) await EmitAsync(new("tokens_spent", budget.Spent.ToString()));
                 var status = token.IsCancellationRequested ? "cancelled" : finished ? "complete" : "interrupted";
                 await EmitAsync(new("agent_end", status));

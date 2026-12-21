@@ -10,7 +10,7 @@ internal sealed class DecisionLedger : IDecisionMeter
     private long tokens;
     private decimal? cost = 0;
     internal readonly object Sync = new();
-    public DecisionUsage Usage { get { lock (Sync) return new(requests, questions, tokens, unknown, hits, cost); } }
+    public DecisionUsage Usage { get { lock (Sync) return new(requests, questions, tokens, unknown, hits, unknown == 0 ? cost : null); } }
     internal void Hit() { lock (Sync) hits++; }
     internal bool Reserve(DecisionPolicy policy, int count)
     {

@@ -31,6 +31,29 @@ public sealed record DecisionPolicy(string Routing = "adaptive", bool AllowDirec
     ScriptDecisions? CodeMode = null, DecisionContext? Context = null, DecisionCache? Cache = null,
     DecisionBatchPolicy? Batch = null, int MaxRequests = 128, decimal? MaxCostUsd = null) : IDecisionPolicy
 {
+    internal DecisionPolicy Restrict(DecisionPolicy? requested)
+    {
+        Validate();
+        if (requested == null) return this;
+        requested.Validate();
+        var scripts = requested.Scripts;
+        return requested with
+        {
+            Routing = Routing == "adaptive" || requested.Routing == "off" ? requested.Routing : Routing,
+            AllowDirectReads = AllowDirectReads && requested.AllowDirectReads,
+            DirectConfidence = Math.Max(DirectConfidence, requested.DirectConfidence),
+            RoutingConfidence = Math.Max(RoutingConfidence, requested.RoutingConfidence),
+            MaxConsecutiveDirectCalls = Math.Min(MaxConsecutiveDirectCalls, requested.MaxConsecutiveDirectCalls),
+            MaxRequests = Math.Min(MaxRequests, requested.MaxRequests),
+            MaxCostUsd = MaxCostUsd is decimal cap ? Math.Min(cap, requested.MaxCostUsd ?? cap) : requested.MaxCostUsd,
+            CodeMode = new(Scripts.Enabled && scripts.Enabled, Scripts.AllowScriptDecisions && scripts.AllowScriptDecisions,
+                Math.Min(Scripts.MaxRequests, scripts.MaxRequests), Math.Min(Scripts.MaxQuestions, scripts.MaxQuestions),
+                Math.Min(Scripts.MaxConcurrency, scripts.MaxConcurrency)),
+            Cache = new(Cache?.Enabled != false && requested.Cache?.Enabled != false),
+            Batch = new(Batch?.Enabled != false && requested.Batch?.Enabled != false, Math.Min(BatchSize, requested.BatchSize)),
+            Context = Context ?? requested.Context
+        };
+    }
     internal ScriptDecisions Scripts => CodeMode ?? new();
     internal int BatchSize => Batch?.Enabled == false ? 1 : Batch?.MaxQuestionsPerRequest ?? 16;
     public bool ShouldRoute(int candidates, int remainingCalls, bool repeated) =>

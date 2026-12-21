@@ -63,6 +63,7 @@ public sealed record TurnOptions(string? Model = null, string[]? Skills = null,
     Dictionary<string, string>? SubagentRoles = null, bool RetainSubagents = false)
 {
     public DecisionPolicy? DecisionPolicy { get; init; }
+    internal IDecisionModel? Metered { get; init; }
     internal DecisionEngine? Engine { get; init; }
     internal DecisionLedger? Ledger { get; init; }
     internal bool IsDelegate { get; init; }

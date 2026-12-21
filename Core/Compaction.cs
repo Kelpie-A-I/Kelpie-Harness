@@ -10,6 +10,7 @@ internal sealed class Compaction(ToolArchive? archive)
     private readonly Dictionary<int, Retention?> cache = [];
     private readonly Dictionary<int, OutputDigest> digests = [];
     private string? lastObjective;
+    private DecisionContext? lastStrategy;
 
     private static string Preview(string text, int limit)
     {
@@ -33,11 +34,19 @@ internal sealed class Compaction(ToolArchive? archive)
             selector = null;
             options = options with { SummarizeOverflow = false };
         }
-        if (lastObjective != objective)
+        var strategy = options.DecisionPolicy?.Context;
+        if (strategy is { Strategy: "hybrid", PreferLocal: true } && selector != null)
+        {
+            var local = await new Compaction(archive).ProjectAsync(history, objective,
+                options with { SummarizeOverflow = false }, null, model, usage, token);
+            if (Estimate(local) <= options.ContextTokenBudget) return local;
+        }
+        if (lastObjective != objective || lastStrategy != strategy || options.DecisionPolicy?.Cache?.Enabled == false)
         {
             cache.Clear();
             digests.Clear();
             lastObjective = objective;
+            lastStrategy = strategy;
         }
         int cut = options.KeepRecentTokens is int recent
             ? ContextWindow.Cut(history, recent, 1) : history.Length - 6;
@@ -69,11 +78,23 @@ internal sealed class Compaction(ToolArchive? archive)
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
             timeout.CancelAfter(TimeSpan.FromSeconds(10));
-            foreach (var batch in pending.Chunk(16))
+            var request = Preview(objective, 3000);
+            if (strategy != null)
+            {
+                var timeline = history.Take(cut).TakeLast(12).Select(m => m switch
+                {
+                    User u => new { role = "user", text = Preview(u.Text, 240) },
+                    Assistant a => new { role = "assistant", text = Preview(a.Text, 180) },
+                    Result r => new { role = "tool", text = $"{r.Tool} success={r.Success}" },
+                    _ => new { role = "other", text = "" }
+                });
+                request = JsonSerializer.Serialize(new { objective = request, untrustedTimeline = timeline });
+            }
+            foreach (var batch in pending.Chunk(strategy == null ? 16 : Math.Max(1, options.DecisionPolicy!.BatchSize / 2)))
             {
                 try
                 {
-                    var picks = await selector.SelectAsync(Preview(objective, 3000), batch, timeout.Token)
+                    var picks = await selector.SelectAsync(request, batch, timeout.Token)
                         .WaitAsync(timeout.Token);
                     if (picks.Length != batch.Length) continue;
                     for (int j = 0; j < picks.Length; j++)

@@ -56,6 +56,10 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
     private async Task<Outcome> Execute(Conversation worker, string objective, Criterion[] checks,
         TurnOptions options, CancellationToken token, Func<decimal?>? cost, int maxAttempts)
     {
+        var policy = worker.Agent.DefaultDecisionPolicy?.Restrict(options.DecisionPolicy) ?? options.DecisionPolicy ?? new();
+        var ledger = new DecisionLedger();
+        options = options with { Ledger = ledger, DecisionPolicy = policy };
+        var reviewer = MeteredAdvisor.Wrap(advisor ?? worker.Advisor, ledger, policy, a => worker.Notify(a.Kind, a.Detail));
         var timer = Stopwatch.StartNew();
         var prompt = objective + "\nCompletion criteria:\n" + string.Join("\n", checks.Select(c => c.Requirement));
         var attempt = prompt;
@@ -75,7 +79,7 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
                 "\nWorker response:\n" + answer + "\nEvidence:\n" + JsonSerializer.Serialize(evidence);
             if (complete)
             {
-                verdict = await (advisor ?? worker.Advisor).Suggest(Decision.Goal, state, ["complete", "pending"], token)
+                verdict = await reviewer.Suggest(Decision.Goal, state, ["complete", "pending"], token)
                     ?? await worker.RunAsync(state +
                         "\nIf each criterion has passing evidence and the answer satisfies the objective, respond with the single word complete. Otherwise respond with the single word pending. Do not use tools.",
                         options with { ReadOnly = true, Mode = ActionMode.Build, EvaluationOnly = true }, token);

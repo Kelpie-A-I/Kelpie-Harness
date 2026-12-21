@@ -1,0 +1,66 @@
+namespace Kelpie;
+
+// Provider-side observations are local to the current async request, including parallel choices.
+public static class DecisionAccounting
+{
+    internal static readonly AsyncLocal<Action<long?,long?,decimal?>?> Observer = new();
+    public static bool IsMetered => Observer.Value != null;
+    public static void Report(long? input, long? output, decimal? usd = null) =>
+        Observer.Value?.Invoke(input, output, usd);
+}
+
+internal class MeteredAdvisor(IDecisionModel inner, DecisionLedger ledger, DecisionPolicy policy,
+    Action<Activity> notify) : IDecisionModel, IContextSelector
+{
+    private sealed class ParallelAdvisor(IDecisionModel inner, DecisionLedger ledger, DecisionPolicy policy,
+        Action<Activity> notify) : MeteredAdvisor(inner, ledger, policy, notify), IConcurrentDecisions;
+
+    internal static IDecisionModel? Wrap(IDecisionModel? inner, DecisionLedger ledger, DecisionPolicy policy,
+        Action<Activity> notify) => inner switch
+    {
+        null => null,
+        IConcurrentDecisions => new ParallelAdvisor(inner, ledger, policy, notify),
+        _ => new MeteredAdvisor(inner, ledger, policy, notify)
+    };
+
+    private async Task<T> Run<T>(string point, int count, Func<Task<T>> run, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!ledger.Reserve(policy, count))
+        {
+            notify(new("decision_budget_exhausted", point));
+            throw new InvalidOperationException("Decision budget exhausted.");
+        }
+        var previous = DecisionAccounting.Observer.Value;
+        long? input = null, output = null;
+        decimal? price = null;
+        DecisionAccounting.Observer.Value = (i, o, usd) => (input, output, price) = (i, o, usd);
+        try
+        {
+            notify(new("decision_started", point));
+            var result = await run().WaitAsync(token);
+            notify(new("decision_completed", point));
+            return result;
+        }
+        catch
+        {
+            notify(new("decision_fallback", point));
+            throw;
+        }
+        finally
+        {
+            DecisionAccounting.Observer.Value = previous;
+            ledger.Finish(input, output, price);
+        }
+    }
+
+    public Task<string?> ChooseAsync(Choice choice, CancellationToken token) =>
+        inner is IBatchDecisionModel && choice.Options.Count == 1 && choice.Point == Decision.Model
+            ? Task.FromResult<string?>(choice.Options[0])
+            : Run(choice.Point.ToString(), 1, () => inner.ChooseAsync(choice, token), token);
+
+    public Task<Retention?[]> SelectAsync(string objective, IReadOnlyList<ToolPreview> operations, CancellationToken token) =>
+        inner is IContextSelector selector
+            ? Run("Context", operations.Count * 2, () => selector.SelectAsync(objective, operations, token), token)
+            : Task.FromResult(new Retention?[operations.Count]);
+}
