@@ -73,6 +73,19 @@ internal static class DecisionChecks
                 "Read-only scripts cannot send decision requests");
             return;
         }
+        foreach (var strategy in new[] { "local", "decision", "hybrid" })
+        {
+            var protectedSession = new Session(new ModelCatalog("test", new Dictionary<string, ModelProfile> { ["test"] = new(new Recorder(), true) }),
+                new Workspace(new Dictionary<string, ReadGrant>()));
+            var overflow = false;
+            try
+            {
+                await protectedSession.RunAsync(new string('x', 4096), new(ContextTokenBudget: 512)
+                    { DecisionPolicy = new(Context: new(strategy)) }, ct).ToArrayAsync(ct);
+            }
+            catch (ContextOverflowException) { overflow = true; }
+            check(overflow, "Protected pending input counts toward the context limit: " + strategy);
+        }
         var approvals = 0;
         var executions = 0;
         var guarded = new Workspace(new Dictionary<string, ReadGrant>

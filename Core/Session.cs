@@ -380,7 +380,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     if (!ReferenceEquals(context, history))
                         await EmitAsync(new("context_compacted", history.Length.ToString()));
                 }
-                if (compact && policy.Context != null && Compaction.Estimate(context) > options.ContextTokenBudget - options.ReserveTokens)
+                if (compact && policy.Context != null && Compaction.Estimate(context) + Compaction.Estimate(pending) + Compaction.Estimate([guidance]) > options.ContextTokenBudget - options.ReserveTokens)
                     throw new ContextOverflowException("Protected evidence exceeds the context budget.");
                 var text = new StringBuilder();
                 List<ReadCall> calls = [];
