@@ -42,6 +42,15 @@ internal static class DecisionChecks
         await engine.Query("", batch, ct, reusable: true);
         check(answers.Select(a => a.Id).SequenceEqual(batch.Select(q => q.Id)) && engine.Usage is
             { Requests: 3, Hits: 33, Tokens: 30 }, "Decision batches preserve order, split at 16 and reuse matching inputs");
+        engine.Invalidate();
+        var quota = new ScriptQuota(new(MaxRequests: 1));
+        await engine.Query("", [batch[0]], ct, quota, reusable: true);
+        check(quota.Meter.Usage is { Requests: 1, Tokens: 10, Hits: 0 } && engine.Usage.Requests == 4,
+            "Invalidation requires a fresh decision and script usage excludes prior calls");
+        var blocked = false;
+        try { await engine.Query("", [batch[1]], ct, quota); }
+        catch (InvalidOperationException) { blocked = true; }
+        check(blocked && engine.Usage.Requests == 4, "Script request exhaustion prevents provider access");
         var budget = new DecisionLedger();
         var capped = new DecisionEngine(advisor, new(MaxRequests: 1), budget, _ => Task.CompletedTask);
         await Task.WhenAll(Enumerable.Range(0, 16).Select(i => Task.Run(() => capped.Query(i.ToString(), batch, ct))));

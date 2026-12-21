@@ -148,7 +148,7 @@ internal sealed class CodeMode
                     try
                     {
                         var answers = await engine.Query(state, questions, ct, quota, true);
-                        value = new { answers, usage = engine.Usage };
+                        value = new { answers, usage = quota.Meter.Usage };
                         ok = true;
                     }
                     finally { modelSlots.Release(); }

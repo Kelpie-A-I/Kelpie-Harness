@@ -57,9 +57,10 @@ public sealed partial class Session
             foreach (var name in catalog.Keys.Order(StringComparer.Ordinal).Take(256))
                 choices.Add(("Let the model fill arguments for " + name, name, null));
             if (choices.Count < 3 || prompt.Length > 12000 ||
-                JsonSerializer.SerializeToUtf8Bytes(choices).Length > 48000) return pass;
+                JsonSerializer.SerializeToUtf8Bytes(choices.Select(c => c.Label)).Length > 48000) return pass;
             var last = history.LastOrDefault() as Result;
             var state = JsonSerializer.Serialize(new { objective = prompt, lastTool = last?.Tool, success = last?.Success });
+            if (state.Length > 65536) return pass;
             // Avoid competing "read" and "read with arguments" options for a single named resource.
             var words = prompt.Split([' ', '\n', '\t', ',', '.', ':', '"', '\'', '`'], StringSplitOptions.RemoveEmptyEntries)
                 .ToHashSet(StringComparer.Ordinal);

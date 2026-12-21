@@ -39,12 +39,12 @@ internal sealed class DecisionLedger : IDecisionMeter
         {
             if (bound is decimal upper && usd is decimal billed && billed >= 0 && billed <= upper)
                 committed -= upper - billed;
-            if (input >= 0)
+            if (input is >= 0 and <= int.MaxValue && output is null or (>= 0 and <= int.MaxValue))
             {
                 unknown--;
                 tokens = checked(tokens + input.Value + Math.Max(0, output ?? 0));
             }
-            cost += usd;
+            cost = usd >= 0 && cost <= decimal.MaxValue - usd ? cost + usd : null;
         }
     }
 }
@@ -52,6 +52,7 @@ internal sealed class DecisionLedger : IDecisionMeter
 internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolicy policy, DecisionLedger ledger,
     Func<Activity, Task> report) : IDecisionEngine
 {
+    private static readonly DecisionPolicy PolicyForCounters = new();
     public DecisionUsage Usage => ledger.Usage;
     internal DecisionPolicy Policy => policy;
     internal bool WorthRouting(CacheRates? rates, double hits, int inputSize, int decisionChars)
@@ -64,7 +65,12 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
     }
     internal bool Routes => provider is IToolDecisionModel;
     private readonly ConcurrentDictionary<string, DecisionAnswer> cache = new();
-    internal void Invalidate() => cache.Clear();
+    private long revision;
+    internal void Invalidate()
+    {
+        Interlocked.Increment(ref revision);
+        cache.Clear();
+    }
     internal Task Event(string kind, string detail) => report(new(kind, detail));
 
     public Task<DecisionAnswer[]> DecideAsync(string state, DecisionQuestion[] questions, CancellationToken token)
@@ -74,7 +80,7 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
         CancellationToken token, ScriptQuota? quota = null, bool reusable = false)
     {
         token.ThrowIfCancellationRequested();
-        if (state.Length > 65536 || questions.Length is < 1 or > 128 ||
+        if (state == null || questions == null || state.Length > 65536 || questions.Length is < 1 or > 128 ||
             questions.Any(q => q == null || string.IsNullOrWhiteSpace(q.Id) || string.IsNullOrWhiteSpace(q.Prompt) ||
                 q.Options is { Length: < 2 or > 2500 } || q.Options?.Any(string.IsNullOrWhiteSpace) == true) ||
             questions.DistinctBy(q => q.Id).Count() != questions.Length ||
@@ -83,6 +89,7 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
         quota?.Questions(questions.Length);
         if (quota != null) await Event("decision_script_questions", questions.Length.ToString());
         var result = questions.Select(q => new DecisionAnswer(q.Id, null, 0)).ToArray();
+        long generation = Volatile.Read(ref revision);
         var groups = Enumerable.Range(0, questions.Length).GroupBy(i =>
             JsonSerializer.Serialize(new { questions[i].Prompt, questions[i].Options })).ToArray();
         var pending = new List<(string Key, int[] Indices)>();
@@ -90,10 +97,11 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
         {
             string key = reusable && policy.Cache?.Enabled != false
                 ? Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-                    System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { provider.DecisionModelId, state, group.Key })))) : "";
+                    System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { provider.DecisionModelId, generation, state, group.Key })))) : "";
             if (key.Length > 0 && cache.TryGetValue(key, out var hit))
             {
                 ledger.Hit();
+                quota?.Meter.Hit();
                 await Event("decision_cached", "batch");
                 foreach (var i in group) result[i] = hit with { Id = questions[i].Id };
             }
@@ -111,13 +119,15 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
                 if (quota != null) throw new InvalidOperationException("Decision budget exhausted.");
                 break;
             }
-            await Event("decision_started", quota == null ? "agent" : "script");
+            quota?.Meter.Reserve(PolicyForCounters, batch.Length, null);
+
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
             stop.CancelAfter(TimeSpan.FromSeconds(10));
             var timer = System.Diagnostics.Stopwatch.StartNew();
             DecisionBatch? response = null;
             try
             {
+                await Event("decision_started", quota == null ? "agent" : "script");
                 response = await provider.BatchAsync(state, batch, stop.Token).WaitAsync(stop.Token);
                 token.ThrowIfCancellationRequested();
                 for (var j = 0; j < batch.Length; j++)
@@ -143,6 +153,7 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
             {
                 ledger.Observe(timer.Elapsed.TotalMilliseconds);
                 ledger.Finish(response?.InputTokens, response?.OutputTokens, response?.CostUsd, bound);
+                quota?.Meter.Finish(response?.InputTokens, response?.OutputTokens, response?.CostUsd, null);
             }
         }
         token.ThrowIfCancellationRequested();
@@ -152,6 +163,7 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
 
 internal sealed class ScriptQuota(ScriptDecisions limits)
 {
+    internal DecisionLedger Meter { get; } = new();
     private int requests, questions;
     public void Questions(int count)
     {

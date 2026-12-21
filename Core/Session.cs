@@ -388,7 +388,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 var todos = workspace.Todos.Snapshot;
                 var turnGuide = guidance;
                 bool isDirect = false;
-                if (engine?.Routes == true && policy.Routing is "adaptive" or "shadow" && iterations < options.MaxTurns)
+                if (engine?.Routes == true && policy.Routing is "adaptive" or "shadow" && iterations < options.MaxTurns &&
+                    (input != null || pending.OfType<User>().Any()))
                 {
                     var route = await router.Select(engine, guidance, pending.OfType<User>().LastOrDefault()?.Text ?? prompt,
                         workspace, skills, history, canForce && guidance.ThinkingTokens == null,
