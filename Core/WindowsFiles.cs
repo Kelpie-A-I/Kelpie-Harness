@@ -9,8 +9,7 @@ namespace Kelpie;
 // reading or truncating it. Never execute user-supplied code in this process.
 internal static class WindowsFiles
 {
-    internal static bool Enabled => OperatingSystem.IsWindows() &&
-        Environment.GetEnvironmentVariable("KELPIE_RUNNER") is "native" or "wsl";
+    internal static bool Enabled => OperatingSystem.IsWindows();
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFileW(string path, uint access, uint sharing, nint security,
@@ -106,6 +105,39 @@ internal static class WindowsFiles
             return "Updated " + path;
         }
         finally { while (locks.TryPop(out var item)) item.Dispose(); }
+    }
+
+    internal static void Snapshot(string root, string destination, CancellationToken token)
+    {
+        long remaining = 256L * 1024 * 1024;
+        int entries = 10000;
+        void Visit(string source, string target, int depth)
+        {
+            using var directory = Open(source, true);
+            foreach (var path in Directory.EnumerateFileSystemEntries(source))
+            {
+                token.ThrowIfCancellationRequested();
+                if (--entries < 0 || depth > 64) throw new IOException("Snapshot limit reached.");
+                string name = Path.GetFileName(path);
+                if (!Safe(name)) continue;
+                var attributes = File.GetAttributes(path);
+                if (attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+                string copy = Path.Combine(target, name);
+                if (attributes.HasFlag(FileAttributes.Directory))
+                {
+                    Directory.CreateDirectory(copy);
+                    Visit(path, copy, depth + 1);
+                    continue;
+                }
+                using var handle = Open(path, false);
+                using var file = new FileStream(handle, FileAccess.Read);
+                remaining -= file.Length;
+                if (remaining < 0) throw new IOException("Snapshot exceeds 256 MiB.");
+                using var output = new FileStream(copy, FileMode.CreateNew, FileAccess.Write);
+                file.CopyTo(output);
+            }
+        }
+        Visit(root, destination, 0);
     }
 
     private static async Task<string> List(string root, string name, string pattern, CancellationToken token)

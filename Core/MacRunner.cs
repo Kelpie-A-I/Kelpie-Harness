@@ -4,8 +4,7 @@ namespace Kelpie;
 
 internal static class MacRunner
 {
-    public static bool Enabled => OperatingSystem.IsMacOS() &&
-        Environment.GetEnvironmentVariable("KELPIE_RUNNER") == "native";
+    public static bool Enabled => OperatingSystem.IsMacOS();
 
     // Keep user paths out of the policy language. All paths are host parameters.
     public static void Configure(ProcessStartInfo start, string? root, bool write, params string[] command)

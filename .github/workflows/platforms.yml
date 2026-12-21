@@ -19,16 +19,38 @@ jobs:
           dotnet-version: '10.0.x'
       - run: dotnet build -c Release -warnaserror
       - run: dotnet run --no-build -c Release --project Checks -- --portable
-      - name: Exercise Linux containers
+      - name: Exercise Linux isolation
         if: runner.os == 'Linux'
-        env:
-          KELPIE_RUNNER: docker
         run: |
-          docker pull mcr.microsoft.com/dotnet/runtime@sha256:3060a8127b75c80630db14cd7387cab7edab7dd8f51468baf37e03f7aceda7f8
-          export KELPIE_CONTAINER_USER="$(id -u):$(id -g)"
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap util-linux
+          if ! bwrap --unshare-user --ro-bind / / /usr/bin/true; then
+            # Permit namespaces for bubblewrap on the CI host without changing the global AppArmor setting.
+            sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile kelpie-ci-bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          fi
+          bwrap --unshare-user --ro-bind / / /usr/bin/true
           dotnet run --no-build -c Release --project Checks
-      - name: Exercise native isolation
+      - name: Exercise desktop isolation
         if: runner.os != 'Linux'
-        env:
-          KELPIE_RUNNER: native
         run: dotnet run --no-build -c Release --project Checks -- --native
+      - name: Exercise WSL 2 isolation
+        if: runner.os == 'Windows'
+        timeout-minutes: 8
+        shell: pwsh
+        env:
+          KELPIE_RUNNER: wsl
+          KELPIE_WSL_DISTRO: Ubuntu-24.04
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          wsl.exe --install --distribution Ubuntu-24.04 --no-launch --web-download
+          wsl.exe -d Ubuntu-24.04 -u root --exec bash .github/workflows/setup-wsl.sh
+          wsl.exe --terminate Ubuntu-24.04
+          Start-Sleep -Seconds 5
+          wsl.exe -d Ubuntu-24.04 --exec id
+          dotnet run --no-build -c Release --project Checks -- --wsl

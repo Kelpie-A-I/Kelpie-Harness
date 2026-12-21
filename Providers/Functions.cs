@@ -12,7 +12,7 @@ internal static class Functions
         {
             var fields = pair.Key switch
             {
-                "bash" => "command timeout?",
+                "bash" or "shell" or "powershell" => "command timeout?",
                 "write" => "path content",
                 "edit" => "path oldText newText",
                 "grep" or "find" => "pattern path?",
@@ -51,7 +51,7 @@ internal static class Functions
         "codemode" => new { code = call.Resource },
         "ask_user" => new { question = call.Resource },
         "tool_search" => new { query = call.Resource },
-        "subagent" or "subagent_start" or "subagent_send" or "subagent_wait" or "subagent_inbox" or "bash" or "write" or "edit" or "todo" or "ls" or "find" or "grep" when call.Resource.StartsWith('{')
+        "subagent" or "subagent_start" or "subagent_send" or "subagent_wait" or "subagent_inbox" or "bash" or "shell" or "powershell" or "write" or "edit" or "todo" or "ls" or "find" or "grep" when call.Resource.StartsWith('{')
             => JsonSerializer.Deserialize<JsonElement>(call.Resource),
         "read" when call.Resource.StartsWith('{') && IsFileRequest(call.Resource)
             => JsonSerializer.Deserialize<JsonElement>(call.Resource),

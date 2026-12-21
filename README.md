@@ -5,7 +5,6 @@
 ![ASP.NET Core](https://img.shields.io/badge/ASP.NET_Core-10-0066B8)
 ![Roslyn](https://img.shields.io/badge/Roslyn-C%23-287745)
 ![Blazor](https://img.shields.io/badge/Blazor-512BD4?logo=blazor&logoColor=white)
-![Docker](https://img.shields.io/badge/Docker-086DD7?logo=docker&logoColor=white)
 
 Kelpie Harness is the C#/.NET 10 backend for Kelpie Code. It owns the execution
 loop, permissions, model selection and shared session state. Kelpie Code owns
@@ -21,15 +20,16 @@ the product interface. A development console is available for local testing.
 | HTTP API and development console | ASP.NET Core and Blazor Server |
 | Code Mode | Roslyn running in a separate .NET worker |
 | Tool integration | Model Context Protocol (MCP) over HTTP |
-| Execution isolation | bubblewrap on Linux, sandbox-exec on macOS, Windows file APIs and Docker |
+| Execution isolation | bubblewrap on Linux, sandbox-exec on macOS, Windows file broker and WSL 2 |
 | Local inference | llama.cpp with Qwen3 |
 | Continuous integration | GitHub Actions on Linux, macOS and Windows |
 
 ## Build and run
 
 Install the .NET 10 SDK. For the full suite, prepare an isolated worker
-using the [platform guide](docs/platforms.md). Linux defaults to bubblewrap.
-Windows and macOS use Docker with Linux containers. Start in the repository root.
+using the [platform guide](docs/platforms.md). Linux uses bubblewrap and macOS
+uses sandbox-exec. Windows uses AppContainer for native shell commands and Code Mode. WSL 2 is optional.
+Start in the repository root.
 
 ```sh
 dotnet build -warnaserror

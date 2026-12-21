@@ -28,8 +28,18 @@ public sealed class Sandbox
                 throw new ArgumentException("Workspace paths must not contain symbolic links.");
     }
 
-    public static readonly string[] Files = ["read", "ls", "find", "grep", "write", "edit", "bash"];
-    public static bool Changes(string name) => name is "bash" or "write" or "edit";
+    public static readonly string[] Files = ["read", "ls", "find", "grep", "write", "edit", "bash", "powershell", "shell"];
+    public static bool Changes(string name) => name is "bash" or "powershell" or "shell" or "write" or "edit";
+
+    internal string DefaultShell
+    {
+        get
+        {
+            if (!OperatingSystem.IsWindows() || WslRunner.Enabled || Scope == SandboxScope.FullAccess) return "bash";
+            if (WindowsShell.PS.Value != null) return "powershell";
+            return WindowsShell.Bash.Value != null ? "bash" : "cmd";
+        }
+    }
 
     public ReadGrant? Bind(ReadCall call, bool readOnly)
     {
@@ -48,7 +58,7 @@ public sealed class Sandbox
                 path = Field("path", ".");
                 text = Field(call.Name switch
                 {
-                    "bash" => "command", "edit" => "oldText", "write" => "content", _ => "pattern"
+                    "bash" or "powershell" or "shell" => "command", "edit" => "oldText", "write" => "content", _ => "pattern"
                 });
                 replacement = Field("newText");
                 if (args.TryGetProperty("offset", out var start)) offset = start.GetInt32();
@@ -57,7 +67,7 @@ public sealed class Sandbox
                 if (call.Name == "write" && !args.TryGetProperty("content", out _) ||
                     call.Name == "edit" && !args.TryGetProperty("newText", out _)) return null;
             }
-            else if (call.Name == "bash") text = call.Resource;
+            else if (call.Name is "bash" or "powershell" or "shell") text = call.Resource;
             else if (call.Name is "ls" or "read") path = call.Resource;
             else return null;
         }
@@ -65,7 +75,7 @@ public sealed class Sandbox
         if (string.IsNullOrWhiteSpace(path) || path.StartsWith('/') || path.Contains('\0') ||
             path.Split('/').Any(part => part is ".." or ".git" or ".ssh" or ".env" or ".kelpie") ||
             offset < 1 || count < 1 || count > 10000 || timeout is < 1 or > 300 ||
-            call.Name is "bash" or "edit" or "grep" or "find" && string.IsNullOrWhiteSpace(text)) return null;
+            call.Name is "bash" or "powershell" or "shell" or "edit" or "grep" or "find" && string.IsNullOrWhiteSpace(text)) return null;
 
         return new(token => Run(call.Name, "./" + path, text, replacement, offset, count, timeout, token),
             RequiresApproval: Changes(call.Name), Mutates: Changes(call.Name));
@@ -74,6 +84,19 @@ public sealed class Sandbox
     private async Task<string> Run(string name, string path, string text, string replacement,
         int offset, int count, int timeout, CancellationToken token)
     {
+        if (name == "shell") name = DefaultShell;
+        if (name is "powershell" or "cmd" || name == "bash" && OperatingSystem.IsWindows() && !WslRunner.Enabled && Scope != SandboxScope.FullAccess)
+        {
+            if (!OperatingSystem.IsWindows()) throw new IOException("Windows shell unavailable.");
+            var shell = name switch
+            {
+                "powershell" => WindowsShell.PS.Value,
+                "cmd" => WindowsShell.CommandPrompt.Value,
+                _ => WindowsShell.Bash.Value
+            };
+            if (shell == null) throw new IOException("Confined shell unavailable.");
+            return await shell.Run(Root, text, timeout, token);
+        }
         if (WindowsFiles.Enabled && name != "bash")
         {
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -88,11 +111,11 @@ public sealed class Sandbox
             "grep" => ["/usr/bin/grep", "-rnE", "-e", text, path],
             "write" => ["/bin/bash", "-c", "set -e; mkdir -p -- \"$(dirname -- \"$1\")\"; cat > \"$1\"", "write", path],
             "edit" => ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--edit", path],
-            "bash" => ["/bin/bash", "--noprofile", "--norc", "-c", text],
+            "bash" => ["/bin/bash", "--noprofile", "--norc", "-c", text.Replace("\r\n", "\n")],
             _ => throw new IOException()
         };
         bool confined = Scope != SandboxScope.FullAccess || name != "bash";
-        using var container = confined && ContainerRunner.Enabled ? new ContainerRunner() : null;
+        if (confined) ExecutionRunner.RequireProcessIsolation();
         if (!confined && OperatingSystem.IsWindows())
             command[0] = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe");
         var start = new ProcessStartInfo(confined ? "/usr/bin/bwrap" : command[0])
@@ -100,21 +123,13 @@ public sealed class Sandbox
             RedirectStandardInput = true, RedirectStandardOutput = true,
             RedirectStandardError = true, UseShellExecute = false, WorkingDirectory = Root!
         };
-        if (container == null)
-        {
-            start.Environment.Clear();
-            if (OperatingSystem.IsWindows()) start.Environment["SystemRoot"] = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-            start.Environment["PATH"] = "/usr/bin:/bin";
-            start.Environment["LANG"] = "C.UTF-8";
-            start.Environment["HOME"] = "/tmp";
-        }
+        start.Environment.Clear();
+        if (OperatingSystem.IsWindows()) start.Environment["SystemRoot"] = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        start.Environment["PATH"] = "/usr/bin:/bin";
+        start.Environment["LANG"] = "C.UTF-8";
+        start.Environment["HOME"] = "/tmp";
         void Add(params string[] args) { foreach (var arg in args) start.ArgumentList.Add(arg); }
-        if (container != null)
-        {
-            if (name == "edit") command[0] = "dotnet";
-            await container.ConfigureAsync(start, token, Root, Changes(name) && Scope != SandboxScope.ReadOnly, timeout, command);
-        }
-        else if (confined && WslRunner.Enabled)
+        if (confined && WslRunner.Enabled)
             WslRunner.Configure(start, Root, timeout, command);
         else if (confined && MacRunner.Enabled)
             MacRunner.Configure(start, Root, Changes(name) && Scope != SandboxScope.ReadOnly, command);
