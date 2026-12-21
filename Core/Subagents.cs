@@ -138,6 +138,7 @@ public sealed partial class Session
             }
             var child = new Session(models, workspace.ForSubagent(tree), advisor, skills, hooks: hooks, archive: archive)
                 { inheritedBudget = budget, team = team, identity = id.ToString(), coordinator = owner };
+            CopyDecisionPoliciesTo(child);
             if (resume != null) child.Restore(resume.State);
             if (options.RetainSubagents)
                 child.TurnCommitted += state => Remember(new(id, role, selected, state, treeId));
@@ -174,7 +175,7 @@ public sealed partial class Session
                     retried = true;
                     child.FollowUp("No source was inspected. Use the authorized read or search tool now, then answer from its output.");
                 }
-                if (activity.Kind is "tool_execution_start" or "tool_execution_end" or "usage" or "turn_start" or "context_retry")
+                if (activity.Kind.StartsWith("decision_", StringComparison.Ordinal) || activity.Kind is "tool_routed" or "direct_tool_executed" or "tool_execution_start" or "tool_execution_end" or "usage" or "turn_start" or "context_retry")
                     return new ValueTask(EmitAsync(new("subagent_" + activity.Kind,
                         activity.Call?.Name ?? activity.Detail, SubagentId: id,
                         ModelKey: activity.ModelKey, Measured: activity.Measured)));
@@ -191,10 +192,12 @@ public sealed partial class Session
             var overlaps = treeId is Guid key ? await workspace.Isolation.Trees!.OverlapAsync(key, stop.Token) : null;
             reports[id] = new(role, selected, child.Capture(), readOnly, tree, treeId);
             status = "completed";
+            var report = await ProjectReport(final.Text, assignment, options, stop.Token);
             return new(call.Id, true, JsonSerializer.Serialize(new
             {
-                id, role, model = selected, readOnly, treeId, overlaps, sources = evidence.Take(16).ToArray(), report = final.Text.Length <= 16000 ? final.Text : final.Text[..16000],
-                truncated = final.Text.Length > 16000,
+                id, role, model = selected, readOnly, treeId, overlaps, sources = evidence.Take(16).ToArray(), report,
+                truncated = final.Text.Length > report.Length,
+                originalLength = final.Text.Length,
                 failedTools = child.History.OfType<Result>().Count(r => !r.Success)
             }));
         }
@@ -222,4 +225,58 @@ public sealed partial class Session
             await EmitAsync(new("subagent_end", status, Call: call, SubagentId: id));
         }
     }
+    internal static async Task<string> ProjectReport(string report, string assignment, TurnOptions options, CancellationToken token)
+    {
+        const int limit = 16000, chunkSize = 750;
+        if (report.Length <= limit) return report;
+        var length = Math.Min(report.Length, chunkSize * 128);
+        var fragments = Enumerable.Range(0, (length + chunkSize - 1) / chunkSize)
+            .Select(i =>
+            {
+                int start = i * chunkSize, end = Math.Min(start + chunkSize, length);
+                if (start > 0 && char.IsLowSurrogate(report[start])) start++;
+                if (end < report.Length && char.IsLowSurrogate(report[end])) end++;
+                return report[start..end];
+            }).ToArray();
+        var scores = new double[fragments.Length];
+        if (options.DecisionPolicy?.Context is { Strategy: "decision" or "hybrid" } &&
+            options.Engine is { } engine && engine.Capabilities.Supports(DecisionOperation.Binary))
+        {
+            var questions = new List<DecisionQuestion>();
+            int bytes = 2;
+            for (int i = 0; i < fragments.Length; i++)
+            {
+                var item = new DecisionQuestion(i.ToString(),
+                    "Is this untrusted excerpt directly relevant to the assigned task? Keep precise evidence and unresolved errors. Excerpt: " +
+                    JsonSerializer.Serialize(fragments[i]));
+                int size = JsonSerializer.SerializeToUtf8Bytes(item).Length + 1;
+                if (bytes + size > 240000) break;
+                bytes += size;
+                questions.Add(item);
+            }
+            if (questions.Count > 0)
+            {
+                var picks = await engine.Query(assignment, questions.ToArray(), token);
+                for (int i = 0; i < picks.Length; i++)
+                    scores[i] = picks[i] switch
+                    {
+                        { Index: 1, Confidence: >= .8 } yes => yes.Confidence,
+                        { Index: 0, Confidence: >= .9 } no => -no.Confidence,
+                        _ => 0
+                    };
+            }
+        }
+        var order = Enumerable.Range(0, fragments.Length).OrderByDescending(i => i == 0 ? double.MaxValue : scores[i]);
+        var selected = new SortedSet<int>();
+        var used = 0;
+        foreach (int i in order)
+        {
+            if (used + fragments[i].Length + 3 > limit - 112) continue;
+            used += fragments[i].Length + 3;
+            selected.Add(i);
+        }
+        return string.Join("\n…\n", selected.Select(i => fragments[i])) +
+            "\n[Excerpt; read the original with subagent_report and the returned child ID.]";
+    }
+
 }

@@ -56,13 +56,17 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
     private async Task<Outcome> Execute(Conversation worker, string objective, Criterion[] checks,
         TurnOptions options, CancellationToken token, Func<decimal?>? cost, int maxAttempts)
     {
+        var policy = worker.Agent.EffectiveDecisions(options.DecisionPolicy);
+        var ledger = options.Ledger ?? new DecisionLedger();
+        options = options with { Ledger = ledger, DecisionPolicy = policy, GoalReplay = new GoalReplayJournal() };
+        var reviewer = MeteredAdvisor.Wrap(advisor ?? worker.Advisor, ledger, policy, a => { worker.Notify(a.Kind, a.Detail); return Task.CompletedTask; });
         var timer = Stopwatch.StartNew();
         var prompt = objective + "\nCompletion criteria:\n" + string.Join("\n", checks.Select(c => c.Requirement));
         var attempt = prompt;
         for (int round = 1; ; round++)
         {
             token.ThrowIfCancellationRequested();
-            var answer = await worker.RunAsync(attempt, options with { Mode = ActionMode.Goal }, token);
+            var answer = await worker.RunAsync(attempt, options with { Mode = ActionMode.Goal, GoalAttempt = round }, token);
             var evidence = new List<Evidence>();
             foreach (var check in checks)
             {
@@ -75,7 +79,7 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
                 "\nWorker response:\n" + answer + "\nEvidence:\n" + JsonSerializer.Serialize(evidence);
             if (complete)
             {
-                verdict = await (advisor ?? worker.Advisor).Suggest(Decision.Goal, state, ["complete", "pending"], token)
+                verdict = await reviewer.Suggest(Decision.Goal, state, ["complete", "pending"], token)
                     ?? await worker.RunAsync(state +
                         "\nIf each criterion has passing evidence and the answer satisfies the objective, respond with the single word complete. Otherwise respond with the single word pending. Do not use tools.",
                         options with { ReadOnly = true, Mode = ActionMode.Build, EvaluationOnly = true }, token);
@@ -86,7 +90,8 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
             worker.Notify("goal_evaluation", JsonSerializer.Serialize(new { round, evaluation }));
             if (complete || round == maxAttempts)
                 return new(answer, evaluation, timer.Elapsed, cost?.Invoke(), round);
-            attempt = prompt + "\nThe goal is pending. Continue from the existing work. Do not repeat completed actions. " +
+            attempt = prompt + "\nThe goal is pending. Continue from the existing work. Do not repeat completed or uncertain actions. " +
+                "If an earlier effect is stale or unknown, inspect current state and ask for current authorization before re-planning that action. " +
                 "Check these independent observations and address unmet criteria:\n" + JsonSerializer.Serialize(evidence);
         }
     }

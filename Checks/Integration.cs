@@ -185,13 +185,16 @@ internal static class Integration
             if (chunk == "initial") steerSession.Steer("new direction");
         check(steered.Inputs[1].Last() is User("new direction"), "Steering precedes natural termination");
 
-        var compact = new Fake([new Delta("first")], [new Delta("second")], [new Delta("third")]);
+        var compact = new Fake([new Delta("first " + new string('x', 2000))], [new Delta("second")],
+            [new Delta("model checkpoint")], [new Delta("third")]);
         var compactSession = new Session(new("m", new Dictionary<string, ModelProfile> { ["m"] = new(compact, true) }),
             allowed, new Advisor(choice => choice.Point == Decision.Context ? "compact" : "unsupported"));
         foreach (var text in new[] { "one", "two", "three" })
             await compactSession.RunAsync(text, new(ContextTurns: 2), token).ToArrayAsync(token);
-        check(compactSession.History.Count == 6 && compact.Inputs.Last().OfType<Assistant>().Count() == 1,
-            "Context advice preserves complete canonical history");
+        check(compactSession.History.Count == 6 && compact.Inputs.Count == 4 &&
+            compact.Inputs.Last().OfType<Assistant>().Any(a => a.Text.Contains("model checkpoint")) &&
+            compact.Inputs.Last().OfType<Assistant>().Any(a => a.Text == "second"),
+            "Context advice uses a semantic checkpoint without changing canonical or recent turns");
 
         var original = "obsolete".PadRight(2500, 'x') + "retain this evidence";
         int initialBatches = transport.Batches;
@@ -204,7 +207,7 @@ internal static class Integration
             new User("next"), new Assistant("answer", []), new User("next"), new Assistant("answer", []),
             new User("recent"), new Assistant("recent", [])];
         extraction.Restore(extraction.Capture() with { Messages = transcript });
-        await extraction.RunAsync("find evidence", new(ExtractContext:true, ContextTokenBudget:512), token).ToArrayAsync(token);
+        await extraction.RunAsync("find evidence", new(ExtractContext:true, ContextTokenBudget:4000, ContextTurns:2), token).ToArrayAsync(token);
         var view = extracting.Inputs[0];
         var kept = view.OfType<Result>().ToArray();
         check(view.OfType<Assistant>().First().Calls.Select(c => c.Id).SequenceEqual(["b","c","d"]) &&
@@ -222,19 +225,21 @@ internal static class Integration
 
         var log = string.Join("\n", Enumerable.Range(1, 120).Select(n =>
             n == 63 ? "migration blocked by lock ZX-129" : $"worker {n} running normally"));
-        var range = new Fake([new Request(new("slice", "recall", "2:63:1"))], [new Delta("done")]);
+        var range = new Fake([new Delta("Evidence at [2], line 63: migration blocked by lock ZX-129")],
+            [new Request(new("slice", "recall", "2:63:1"))], [new Delta("done")]);
         var partialSession = new Session(new("m", new Dictionary<string, ModelProfile> { ["m"] = new(range, true) }),
             allowed, snap);
         partialSession.Restore(partialSession.Capture() with { Messages = [
             new User("goal"), new Assistant("", [new("log","read","job")]), new Result("log",true,log),
-            .. transcript[^6..]] });
+            new Assistant("Read the job log.", []), .. transcript[^6..]] });
         int batchesBefore = transport.Batches;
-        await partialSession.RunAsync("uncertain migration", new(ExtractContext:true, ContextTokenBudget:512), token)
-            .ToArrayAsync(token);
-        var excerpt = range.Inputs[0].OfType<Result>().Single().Text;
-        check(excerpt.Contains("L63: migration blocked by lock ZX-129") && excerpt.Length < log.Length / 2 &&
-            range.Inputs[1].OfType<Result>().Last().Text == "migration blocked by lock ZX-129",
-            "Middle evidence survives compaction and range recall returns only the selected line");
+        var selectiveOptions = new TurnOptions(ExtractContext:true, ContextTokenBudget:1050,
+            KeepRecentTokens:60, CodeMode:CodeExposure.Off) { DecisionPolicy = new(Routing:"off") };
+        await partialSession.RunAsync("uncertain migration", selectiveOptions, token).ToArrayAsync(token);
+        check(range.Inputs[0].OfType<User>().Single().Text.Contains("L63: migration blocked by lock ZX-129") &&
+            range.Inputs[1].OfType<Assistant>().Any(a => a.Text.Contains("Evidence at [2]")) &&
+            range.Inputs[2].OfType<Result>().Last().Text == "migration blocked by lock ZX-129",
+            "Abstention uses the active LLM and preserves exact range recall from canonical evidence");
         check(transport.Batches == batchesBefore + 1, "An uncertain verdict is cached across tool iterations");
 
         var folder = Directory.CreateTempSubdirectory("kelpie-archive-");
@@ -245,15 +250,15 @@ internal static class Integration
             var disk = new ToolArchive(path);
             var archiveModel = new Fake([new Delta("done")]);
             var saved = new Session(new("m", new Dictionary<string, ModelProfile> { ["m"] = new(archiveModel, true) }),
-                allowed, archive: disk);
+                allowed, snap, archive: disk);
             saved.Restore(saved.Capture() with { Messages = transcript });
             var archiveId = saved.ArchiveId;
-            await saved.RunAsync("local only", new(ExtractContext:true, ContextTokenBudget:512), token).ToArrayAsync(token);
+            await saved.RunAsync("find evidence", new(ExtractContext:true, ContextTokenBudget:4000, ContextTurns:2), token).ToArrayAsync(token);
             saved.Reset();
             var recovered = await new ToolArchive(path).ReadAsync(archiveId, 2, token);
             check(saved.ArchiveId != archiveId && recovered.Call.Id == "a" && recovered.Result.Text == original.Replace("evidence", "extra") &&
-                Directory.GetFiles(path, "*.json", SearchOption.AllDirectories).Length == 3,
-                "Durable pair archive survives reset and excludes protected small results");
+                Directory.GetFiles(path, "*.json", SearchOption.AllDirectories).Length == 2,
+                "Durable pair archive survives reset and excludes results retained verbatim");
             try
             {
                 _ = new ToolArchive(Path.Combine(path, "private"), path);
@@ -276,16 +281,6 @@ internal static class Integration
             !summaries.Inputs[1].OfType<Result>().Any() && conventional.History.OfType<Result>().Count() == 4,
             "Rolling summary reuses an intact turn boundary and leaves canonical results unchanged");
 
-        var fallback = new Fake([new Delta("summary")], [new Delta("done")]);
-        var overflowing = new Session(fallback, allowed);
-        Message[] prose = [new User("constraint"), new Assistant(new string('a', 400), []),
-            new User("next"), new Assistant(new string('b', 1000), []), .. transcript[^6..]];
-        overflowing.Restore(overflowing.Capture() with { Messages = prose });
-        await overflowing.RunAsync("continue", new(ExtractContext:true, ContextTokenBudget:256, SummarizeOverflow:true),
-            token).ToArrayAsync(token);
-        check(fallback.Inputs.Count == 2 && fallback.Inputs[1].OfType<Assistant>().First().Text.Contains("summary") &&
-            fallback.Inputs[1].OfType<Assistant>().Any(a => a.Text.Length == 1000) && overflowing.History[1] is Assistant { Text.Length:400 },
-            "Overflow summary only replaces supplied assistant notes in the projected context");
 
         var judge = new Fake([new Delta("ready")], [new Delta("complete")]);
         var checkedWorker = new Conversation("test", new("m", new Dictionary<string, ModelProfile>

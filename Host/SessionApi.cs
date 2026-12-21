@@ -9,8 +9,8 @@ internal static class SessionApi
 {
     public sealed record Probe(string Requirement, string Resource, string Expected);
     public sealed record Goal(string Project, string Objective, Probe[] Checks, TurnOptions? Options = null,
-        ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace, int MaxAttempts = 1, string? DecisionModel = null);
-    public sealed record Start(string Project, ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace, string? DecisionModel = null);
+        ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace, int MaxAttempts = 1, string? DecisionModel = null, DecisionPolicy? DecisionPolicy = null);
+    public sealed record Start(string Project, ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace, string? DecisionModel = null, DecisionPolicy? DecisionPolicy = null);
     public sealed record BranchReturn(string Model, string? Focus = null);
     public sealed record Command(string Kind, string Text = "", Guid? Interaction = null, TurnOptions? Options = null);
 
@@ -59,7 +59,7 @@ internal static class SessionApi
         api.MapGet("/{id:guid}", (Guid id, Shared state) =>
         {
             if (!state.TryGet(id, out var session)) return Results.NotFound();
-            return Results.Ok(new { session.Id, session.Project, session.Agent.History, session.Agent.CacheMetrics, session.Mode, session.LastGoal, session.ReviewRequired,
+            return Results.Ok(new { session.Id, session.Project, session.Agent.History, session.Agent.CacheMetrics, session.Agent.DecisionUsage, session.Mode, session.LastGoal, session.ReviewRequired,
                 session.Busy, session.PendingInteractions, session.Approval, sandbox = session.Permissions.Isolation.Scope,
                 session.ParentId, session.Agent.ActiveSubagents, session.Agent.RetainedSubagents, session.Agent.TokensSpent, archiveId = session.Agent.ArchiveId, todos = session.Permissions.Todos.Snapshot });
         });
@@ -102,11 +102,14 @@ internal static class SessionApi
                 return Results.BadRequest();
             if (!config.Supports(goal.Snap, goal.DecisionModel)) return Results.Conflict();
             var options = goal.Options ?? new();
+            try { goal.DecisionPolicy?.Validate(); options.DecisionPolicy?.Validate(); }
+            catch (ArgumentException) { return Results.BadRequest("Invalid decision policy."); }
             if (options.MaxSubagents is < 0 or > 8) return Results.BadRequest();
             var profiles = config.Models();
             if (options.Model is string manual ? !profiles.ContainsKey(manual) :
                 !profiles.Values.Any(profile => profile.Automatic)) return Results.Conflict();
             var worker = config.Open(goal.Project, goal.Approval, goal.Snap, goal.Sandbox, goal.DecisionModel);
+            worker.Agent.RestrictDecisions(goal.DecisionPolicy);
             var allowed = worker.Permissions.Catalog(true).ToHashSet();
             if (goal.Checks.Any(check => !allowed.Contains(check.Resource))) return Results.BadRequest();
 
@@ -139,6 +142,8 @@ internal static class SessionApi
             if (master.Find(id) is not { } job) return Results.NotFound();
             var task = job.Completion;
             if (task.IsCompletedSuccessfully) return Results.Ok(task.Result);
+            if (task.Exception?.GetBaseException() is ContextOverflowException)
+                return Results.Ok(new { status = "failed", error = "context_overflow", detail = ContextOverflowException.CannotFit });
             return Results.Ok(new { status = task.IsFaulted ? "failed" : task.IsCanceled ? "cancelled" : "running" });
         });
 
@@ -167,9 +172,12 @@ internal static class SessionApi
             var fresh = config.Open(start.Project, start.Approval, start.Snap, start.Sandbox, start.DecisionModel);
             try
             {
+                start.DecisionPolicy?.Validate();
+                fresh.Agent.RestrictDecisions(start.DecisionPolicy);
                 var conversation = recover is Guid id ? state.Recover(id, fresh) : state.Open(fresh);
                 return Results.Ok(new { conversation.Id, Models = profiles.Keys });
             }
+            catch (ArgumentException) { return Results.BadRequest(); }
             catch (FileNotFoundException) { return Results.NotFound(); }
             catch (InvalidOperationException) { return Results.Conflict(); }
             catch (Exception ex) when (ex is JsonException or InvalidDataException)
@@ -225,7 +233,7 @@ internal static class SessionApi
                 return Results.NoContent();
             }
             catch (InvalidOperationException) { return Results.Conflict(); }
-            catch (ContextOverflowException) { return Results.UnprocessableEntity("Context window exceeded."); }
+            catch (ContextOverflowException) { return Results.UnprocessableEntity(ContextOverflowException.CannotFit); }
             catch (OperationCanceledException) { return Results.StatusCode(499); }
             catch (ArgumentException) { return Results.BadRequest(); }
         });

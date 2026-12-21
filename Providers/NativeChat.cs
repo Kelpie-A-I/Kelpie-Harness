@@ -5,8 +5,11 @@ using System.Text.Json;
 
 namespace Kelpie.Providers;
 
-internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, string key, bool gemini, CachePolicy cache) : ILanguageModel
+internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, string key, bool gemini, CachePolicy cache) : ILanguageModel, IToolChoiceProvider
 {
+    public bool SupportsToolChoice => gemini || cache.Strategy != CacheStrategy.Ephemeral;
+    // Gemini can require a provider-issued thought signature on function call history.
+    public bool SupportsSyntheticToolCalls => !gemini && SupportsToolChoice;
     private readonly Uri target = !gemini ? endpoint :
         model.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') && model.Any(char.IsAsciiLetterOrDigit)
             ? new Uri(endpoint.AbsoluteUri + model + ":streamGenerateContent?alt=sse")
@@ -96,6 +99,16 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
             if (system.Length > 0 && cache.UseBreakpoint(prefix))
                 payload["system"] = new[] { new { type = "text", text = system, cache_control = marker } };
             if (cache.UseBreakpoint(prefix + EstimateTurns(history))) payload["cache_control"] = marker;
+        }
+        if (tools.Length > 0 && history.OfType<Instructions>().FirstOrDefault()?.ToolChoice is string choice && SupportsToolChoice)
+        {
+            if (gemini)
+            {
+                object config = choice == "none" ? new { mode = "NONE" } :
+                    new { mode = "ANY", allowedFunctionNames = new[] { choice } };
+                payload["toolConfig"] = new { functionCallingConfig = config };
+            }
+            else payload["tool_choice"] = choice == "none" ? new { type = "none" } : new { type = "tool", name = choice };
         }
         return payload;
     }

@@ -74,6 +74,8 @@ internal static class Workflows
             var recoveredGoal = new Shared(new CheckpointStore(path)).Recover(goalWorker.Id, Fresh("goals"));
             check(recoveredGoal.LastGoal is { Status: "complete", Outcome.Evaluation.Complete: true } saved &&
                 saved.Id == job.Id, "Goal evidence and final verdict survive restart");
+            await GoalReplayChecks(check);
+
             byte[] key = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
             var migrated = new CheckpointStore(Path.Combine(path, "migrated"), key: key);
             check(migrated.ImportLegacy(path) == 2 && new Shared(migrated).Recover(original.Id, Fresh("one"))
@@ -113,6 +115,60 @@ internal static class Workflows
 
         }
         finally { if (Directory.Exists(path)) Directory.Delete(path, true); }
+    }
+
+    private static async Task GoalReplayChecks(Action<bool, string> check)
+    {
+        foreach (string fixture in new[] { "unchanged", "reverted", "concurrent edit", "irreversible", "uncertain response" })
+        {
+            int value = 0, writes = 0, evaluations = 0;
+            var eventKinds = new List<string>();
+            var goalModel = new Stub([new Request(new("first", "read", "fixture"))], [new Delta("first attempt")],
+                [new Request(new("retry", "read", "fixture"))], [new Delta("rechecked")], [new Delta("complete")]);
+            var grant = new ReadGrant(_ =>
+            {
+                writes++;
+                Volatile.Write(ref value, 1);
+                if (fixture == "uncertain response") throw new IOException("Synthetic interrupted response.");
+                return Task.FromResult("updated");
+            }, RequiresApproval: false, Mutates: true)
+            {
+                VerifyGoalEffect = fixture == "irreversible" ? null : async _ =>
+                {
+                    if (fixture == "concurrent edit")
+                        await Task.Run(() => Volatile.Write(ref value, 2));
+                    return Volatile.Read(ref value) == 1;
+                }
+            };
+            var worker = new Conversation("fixture", new("test", new Dictionary<string, ModelProfile>
+                { ["test"] = new(goalModel, true) }), new Dictionary<string, ReadGrant> { ["fixture"] = grant });
+            using var observer = worker.Agent.Subscribe(e =>
+            {
+                if (e.Kind.StartsWith("goal_operation_", StringComparison.Ordinal)) eventKinds.Add(e.Kind);
+                return ValueTask.CompletedTask;
+            });
+            var result = await new Master(new Shared()).Delegate(worker, "Apply the synthetic state change.",
+                [new("Independently verify fixture state", _ =>
+                {
+                    if (++evaluations == 1)
+                    {
+                        if (fixture == "reverted") Volatile.Write(ref value, 0);
+                        return Task.FromResult(new Evidence(false, "Independent check pending."));
+                    }
+                    return Task.FromResult(new Evidence(fixture == "unchanged" && Volatile.Read(ref value) == 1,
+                        "Independent check completed."));
+                })], new(), default, maxAttempts: 2).Completion;
+            string expected = fixture switch
+            {
+                "unchanged" => "goal_operation_skipped",
+                "reverted" or "concurrent edit" => "goal_operation_conflict",
+                _ => "goal_operation_unknown"
+            };
+            var retry = worker.Agent.History.OfType<Result>().Single(r => r.Id == "retry");
+            check(result.Attempts == 2 && writes == 1 && evaluations == 2 &&
+                eventKinds.SequenceEqual([expected]) && retry.Success == (fixture == "unchanged") &&
+                result.Evaluation.Complete == (fixture == "unchanged"), "Goal retry verifies current postconditions: " + fixture);
+        }
     }
 
     public static async Task Run(Action<bool,string> check)
@@ -165,7 +221,8 @@ internal static class Workflows
         check(await running == "ready" && changes == 3 && ui.Permissions.Todos.Snapshot is [{Status:"completed"}],
             "Live TODO updates and user clarification share one session");
         var advisor = new DecisionsFixture();
-        var selected = new Stub([new Delta("a")], [new Delta("b")], [new Request(new("id","read","note"))],
+        var selected = new Stub([new Delta(new string('a', 2000))], [new Delta("b")], [new Delta("earlier notes")],
+            [new Request(new("id","read","note"))],
             [new Delta("verified")]);
         var worker = new Conversation("task", new("default", new Dictionary<string,ModelProfile>
         {
@@ -181,8 +238,8 @@ internal static class Workflows
             new(ContextTurns:2),token);
         var outcome = await job.Completion;
         check(outcome.Evaluation.Complete && advisor.Seen.SetEquals(Enum.GetValues<Decision>()) &&
-            selected.Inputs[2][0] is Instructions { Effort:"high" } guide && guide.Text.Contains("research selected") &&
-            selected.Inputs[2].OfType<Assistant>().Count() == 1,
+            selected.Inputs[3][0] is Instructions { Effort:"high" } guide && guide.Text.Contains("research selected") &&
+            selected.Inputs[3].OfType<Assistant>().Any(a => a.Text.Contains("earlier notes")),
             "All seven decision points operate on the same verified goal");
 
         var only = new Session(new Stub([new Request(new("x","read","change"))],[new Delta("ok")]),full);

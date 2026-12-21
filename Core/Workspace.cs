@@ -9,11 +9,38 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     IReadOnlyList<ScriptModel>? models = null)
 {
     internal readonly CodeMode Scripts = new();
+    internal Action<ScriptAttemptReport>? ObserveScripts { get; init; }
     public Sandbox Isolation { get; } = sandbox ?? new();
     public TodoBoard Todos { get; } = new();
     private readonly ScriptModel[] scriptModels = models?.ToArray() ?? [];
+    public Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? AuthorizeScriptDecision { get; init; }
+    // Optional trusted availability check. An unknown/selective authorization still
+    // requires the per-payload check in the broker.
+    public Func<string, bool>? CanAuthorizeScriptDecisions { get; init; }
+
+    internal DecisionEngine? ScriptDecisionEngine(bool readOnly, IDecisionEngine? decisions) =>
+        !readOnly && Isolation.Scope != SandboxScope.ReadOnly &&
+        decisions is DecisionEngine { ScriptEnabled: true } engine &&
+        CanAuthorizeScriptDecisions?.Invoke(engine.ProviderId) != false ? engine : null;
+    // Hosts with mutable external resources can supply a permission/resource epoch. Null disables reuse.
+    public Func<string?>? DecisionCacheVersion { get; init; }
+    private sealed class ResourceEpoch { public long Sequence; }
+    private ResourceEpoch Epoch { get; init; } = new();
+    internal Guid ResourceScope { get; init; } = Guid.NewGuid();
+    internal void AdvanceDecisionEpoch() => Interlocked.Increment(ref Epoch.Sequence);
+    internal DecisionShareScope? ShareScope()
+    {
+        var version = DecisionCacheVersion == null ? "" : DecisionCacheVersion();
+        return version is { Length: <= 1024 } ? new(ResourceScope, Volatile.Read(ref Epoch.Sequence), version) : null;
+    }
     internal Workspace ForSubagent(Sandbox? tree = null) => new(tree == null ? resources :
-        resources.Where(x => !x.Value.Mutates).ToDictionary(), mode, ask, recommend, clarify, tree ?? Isolation, scriptModels);
+        resources.Where(x => !x.Value.Mutates).ToDictionary(), mode, ask, recommend, clarify, tree ?? Isolation, scriptModels)
+        {
+            AuthorizeScriptDecision = AuthorizeScriptDecision, CanAuthorizeScriptDecisions = CanAuthorizeScriptDecisions,
+            DecisionCacheVersion = DecisionCacheVersion,
+            ResourceScope = tree != null && tree.Root != Isolation.Root ? Guid.NewGuid() : ResourceScope,
+            Epoch = tree != null && tree.Root != Isolation.Root ? new() : Epoch
+        };
     public void Reset() { Scripts.Clear(); Todos.Clear(); }
 
     public Dictionary<string, string> Tools(bool readOnly)
@@ -31,6 +58,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             tools["read"] = "Read {resource} by key or {path,offset?,limit?} in the workspace.";
             tools["ls"] = "List directory entries using {path}.";
             tools["grep"] = "Search workspace text using {path,pattern}.";
+            tools["verify_text"] = "Check exact UTF-8 file contents with {path,expected}. Read-only and repeatable after edits; returns matches and exit_code (0 match, 1 mismatch).";
             tools["find"] = "Find files using {path,pattern} and a glob.";
             if (!readOnly)
             {
@@ -63,6 +91,12 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     private readonly FrozenDictionary<string, ReadGrant> resources =
         grants.ToFrozenDictionary(StringComparer.Ordinal);
 
+    internal bool MayMutate(ReadCall call) =>
+        Sandbox.Changes(call.Name) ||
+        call.Name == "read" && resources.TryGetValue(call.Resource, out var grant) && grant.Mutates ||
+        call.Name.StartsWith("mcp__", StringComparison.Ordinal) &&
+        resources.Any(x => Alias(x.Key) == call.Name && x.Value.Mutates);
+
     internal bool CanRunInParallel(ReadCall call) =>
         call.Name is "ls" or "grep" or "find" or "tool_search" ||
         call.Name == "read" && (!resources.TryGetValue(call.Resource, out var grant) ||
@@ -71,11 +105,18 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     public IEnumerable<string> Catalog(bool readOnly) =>
         resources.Where(x => (!readOnly && Isolation.Scope != SandboxScope.ReadOnly) || !x.Value.Mutates).Select(x => x.Key);
 
-    public async Task<Result> ExecuteAsync(ReadCall call, CancellationToken token,
+    public Task<Result> ExecuteAsync(ReadCall call, CancellationToken token,
         bool readOnly = false, IDecisionModel? advisor = null, Action<Activity>? report = null,
         Func<ReadCall, CancellationToken, Task<Result>>? nestedDispatch = null,
         IReadOnlyDictionary<string, string>? extraTools = null,
-        Func<Activity, Task>? progress = null)
+        Func<Activity, Task>? progress = null, IDecisionEngine? decisions = null) =>
+        ExecuteCoreAsync(call, token, readOnly, advisor, report, nestedDispatch, extraTools, progress, decisions, null, 0);
+
+    internal async Task<Result> ExecuteCoreAsync(ReadCall call, CancellationToken token,
+        bool readOnly, IDecisionModel? advisor, Action<Activity>? report,
+        Func<ReadCall, CancellationToken, Task<Result>>? nestedDispatch,
+        IReadOnlyDictionary<string, string>? extraTools,
+        Func<Activity, Task>? progress, IDecisionEngine? decisions, GoalReplayJournal? goalReplay, int goalAttempt)
     {
         readOnly |= Isolation.Scope == SandboxScope.ReadOnly;
         token.ThrowIfCancellationRequested();
@@ -89,7 +130,9 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             var tools = Tools(readOnly);
             foreach (var pair in extraTools ?? new Dictionary<string, string>()) tools.TryAdd(pair.Key, pair.Value);
             return await Scripts.Run(call, tools, readOnly ? [] : scriptModels,
-                nestedDispatch ?? ((nested, ct) => ExecuteAsync(nested, ct, readOnly, advisor, report)), token);
+                nestedDispatch ?? ((nested, ct) => ExecuteAsync(nested, ct, readOnly, advisor, report)), token,
+                ScriptDecisionEngine(readOnly, decisions),
+                AuthorizeScriptDecision, DecisionCacheVersion, ObserveScripts);
         }
         try
         {
@@ -142,7 +185,39 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             ? bound : Isolation.Bind(call, readOnly);
         if (grant == null || readOnly && grant.Mutates) return Denied();
 
-        if (grant.MandatoryConfirmation || grant.RequiresApproval && mode != ApprovalMode.FullAccess)
+        var replay = grant.Mutates && goalAttempt > 0 ? goalReplay : null;
+        async Task<Result> VerifyEarlier(GoalReplayJournal.Receipt receipt)
+        {
+            bool? stillPresent = await receipt.VerifyAsync(token);
+            var (kind, detail) = stillPresent switch
+            {
+                true => ("goal_operation_skipped", "Earlier Goal effect verified in current state; no operation was repeated."),
+                false => ("goal_operation_conflict", "Earlier Goal effect is no longer present. Inspect current state and obtain current authorization before re-planning. No operation was repeated."),
+                null => ("goal_operation_unknown", "Earlier Goal operation has an unknown current outcome. Verify independently before re-planning. No operation was repeated.")
+            };
+            if (stillPresent == null && Isolation.Root != null && call.Name is "bash" or "shell" or "powershell")
+                detail += " For exact file-content verification, use the read-only verify_text tool instead.";
+            var activity = new Activity(kind, detail, Call: requestedCall);
+            if (progress != null) await progress(activity);
+            else report?.Invoke(activity);
+            return new(call.Id, stillPresent == true, detail);
+        }
+        var earlier = replay?.Find(ResourceScope, call);
+        if (earlier != null)
+        {
+            if (grant.ShellCommand is not string command ||
+                !earlier.CanRecheck(goalAttempt, replay!.Revision(ResourceScope)))
+                return await VerifyEarlier(earlier);
+
+            // A file change makes verification useful, but cannot authorize a shell.
+            // Never use an automatic approval recommendation for a repeat.
+            if (Isolation.RepeatableGoalChecks?.Contains((call.Name, command)) != true)
+            {
+                if (ask == null) return await VerifyEarlier(earlier);
+                if (!await ask(call, token)) return new(call.Id, false, "Repeat approval denied.");
+            }
+        }
+        else if (grant.MandatoryConfirmation || grant.RequiresApproval && mode != ApprovalMode.FullAccess)
         {
             bool approved = false;
             if (!grant.MandatoryConfirmation && mode == ApprovalMode.ApproveForMe &&
@@ -167,12 +242,23 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             return Task.CompletedTask;
         }
 
+        GoalReplayJournal.Receipt? started = null;
+        if (replay != null)
+        {
+            started = replay.Start(ResourceScope, call, out bool mayExecute, goalAttempt, earlier);
+            if (!mayExecute) return await VerifyEarlier(started);
+        }
         report?.Invoke(new("execute", call.Resource));
         try
         {
             var text = grant.ReadWithProgress == null
                 ? await grant.Read(token)
                 : await grant.ReadWithProgress(UpdateAsync, token);
+            if (started != null)
+            {
+                if (call.Name is "write" or "edit") replay!.Changed(ResourceScope);
+                started.Succeed(grant.VerifyGoalEffect, replay!.Revision(ResourceScope));
+            }
             return new(call.Id, true, text);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException or JsonException or System.ComponentModel.Win32Exception)

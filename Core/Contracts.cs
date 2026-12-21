@@ -41,7 +41,11 @@ public sealed record User(string Text) : Message
     }
 }
 public sealed record Assistant(string Text, IReadOnlyList<ReadCall> Calls) : Message;
-public sealed record Result(string Id, bool Success, string Text, string Tool = "read") : Message;
+public sealed record Result(string Id, bool Success, string Text, string Tool = "read") : Message
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? ArtifactKey { get; init; }
+}
 
 public sealed record ReadCall(string Id, string Name, string Resource)
 {
@@ -69,4 +73,11 @@ public delegate Task<bool> Confirm(ReadCall call, CancellationToken token);
 public sealed record ReadGrant(Func<CancellationToken, Task<string>> Read,
     bool RequiresApproval = true, bool EligibleForAutomaticApproval = false,
     bool Mutates = false, bool MandatoryConfirmation = false,
-    Func<Func<string, Task>, CancellationToken, Task<string>>? ReadWithProgress = null);
+    Func<Func<string, Task>, CancellationToken, Task<string>>? ReadWithProgress = null)
+{
+    internal string? ShellCommand { get; init; }
+    // Optional host-owned, read-only check for the exact effect of this bound operation.
+    // True verifies current state; false means the effect is absent; null means it is unknown.
+    // Never provide a verifier for an irreversible or otherwise ambiguous operation.
+    public Func<CancellationToken, Task<bool?>>? VerifyGoalEffect { get; init; }
+}

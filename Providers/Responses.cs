@@ -6,8 +6,9 @@ namespace Kelpie.Providers;
 
 // Stateless Responses requests keep the canonical conversation in the harness.
 public sealed class Responses(HttpClient client, Uri endpoint, string model,
-    Func<CancellationToken, Task<string>> access, bool plan = false, bool useCacheId = true) : ILanguageModel
+    Func<CancellationToken, Task<string>> access, bool plan = false, bool useCacheId = true) : ILanguageModel, IToolChoiceProvider
 {
+    public bool SupportsToolChoice => !plan;
     private static object[] Input(IReadOnlyList<Message> history, bool plan)
     {
         List<object> input = [];
@@ -65,6 +66,8 @@ public sealed class Responses(HttpClient client, Uri endpoint, string model,
                 description = "Local tools authorized by the harness.", tools } } : tools;
         if (history.OfType<Instructions>().FirstOrDefault()?.Effort is string effort)
             payload["reasoning"] = new { effort };
+        if (payload.ContainsKey("tools") && SupportsToolChoice && history.OfType<Instructions>().FirstOrDefault()?.ToolChoice is string choice)
+            payload["tool_choice"] = choice == "none" ? "none" : new { type = "function", name = choice };
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = JsonContent.Create(payload) };
         request.Headers.Authorization = new("Bearer", await access(token));
         using var response = await InferenceHttp.SendAsync(client, request, token);

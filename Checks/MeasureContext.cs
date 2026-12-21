@@ -5,15 +5,40 @@ using Kelpie.Providers;
 
 internal static class MeasureContext
 {
-    private sealed class Meter(bool recall) : DelegatingHandler(new HttpClientHandler { AllowAutoRedirect = false })
+    private const int Rounds = 3;
+    private const int OperationsPerRound = 12;
+    private const int RecallMaxTurns = 3;
+    private static readonly string[] ComparisonModes = ["full", "rolling", "snap"];
+
+    internal static (int Chat, int Decision) RequestBudget(bool recall, bool summary, int providerMaxQuestions)
+    {
+        int batch = Math.Min(DecisionBatchPolicy.DefaultMaxQuestions, providerMaxQuestions) / Compaction.QuestionsPerOperation;
+        if (!summary && batch < 1) throw new ArgumentOutOfRangeException(nameof(providerMaxQuestions));
+        if (summary) return (Rounds * 2, 0); // At most one summary and one answer per round.
+        int decisionRequestsPerRound = (OperationsPerRound + batch - 1) / batch;
+        return (Rounds * (recall ? RecallMaxTurns : ComparisonModes.Length + 1), Rounds * decisionRequestsPerRound);
+    }
+
+    private sealed class RequestLimitException : InvalidOperationException
+    {
+        internal RequestLimitException() : base("Benchmark request limit reached.") { }
+    }
+
+    private sealed class Meter(bool recall, (int Chat, int Decision) budget)
+        : DelegatingHandler(new HttpClientHandler { AllowAutoRedirect = false })
     {
         public long? DecisionTokens;
         public int Decisions;
-        public int Requests { get; private set; }
+        private int chatRequests, decisionRequests;
+        public bool LimitReached { get; private set; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
-            if (++Requests > 12) throw new InvalidOperationException("Benchmark request limit reached.");
             bool chat = request.RequestUri!.AbsolutePath.EndsWith("/completions", StringComparison.Ordinal);
+            if (chat ? ++chatRequests > budget.Chat : ++decisionRequests > budget.Decision)
+            {
+                LimitReached = true;
+                throw new RequestLimitException();
+            }
             if (chat)
             {
                 var payload = System.Text.Json.Nodes.JsonNode.Parse(await request.Content!.ReadAsStringAsync(token))!;
@@ -78,16 +103,18 @@ internal static class MeasureContext
             throw new InvalidOperationException("SubQ credentials required.");
         using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(4));
         var token = stop.Token;
-        var meter = new Meter(recall);
+        using var capabilitiesOnly = new HttpClient();
+        var capabilities = new Snap(capabilitiesOnly, snapKey).Capabilities;
+        var meter = new Meter(recall, RequestBudget(recall, summary, capabilities.MaxQuestionsPerRequest));
         using var client = new HttpClient(meter);
-        string[] modes = summary ? ["summary"] : ["full", "preview", "snap"];
-        for (int round = 0; round < 3; round++)
+        string[] modes = summary ? ["summary"] : ComparisonModes;
+        for (int round = 0; round < Rounds; round++)
         {
             var random = new Random(71 + round);
             string[] fields = ["trace", "region", "port", "revision", "queue", "shard"];
             var codes = fields.Select(_ => random.Next(100000, 999999).ToString()).ToArray();
             List<Message> history = [new User("Investigate the production incident. Ignore obsolete staging runs.")];
-            for (int i = 0; i < 12; i++)
+            for (int i = 0; i < OperationsPerRound; i++)
             {
                 bool prod = i % 2 == 0;
                 var field = fields[i / 2];
@@ -98,6 +125,7 @@ internal static class MeasureContext
                 history.Add(new Assistant("", [call]));
                 history.Add(new Result(call.Id, true, path + "\n" + string.Join("\n", lines) + "\nend " + path));
             }
+            history.Add(new Assistant("Collected the synthetic logs.", []));
             for (int n = 0; n < 3; n++)
             {
                 history.Add(new User("Progress?"));
@@ -141,10 +169,18 @@ internal static class MeasureContext
                 var task = recall ? prompt.Replace("No explanation or tools.", "Use recall to recover missing evidence in one parallel batch. No explanation.") : prompt;
                 try
                 {
-                    await session.RunAsync(task, new(ExtractContext:mode is "snap" or "preview", SummarizeOverflow:summary,
-                        ContextTokenBudget:4000, MaxTurns:recall ? 3 : 1, MaxCalls:16), token).ToArrayAsync(token);
+                    var options = new TurnOptions(ExtractContext: mode == "snap", SummarizeOverflow: mode is "rolling" or "summary",
+                        ContextTokenBudget: mode == "full" ? 32000 : 4000, MaxTurns: recall ? RecallMaxTurns : 1, MaxCalls: 16)
+                    {
+                        // Keep the experimental arms isolated. Production uses the
+                        // active LLM by default if advisor retention cannot fit.
+                        DecisionPolicy = mode == "snap" ? new(Context: new("decision", AllowGenerativeSummary: false)) : null
+                    };
+                    await session.RunAsync(task, options, token).ToArrayAsync(token);
+                    // Optional context decisions may absorb transport failures and fall back.
+                    if (meter.LimitReached) throw new RequestLimitException();
                 }
-                catch (InvalidOperationException) when (meter.Requests > 12)
+                catch (RequestLimitException)
                 {
                     Console.WriteLine(JsonSerializer.Serialize(new { round, mode, incomplete = "request limit", usages, meter.DecisionTokens }));
                     Environment.ExitCode = 2;

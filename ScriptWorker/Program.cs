@@ -15,7 +15,50 @@ if (args is ["--edit", var path])
     int first = current.IndexOf(pair[0], StringComparison.Ordinal);
     if (first < 0 || current.LastIndexOf(pair[0], StringComparison.Ordinal) != first)
         throw new InvalidOperationException("Expected exactly one match.");
-    await File.WriteAllBytesAsync(path, encoding.GetBytes(current.Replace(pair[0], pair[1], StringComparison.Ordinal)));
+    var updated = encoding.GetBytes(current.Replace(pair[0], pair[1], StringComparison.Ordinal));
+    await File.WriteAllBytesAsync(path, updated);
+    Console.WriteLine(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(updated)));
+    return;
+}
+if (args is ["--file-version", var versionPath])
+{
+    Console.WriteLine(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(await ReadStableFile(versionPath))));
+    return;
+}
+if (args is ["--verify-text", var verifyPath])
+{
+    try
+    {
+        string expected = JsonSerializer.Deserialize<string>(Console.In.ReadToEnd()) ?? throw new InvalidDataException();
+        var content = new UTF8Encoding(false, true).GetString(await ReadStableFile(verifyPath));
+        Console.WriteLine("kelpie-verify-text-v1");
+        Environment.ExitCode = content.Equals(expected, StringComparison.Ordinal) ? 0 : 1;
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException or DecoderFallbackException or JsonException)
+    {
+        Environment.ExitCode = 2;
+    }
+    return;
+}
+
+static async Task<byte[]> ReadStableFile(string filePath)
+{
+    using var file = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+    long length = file.Length;
+    var lastWrite = File.GetLastWriteTimeUtc(file.SafeFileHandle);
+    if (length > 8 * 1024 * 1024) throw new IOException("File too large.");
+    var content = new byte[(int)length];
+    await file.ReadExactlyAsync(content);
+    var current = new FileInfo(filePath);
+    if (file.ReadByte() != -1 || file.Length != length || File.GetLastWriteTimeUtc(file.SafeFileHandle) != lastWrite ||
+        !current.Exists || current.Length != length || current.LastWriteTimeUtc != lastWrite)
+        throw new IOException("File changed during verification.");
+    return content;
+}
+if (args is ["--compile-only"])
+{
+    // Used by the SDK contract check; no assembly is loaded or executed.
+    Compile(Console.In.ReadToEnd());
     return;
 }
 
@@ -27,6 +70,23 @@ Console.SetError(Console.Out);
 Bridge.Initialize(input, protocol);
 try
 {
+    var method = Assembly.Load(Compile(input.GetProperty("source").GetString()!)).GetType("Script")!.GetMethod("Run")!;
+    try
+    {
+        var value = await (Task<object?>)method.Invoke(null, null)!;
+        if (value != null) Text(value);
+    }
+    catch (Finished) { }
+    Bridge.Finish(null);
+}
+catch (Exception e)
+{
+    var error = e.GetBaseException();
+    Bridge.Finish(error.Message, error);
+}
+
+static byte[] Compile(string body)
+{
     var source = """
         using System;
         using System.Collections.Generic;
@@ -37,7 +97,7 @@ try
         public static class Script {
             public static async Task<object?> Run() {
         #line 1 "script"
-        """ + "\n" + input.GetProperty("source").GetString() + "\n#line default\nreturn null; }}";
+        """ + "\n" + body + "\n#line default\nreturn null; }}";
     var paths = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator)
         .Where(p => Path.GetFileName(p) is "System.Private.CoreLib.dll" or "System.Runtime.dll"
             or "System.Linq.dll" or "System.Collections.dll" or "System.Text.Json.dll"
@@ -49,20 +109,17 @@ try
     using var buffer = new MemoryStream();
     var result = compilation.Emit(buffer);
     if (!result.Success)
-        throw new InvalidOperationException(string.Join("\n", result.Diagnostics
-            .Where(d => d.Severity == DiagnosticSeverity.Error).Take(10)));
-    var method = Assembly.Load(buffer.ToArray()).GetType("Script")!.GetMethod("Run")!;
-    try
-    {
-        var value = await (Task<object?>)method.Invoke(null, null)!;
-        if (value != null) Text(value);
-    }
-    catch (Finished) { }
-    Bridge.Finish(null);
+        throw new ScriptCompilationFailure(result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)
+            .Take(10).ToArray());
+    return buffer.ToArray();
 }
-catch (Exception e) { Bridge.Finish(e.GetBaseException().Message); }
 
 internal sealed class Finished : Exception;
+internal sealed class ScriptCompilationFailure(Diagnostic[] diagnostics)
+    : Exception(string.Join("\n", diagnostics.Select(d => d.ToString())))
+{
+    internal string[] Codes { get; } = diagnostics.Select(d => d.Id).Distinct().ToArray();
+}
 internal sealed class ScriptWriter : TextWriter
 {
     public override Encoding Encoding => Encoding.UTF8;
@@ -119,10 +176,21 @@ internal static class Bridge
             Output.Append(value);
         }
     }
-    public static void Finish(string? error)
+    public static void Finish(string? error, Exception? exception = null)
     {
+        var category = exception switch
+        {
+            null => null,
+            ScriptCompilationFailure => "compiler",
+            ArgumentException => "runtime_argument",
+            InvalidOperationException => "runtime_invalid_operation",
+            NullReferenceException => "runtime_null_reference",
+            ArithmeticException => "runtime_arithmetic",
+            _ => "runtime_other"
+        };
         lock (Output) lock (Values)
-            channel.WriteLine(JsonSerializer.Serialize(new { ok = error == null,
+            channel.WriteLine(JsonSerializer.Serialize(new { ok = error == null, category,
+                codes = (exception as ScriptCompilationFailure)?.Codes,
                 output = Output.ToString().TrimEnd('\n'), error, store = Values }));
     }
 }
@@ -167,7 +235,7 @@ public static class Tools
     public static Task<JsonElement> Call(string name, object? args = null) => Bridge.Call(name, args ?? new { });
     public static async Task<string> Read(string path) => (await Call("read", path)).ToString();
     public static async Task<string[]> Find(string pattern, string path = ".") =>
-        (await Call("find", new { path, pattern })).ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        (await Call("find", new { path, pattern })).ToString().Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries);
     public static async Task<string> Grep(string pattern, string path = ".") =>
         (await Call("grep", new { path, pattern })).ToString();
     public static async Task<string> Ls(string path = ".") => (await Call("ls", path)).ToString();

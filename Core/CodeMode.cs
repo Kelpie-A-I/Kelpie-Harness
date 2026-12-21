@@ -42,27 +42,44 @@ internal sealed class CodeMode
 
     public async Task<Result> Run(ReadCall call, Dictionary<string, string> catalog,
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
-        CancellationToken token)
+        CancellationToken token, DecisionEngine? engine = null,
+        Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision = null,
+        Func<string?>? cacheVersion = null, Action<ScriptAttemptReport>? observe = null)
     {
         await gate.WaitAsync(token);
+        var trace = observe == null ? null : new ScriptAttemptTrace();
         try
         {
-            return await Execute(call, catalog, models, invoke, token);
+            var result = await Execute(call, catalog, models, invoke, token, engine, authorizeDecision, cacheVersion, trace);
+            if (!result.Success) trace?.Fail("host_rejected");
+            return result;
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
+            trace?.Fail("timeout");
             return new(call.Id, false, "Script deadline exceeded.");
+        }
+        catch (OperationCanceledException)
+        {
+            trace?.Fail("canceled");
+            throw;
         }
         catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception or JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
         {
+            trace?.Fail("worker_unavailable_or_protocol");
             return new(call.Id, false, "Code Mode worker unavailable or invalid response.");
         }
-        finally { gate.Release(); }
+        finally
+        {
+            try { if (trace != null) observe!(trace.Snapshot()); }
+            finally { gate.Release(); }
+        }
     }
 
     private async Task<Result> Execute(ReadCall call, Dictionary<string, string> catalog,
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
-        CancellationToken token)
+        CancellationToken token, DecisionEngine? engine,
+        Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision, Func<string?>? cacheVersion, ScriptAttemptTrace? trace)
     {
         bool windows = OperatingSystem.IsWindows() && !WslRunner.Enabled;
         if (!windows) ExecutionRunner.RequireProcessIsolation();
@@ -127,18 +144,46 @@ internal sealed class CodeMode
         var stdout = native?.Output ?? worker!.StandardOutput;
         using var cancelWorker = native == null ? default : ct.Register(native.Stop);
         using var writer = new SemaphoreSlim(1);
-        using var modelSlots = new SemaphoreSlim(4);
+        var limits = engine?.Policy.Scripts ?? new();
+        var quota = new ScriptQuota(limits);
+        using var modelSlots = new SemaphoreSlim(limits.MaxConcurrency);
         var jobs = new List<Task>();
         async Task Respond(JsonElement request)
         {
             var id = request.GetProperty("id").GetInt32();
             var name = request.GetProperty("name").GetString()!;
             var args = request.GetProperty("args");
+            trace?.Request(name);
             bool ok = false;
             object value = "Invalid tool request.";
             try
             {
-                if (name is "classify" or "generateImages")
+                if (name == "decisions" && engine != null)
+                {
+                    var questions = args.GetProperty("questions").Deserialize<DecisionQuestion[]>()!;
+                    var state = args.GetProperty("state").GetString()!;
+                    await modelSlots.WaitAsync(ct);
+                    try
+                    {
+                        DecisionEngine.ValidateBatch(state, questions);
+                        if (authorizeDecision != null &&
+                            !await authorizeDecision(new(engine.ProviderId, state, Array.AsReadOnly(questions)), ct).AsTask().WaitAsync(ct))
+                        {
+                            await engine.Event("decision_skipped", "script data not authorized");
+                            value = "Decision data is not authorized by the host.";
+                        }
+                        else
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            var answers = await engine.Query(state, questions, ct, quota, true,
+                                cacheVersion == null ? "" : cacheVersion());
+                            value = new { answers, usage = quota.Meter.Usage };
+                            ok = true;
+                        }
+                    }
+                    finally { modelSlots.Release(); }
+                }
+                else if (name is "classify" or "generateImages")
                 {
                     var target = args.GetProperty("model");
                     var type = name == "classify" ? "classifier" : "image";
@@ -160,7 +205,8 @@ internal sealed class CodeMode
                     var result = await invoke(new($"{call.Id}.{id}", name, resource), ct);
                     ok = result.Success;
                     value = result.Text;
-                    if (ok && name is "bash" or "shell" or "powershell" or "tool_search" or "todo" || ok && name.StartsWith("mcp__"))
+                    if (ok && name == "read") trace?.ReadSucceeded(resource);
+                    if (ok && name is "bash" or "shell" or "powershell" or "tool_search" or "todo" or "verify_text" || ok && name.StartsWith("mcp__"))
                         value = JsonSerializer.Deserialize<JsonElement>(result.Text);
                 }
             }
@@ -174,7 +220,7 @@ internal sealed class CodeMode
         {
             var input = new
             {
-                source, store,
+                source, store, decisions = engine != null, decisionCapabilities = engine?.ScriptCapabilities ?? [],
                 catalog = catalog.Select(x => new { name = x.Key, description = x.Value }),
                 models = models.Select(x => new { type = x.Type, provider = x.Provider, id = x.Id, name = x.Id })
             };
@@ -200,14 +246,19 @@ internal sealed class CodeMode
                     store.Clear();
                     foreach (var entry in values.EnumerateObject()) store[entry.Name] = entry.Value.Clone();
                 }
+                string? key = null;
                 if (output.Length > limit)
                 {
-                    string key = "output/" + Guid.NewGuid().ToString("N");
+                    key = "output/" + Guid.NewGuid().ToString("N");
                     outputs[key] = output;
                     output = output[..(limit / 2)] + $"\n[Full output: {key}]\n" + output[^(limit / 2)..];
                 }
-                if (!success) output += "\nScript error: " + message.GetProperty("error").GetString();
-                return new(call.Id, success, output, call.Name);
+                if (!success)
+                {
+                    trace?.WorkerFailure(message);
+                    output += "\nScript error: " + message.GetProperty("error").GetString();
+                }
+                return new(call.Id, success, output, call.Name) { ArtifactKey = key };
             }
             throw new IOException("Worker exited.");
         }

@@ -143,6 +143,7 @@
         using var stop = operation = new();
         try { await action(stop.Token); }
         catch (OperationCanceledException) { error = "Cancelled"; }
+        catch (ContextOverflowException) { error = ContextOverflowException.CannotFit; }
         catch (Exception ex) { error = $"Operation failed ({ex.GetType().Name})."; }
         finally { busy = false; pending = null; operation = null; }
     }

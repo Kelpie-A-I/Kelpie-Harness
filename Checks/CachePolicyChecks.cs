@@ -133,7 +133,8 @@ internal sealed class CachePolicyChecks : IDecisionModel, ILanguageModel
         });
         Session New() => new(models, new Workspace(new Dictionary<string, ReadGrant>()), fixture);
         var session = New();
-        async Task Ask(string? model = null) => await session.RunAsync("synthetic", new(model)).ToArrayAsync();
+        async Task Ask(string? model = null) =>
+            await session.RunAsync("synthetic", new(model, ContextTurns: 100)).ToArrayAsync();
         await Ask();
         await Ask();
         await Ask();

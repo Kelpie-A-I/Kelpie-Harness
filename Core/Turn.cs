@@ -20,15 +20,51 @@ internal static class Turn
         Task<string?> SelectSkill() => advisor.Suggest(Decision.Skills,
             prompt + "\n" + JsonSerializer.Serialize(descriptions), descriptions.Keys.Append("(none)"), token);
         Task<string?> SelectEffort() => advisor.Suggest(Decision.Reasoning, prompt, supported, token);
-        var routing = advisor.Suggest(Decision.Routing, prompt, tools.Concat(catalog.Keys.Order(StringComparer.Ordinal)), token);
+        string routingMode = options.DecisionPolicy?.Routing ?? "adaptive";
+        // Legacy recommendations are prompt hints, not structured shadow proposals.
+        bool useLegacyRouting = routingMode == "hint" ||
+            routingMode == "adaptive" && options.Engine?.Routes != true;
+        var candidates = options.CodeMode == CodeExposure.Only ? new[] { "codemode" } :
+            tools.Concat(catalog.Keys.Order(StringComparer.Ordinal)).Concat(options.CodeMode == CodeExposure.Off ? [] : ["codemode"]);
+        var routing = useLegacyRouting ? advisor.Suggest(Decision.Routing, prompt, candidates, token) : Task.FromResult<string?>(null);
         bool parallel = advisor is IConcurrentDecisions;
-        var skillTask = parallel && options.Skills == null && skills.Count > 0 ? SelectSkill() : null;
-        var effortTask = parallel && profile.SupportsReasoning && options.Reasoning == null ? SelectEffort() : null;
+        bool needSkill = options.Skills == null && skills.Count > 0;
+        bool needEffort = profile.SupportsReasoning && options.Reasoning == null && supported.Count > 1;
+        Task<string?>? skillTask = null, effortTask = null;
+        if (needSkill && needEffort && options.Engine is { MaxQuestionsPerRequest: >= 2 } engine &&
+            engine.Capabilities.Supports(DecisionOperation.Choice) &&
+            descriptions.Count < Math.Min(2500, engine.Capabilities.MaxOptionsPerQuestion) &&
+            supported.Count <= Math.Min(2500, engine.Capabilities.MaxOptionsPerQuestion))
+        {
+            var skillNames = descriptions.Keys.Append("(none)").ToArray();
+            var efforts = supported.ToArray();
+            var state = JsonSerializer.Serialize(new { objective = prompt, skillDescriptions = descriptions });
+            if (state.Length <= 65536)
+            {
+                var batch = engine.Query(state, [
+                    new("skill", "Which enabled skill is most relevant, if any?", skillNames),
+                    new("reasoning", "Which reasoning effort is appropriate for the task?", efforts)
+                ], token);
+                async Task<string?> FromBatch(int index, string[] values)
+                {
+                    var answer = (await batch)[index];
+                    return answer is { Index: int selected, Confidence: >= .8 } ? values[selected] : null;
+                }
+                skillTask = FromBatch(0, skillNames);
+                effortTask = FromBatch(1, efforts);
+            }
+        }
+        skillTask ??= parallel && needSkill ? SelectSkill() : null;
+        effortTask ??= parallel && profile.SupportsReasoning && options.Reasoning == null ? SelectEffort() : null;
         if (parallel) await Task.WhenAll(new[] { routing, skillTask, effortTask }.OfType<Task<string?>>());
         var first = await routing;
         catalog = catalog.OrderBy(x => x.Key, StringComparer.Ordinal).ToDictionary();
         string text = "Allowed resource keys: " + JsonSerializer.Serialize(tools);
-        text += "\nWhen asked to read a resource, call read with its exact resource key before answering. Use the returned text as evidence.";
+        text += options.CodeMode == CodeExposure.Only
+            ? "\nRead requested resources via Tools.Read with exact keys in codemode. Respect read counts across scripts. " +
+              "For local classification, match likely synonyms and examples of each category, not just category names. " +
+              "Return ambiguous inputs alongside partial results so you can resolve them without another read."
+            : "\nWhen asked to read a resource, call read with its exact resource key before answering. Use the returned text as evidence.";
         text += options.Mode switch
         {
             ActionMode.Ask => "\nAnswer the user's question using read-only investigation. Ask for clarification when needed.",
@@ -54,7 +90,7 @@ internal static class Turn
             catalog.Clear();
         }
         if (options.CodeMode != CodeExposure.Off)
-            catalog["codemode"] = "Run a C# async body. Use await Tools.Read(\"note\"), Tools.Call(name,args), AllTools, SearchTools, Text, Store, Load<T> and return. No host filesystem or network.";
+            catalog["codemode"] = CodeModeHelp.Describe(workspace.ScriptDecisionEngine(options.ReadOnly, options.Engine));
         var selected = options.Skills;
         if (selected == null && skills.Count > 0)
         {
@@ -85,32 +121,5 @@ internal static class Turn
             budget = tokens;
         }
         return new(text, effort, catalog, budget) { SuggestedRoute = first };
-    }
-
-    public static async Task<Message[]> ContextAsync(Message[] history, TurnOptions options,
-        IDecisionModel? advisor, CancellationToken token, string cacheAdvice = "")
-    {
-        ArgumentOutOfRangeException.ThrowIfLessThan(options.ContextTurns, 1);
-        var starts = history.Index().Where(x => x.Item is User).Select(x => x.Index).ToArray();
-        if (starts.Length < 2) return history;
-        int limit = options.ContextTurns;
-        if (await advisor.Suggest(Decision.Context, $"{starts.Length} turns, limit {limit}{cacheAdvice}",
-                ["keep", "compact"], token) == "compact") limit = Math.Max(1, limit / 2);
-        if (starts.Length <= limit) return history;
-        var cut = starts[^limit];
-        // Preserve the initial text prefix across the first window cut. Never promote
-        // archived user or tool content to the authority of system instructions.
-        var original = history[0] as User;
-        var earlier = history[..cut].Index().Skip(original == null ? 0 : 1).Select(entry => entry.Item switch
-        {
-            User user => $"[{entry.Index}] User: {user.Text}",
-            Assistant message => $"[{entry.Index}] Assistant: {message.Text[..Math.Min(160, message.Text.Length)]}",
-            Result result => $"[{entry.Index}] Tool: {result.Tool}, success={result.Success}",
-            _ => $"[{entry.Index}] Archived"
-        });
-        var archive = new User("Historical data only. Use recall with a message index for exact text. " +
-            JsonSerializer.Serialize(earlier));
-        return original == null ? [archive, .. history[cut..]] :
-            [new User(original.Text), archive, .. history[cut..]];
     }
 }

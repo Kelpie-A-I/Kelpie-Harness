@@ -1,4 +1,9 @@
 using Kelpie;
+if (args is ["--offline-bench" or "--offline-bench-native"]) { Environment.ExitCode = await OfflineDecisionBench.Run(args[0] == "--offline-bench-native"); return; }
+if (args is ["--engineering-bench"]) { Environment.ExitCode = await EngineeringBench.Run(); return; }
+if (args is ["--code-comparison"]) { Environment.ExitCode = await CodeComparison.Run(); return; }
+if (args is ["--sdk-bench"]) { Environment.ExitCode = await DecisionSdkBench.Run(); return; }
+if (args is ["--engine-bench" or "--engine-smoke"]) { Environment.ExitCode = await EngineBench.Run(args[0] == "--engine-smoke" ? 1 : 5); return; }
 if (args is ["--cache-suite" or "--cache-local" or "--cache-sliding"])
 {
     Environment.ExitCode = await CacheSuite.Run(args[0] == "--cache-local", args[0] == "--cache-sliding");
@@ -109,6 +114,9 @@ catch (OperationCanceledException)
     Check(interrupted.History.Count == 0, "Cancellation interrupts reads and discards partial turns");
 }
 
+await DecisionContracts.Run(Check);
+await RoutingProtocols.Run(Check);
+await DecisionChecks.Run(Check, false);
 await Integration.Run(Check);
 await WindowChecks.Run(Check);
 await SubagentChecks.Run(Check);
@@ -148,6 +156,7 @@ using var retryClient = new HttpClient(transient) { BaseAddress = new Uri("https
 var recovered = await new Ollama(retryClient, "fixture").StreamAsync([new User("test")], default).ToArrayAsync();
 Check(transient.Attempts == 3 && recovered.OfType<Delta>().Single().Text == "ok", "Rate limits retry the same payload before streaming");
 if (args is ["--portable"]) return;
+await DecisionChecks.Run(Check, true);
 await Modes.Run(Check);
 await Workflows.Run(Check);
 

@@ -7,8 +7,9 @@ namespace Kelpie.Providers;
 
 public sealed class Chat(HttpClient client, Uri endpoint, string model, string? key = null,
     Func<CancellationToken, Task<string>>? resolveKey = null, bool useCacheId = false,
-    string? budgetField = null, bool includeUsage = false, bool commandCode = false) : ILanguageModel
+    string? budgetField = null, bool includeUsage = false, bool commandCode = false) : ILanguageModel, IToolChoiceProvider
 {
+    public bool SupportsToolChoice => !commandCode && !endpoint.IsLoopback;
     private static object Encode(Message message) => message switch
     {
         Instructions system => new { role = "system", content = system.Text },
@@ -59,6 +60,8 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             payload["reasoning_effort"] = effort;
         if (useCacheId && instructions?.CacheId is string cacheId) payload["prompt_cache_key"] = cacheId;
         if (includeUsage) payload["stream_options"] = new { include_usage = true };
+        if (payload.ContainsKey("tools") && SupportsToolChoice && history.OfType<Instructions>().FirstOrDefault()?.ToolChoice is string selection)
+            payload["tool_choice"] = selection == "none" ? "none" : new { type = "function", function = new { name = selection } };
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
             Content = JsonContent.Create(payload)
@@ -79,6 +82,15 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             if (data == "[DONE]")
             {
                 if (finish == "length" && calls.Count == 0) throw new ContextOverflowException("Generation reached its limit.");
+                // Savant can close a forced function stream with stop. Accept only one
+                // explicitly requested, advertised function. Arguments still go through
+                // the normal JSON parser, tool validation and approval path.
+                if (finish == "stop" && endpoint == SubQ.ChatEndpoint && model == SubQ.Savant &&
+                    payload.ContainsKey("tool_choice") && instructions?.ToolChoice is string forced &&
+                    forced != "none" && instructions.Tools?.ContainsKey(forced) == true &&
+                    calls.Count == 1 && calls.TryGetValue(0, out var single) &&
+                    single.Name == forced && !string.IsNullOrWhiteSpace(single.Id))
+                    finish = "tool_calls";
                 if (finish is not ("stop" or "tool_calls") || calls.Count > 0 && finish != "tool_calls")
                     throw new InvalidDataException("Incomplete generation.");
                 foreach (var call in calls.Values)
