@@ -1,4 +1,5 @@
 using Kelpie;
+if (args is ["--offline-bench" or "--offline-bench-native"]) { Environment.ExitCode = await OfflineDecisionBench.Run(args[0] == "--offline-bench-native"); return; }
 if (args is ["--engineering-bench"]) { Environment.ExitCode = await EngineeringBench.Run(); return; }
 if (args is ["--code-comparison"]) { Environment.ExitCode = await CodeComparison.Run(); return; }
 if (args is ["--sdk-bench"]) { Environment.ExitCode = await DecisionSdkBench.Run(); return; }
