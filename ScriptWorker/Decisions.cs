@@ -19,13 +19,23 @@ public static class Decisions
         if (!Capabilities.Contains(capability, StringComparer.Ordinal))
             throw new InvalidOperationException($"Decision capability '{capability}' is unavailable.");
     }
-    public static DecisionUsage Usage { get; private set; } = new(0, 0, 0, 0, 0, 0);
+    private static DecisionUsage usage = new(0, 0, 0, 0, 0, 0);
+    public static DecisionUsage Usage => Volatile.Read(ref usage);
 
     public static async Task<DecisionAnswer[]> Batch(DecisionQuestion[] questions, string state = "")
     {
         Require("batch");
         var reply = await Bridge.Call("decisions", new { state, questions });
-        Usage = reply.GetProperty("usage").Deserialize<DecisionUsage>()!;
+        var measured = reply.GetProperty("usage").Deserialize<DecisionUsage>()!;
+        while (true)
+        {
+            var previous = Usage;
+            // Concurrent replies can arrive out of order. Keep the newest monotone snapshot.
+            if (measured.Requests < previous.Requests || measured.Questions < previous.Questions ||
+                measured.Tokens < previous.Tokens || measured.Hits < previous.Hits ||
+                measured.Requests == previous.Requests && measured.UnknownUsage > previous.UnknownUsage) break;
+            if (ReferenceEquals(Interlocked.CompareExchange(ref usage, measured, previous), previous)) break;
+        }
         return reply.GetProperty("answers").Deserialize<DecisionAnswer[]>()!;
     }
     public static async Task<string?> Choose(string prompt, string[] options)

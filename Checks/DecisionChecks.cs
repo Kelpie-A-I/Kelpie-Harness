@@ -197,6 +197,46 @@ internal static class DecisionChecks
                 "An explicit context policy does not retry by truncating protected recent evidence");
         }
 
+        var routeLedger = new DecisionLedger();
+        var adaptiveEngine = new DecisionEngine(advisor, new(), routeLedger, _ => Task.CompletedTask);
+        adaptiveEngine.ObserveRouting("named_read", false, 6000);
+        adaptiveEngine.ObserveRouting("tool_selection", false, 100);
+        check(!adaptiveEngine.WorthRouting("named_read", null, 0, 100, 20) &&
+            adaptiveEngine.WorthRouting("tool_selection", null, 0, 100, 20) &&
+            adaptiveEngine.Usage.RoutingHistory is { Count: 2 },
+            "Adaptive routing history separates observations per operation category");
+
+        var versions = new DecisionEngine(advisor, new(), new(), _ => Task.CompletedTask);
+        foreach (var version in new[] { "v1", "v1", "v2", null, null })
+            await versions.Query("", [batch[0]], ct, reusable: true, cacheScope: version);
+        check(versions.Usage is { Requests: 4, Hits: 1 },
+            "Changed permission/resource epochs invalidate reuse and unknown epochs disable caching");
+
+        string fixtureRoot = Path.Combine(Path.GetTempPath(), "kelpie-router-" + Guid.NewGuid().ToString("N"));
+        if (OperatingSystem.IsMacOS() && fixtureRoot.StartsWith("/var/", StringComparison.Ordinal))
+            fixtureRoot = "/private" + fixtureRoot;
+        Directory.CreateDirectory(fixtureRoot);
+        try
+        {
+            var scope = new Workspace(new Dictionary<string, ReadGrant>(), sandbox: new Sandbox(root: fixtureRoot));
+            var candidates = Session.DiscoveredReads(scope, [
+                new Result("find", true, "./source/session.cs\n/elsewhere/rejected.cs\n../parent/rejected.cs", "find"),
+                new Result("unverified", false, "./other/unverified.cs", "find")
+            ]).ToArray();
+            check(candidates.Contains(("read", """{"path":"source/session.cs"}""")) &&
+                candidates.Contains(("ls", """{"path":"source"}""")) && candidates.Length == 2,
+                "Known directory choices derive only from prior authorized discovery");
+        }
+        finally { Directory.Delete(fixtureRoot, true); }
+
+        var localAdvisor = new Advisor("read note");
+        var local = new Session(new("test", new Dictionary<string, ModelProfile> { ["test"] = new(new Recorder(), true) }),
+            new Workspace(new Dictionary<string, ReadGrant> { ["note"] = new(_ => Task.FromResult("fixture"), false) }),
+            localAdvisor);
+        await local.SendAsync("Read note.").ToArrayAsync(ct);
+        check(localAdvisor.Count == 0 && local.History.OfType<Result>().Single().Text == "fixture",
+            "An exact known grant uses deterministic authorization and avoids a provider decision");
+
         var approvals = 0;
         var executions = 0;
         var guarded = new Workspace(new Dictionary<string, ReadGrant>

@@ -43,12 +43,13 @@ internal sealed class CodeMode
     public async Task<Result> Run(ReadCall call, Dictionary<string, string> catalog,
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
         CancellationToken token, DecisionEngine? engine = null,
-        Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision = null)
+        Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision = null,
+        Func<string?>? cacheVersion = null)
     {
         await gate.WaitAsync(token);
         try
         {
-            return await Execute(call, catalog, models, invoke, token, engine, authorizeDecision);
+            return await Execute(call, catalog, models, invoke, token, engine, authorizeDecision, cacheVersion);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
@@ -64,7 +65,7 @@ internal sealed class CodeMode
     private async Task<Result> Execute(ReadCall call, Dictionary<string, string> catalog,
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
         CancellationToken token, DecisionEngine? engine,
-        Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision)
+        Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision, Func<string?>? cacheVersion)
     {
         bool windows = OperatingSystem.IsWindows() && !WslRunner.Enabled;
         if (!windows) ExecutionRunner.RequireProcessIsolation();
@@ -159,7 +160,8 @@ internal sealed class CodeMode
                         else
                         {
                             ct.ThrowIfCancellationRequested();
-                            var answers = await engine.Query(state, questions, ct, quota, true);
+                            var answers = await engine.Query(state, questions, ct, quota, true,
+                                cacheVersion == null ? "" : cacheVersion());
                             value = new { answers, usage = quota.Meter.Usage };
                             ok = true;
                         }

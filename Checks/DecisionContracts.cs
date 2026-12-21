@@ -91,6 +91,17 @@ internal sealed class DecisionContracts : HttpMessageHandler
             !ledger.Reserve(policy, 1, .02m), "Unbounded and excessive monetary reservations fail closed");
         ledger.Finish(100, 0, .01m, .09m);
         check(ledger.Reserve(policy, 1, .09m), "Unused monetary reservations are released");
+        ledger.Finish(1, 0, .12m, .09m);
+        check(!ledger.Reserve(policy, 1, .001m),
+            "A provider report above its guaranteed cost bound closes further reservations");
+
+        var ceiling = new DecisionPolicy(Context: new("hybrid", AllowGenerativeSummary: false, PreferLocal: true));
+        check(ceiling.Restrict(new(Context: new("local"))).Context is { Strategy: "local" } &&
+            ceiling.Restrict(new(Context: new("hybrid", AllowGenerativeSummary: true, PreferLocal: false))).Context is
+                { Strategy: "hybrid", AllowGenerativeSummary: false, PreferLocal: true } &&
+            ceiling.Restrict(new(Context: new("generative", AllowGenerativeSummary: true))).Context is { Strategy: "local" },
+            "Session context overrides may remove capabilities but cannot relax the host policy");
+
         var merged = new DecisionPolicy("off", false, CodeMode: new(AllowScriptDecisions:false, MaxRequests: 1))
             .Restrict(new DecisionPolicy());
         check(!merged.AllowDirectReads && merged.Routing == "off" &&

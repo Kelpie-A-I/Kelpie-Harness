@@ -132,6 +132,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     {
         token.ThrowIfCancellationRequested();
         await EmitAsync(new("tool_execution_start", Call: call));
+        bool affectsDecisions = workspace.MayMutate(call) || call.Name is "todo" or "subagent" or "subagent_start";
+        if (affectsDecisions) options.Engine?.Invalidate();
         Result result;
         try
         {
@@ -173,8 +175,11 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         {
             result = new(call.Id, false, "Tool failed: " + ex.GetType().Name);
         }
-        if (result.Success && (Sandbox.Changes(call.Name) || call.Name is "todo" or "subagent" ||
-            call.Name.StartsWith("mcp__", StringComparison.Ordinal))) options.Engine?.Invalidate();
+        finally
+        {
+            // A tool may change external state before returning an error or cancellation.
+            if (affectsDecisions) options.Engine?.Invalidate();
+        }
         result = result with { Id = call.Id, Tool = call.Name };
         await EmitAsync(new("tool_execution_end", Message: result, Call: call));
         return result;

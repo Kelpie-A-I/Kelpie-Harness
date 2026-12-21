@@ -7,21 +7,43 @@ namespace Kelpie;
 internal sealed class DecisionLedger : IDecisionMeter
 {
     private int requests, questions, hits, unknown;
-    private double latency;
-    internal void Observe(double ms) { lock (Sync) latency = latency == 0 ? ms : latency * .75 + ms * .25; }
-    internal double Latency { get { lock (Sync) return latency; } }
+    private readonly Dictionary<string, DecisionRouteHistory> routing = new(StringComparer.Ordinal);
+    internal DecisionRouteHistory History(string category)
+    {
+        lock (Sync) return routing.GetValueOrDefault(category) ?? new();
+    }
+    internal void Observe(string category, bool direct, double ms)
+    {
+        lock (Sync)
+        {
+            var old = routing.GetValueOrDefault(category) ?? new();
+            routing[category] = new(old.Attempts + 1, old.DirectProposals + (direct ? 1 : 0),
+                old.Attempts == 0 ? ms : old.LatencyMs * .75 + ms * .25);
+        }
+    }
     private long tokens;
     private decimal? cost = 0;
     private decimal committed;
+    private bool reservationExceeded;
     internal readonly object Sync = new();
-    public DecisionUsage Usage { get { lock (Sync) return new(requests, questions, tokens, unknown, hits, unknown == 0 ? cost : null); } }
+    public DecisionUsage Usage
+    {
+        get
+        {
+            lock (Sync)
+                return new(requests, questions, tokens, unknown, hits, unknown == 0 ? cost : null)
+                {
+                    RoutingHistory = routing.Count == 0 ? null : new Dictionary<string, DecisionRouteHistory>(routing)
+                };
+        }
+    }
     internal void Hit() { lock (Sync) hits++; }
     internal bool Reserve(DecisionPolicy policy, int count, decimal? bound)
     {
         lock (Sync)
         {
             // Token estimates are not upper bounds on provider billing.
-            if (requests >= policy.MaxRequests) return false;
+            if (requests >= policy.MaxRequests || reservationExceeded) return false;
             if (policy.MaxCostUsd is decimal cap)
             {
                 if (bound is not decimal upper || upper < 0 || upper > cap - committed) return false;
@@ -37,8 +59,11 @@ internal sealed class DecisionLedger : IDecisionMeter
     {
         lock (Sync)
         {
-            if (bound is decimal upper && usd is decimal billed && billed >= 0 && billed <= upper)
-                committed -= upper - billed;
+            if (bound is decimal upper && usd is decimal billed && billed >= 0)
+            {
+                if (billed > upper) reservationExceeded = true;
+                else committed -= upper - billed;
+            }
             if (input is >= 0 and <= int.MaxValue && output is null or (>= 0 and <= int.MaxValue))
             {
                 unknown--;
@@ -64,13 +89,24 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
         .. (Capabilities.Supports(DecisionOperation.Binary) ? new[] { "evaluate", "selectMany", "rank" } : []),
         "batch"
     ];
-    internal bool WorthRouting(CacheRates? rates, double hits, int inputSize, int decisionChars)
+    internal void ObserveRouting(string category, bool direct, double ms) => ledger.Observe(category, direct, ms);
+
+    internal bool WorthRouting(string category, CacheRates? rates, double hits, int inputSize, int decisionChars)
     {
-        if (ledger.Latency > 5000) return false;
-        if (provider.InputPricePerMillion is not decimal price || rates == null) return true;
-        var fraction = (decimal)Math.Clamp(hits, 0, 1);
-        var marginal = rates.Input * (1 - fraction) + (rates.Read ?? rates.Input) * fraction;
-        return price * (decisionChars / 4m + 80) < inputSize * marginal;
+        var observed = ledger.History(category);
+        if (observed.LatencyMs > 5000) return false;
+        if (provider.InputPricePerMillion is not decimal price || rates == null || category == "tool_selection") return true;
+        if (price < 0 || rates.Input < 0 || rates.Read < 0) return true;
+        var fraction = (decimal)Math.Clamp(double.IsFinite(hits) ? hits : 0, 0, 1);
+        // A prior avoids treating a single sample as a certainty. These are routing
+        // proposals, not proven savings: report actual savings with controlled trials.
+        var chance = (observed.DirectProposals + (category == "named_read" ? 2m : 1m)) / (observed.Attempts + 3m);
+        try
+        {
+            var marginal = rates.Input * (1 - fraction) + (rates.Read ?? rates.Input) * fraction;
+            return price * (decisionChars / 4m + 80) < inputSize * marginal * chance;
+        }
+        catch (OverflowException) { return false; }
     }
     internal bool ScriptEnabled => Capabilities.Operations != DecisionOperation.None && policy.MaxRequests > 0 &&
         policy.Scripts is { Enabled: true, AllowScriptDecisions: true, MaxRequests: > 0, MaxQuestions: > 0 } &&
@@ -100,7 +136,7 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
     }
 
     internal async Task<DecisionAnswer[]> Query(string state, DecisionQuestion[] questions,
-        CancellationToken token, ScriptQuota? quota = null, bool reusable = false)
+        CancellationToken token, ScriptQuota? quota = null, bool reusable = false, string? cacheScope = "")
     {
         token.ThrowIfCancellationRequested();
         ValidateBatch(state, questions);
@@ -129,9 +165,9 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
                 await Event("decision_fallback", fallback);
                 continue;
             }
-            string key = reusable && policy.Cache?.Enabled != false
+            string key = reusable && cacheScope is { Length: <= 1024 } && policy.Cache?.Enabled != false
                 ? Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-                    System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { provider.DecisionModelId, generation, state, group.Key })))) : "";
+                    System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { provider.DecisionModelId, generation, cacheScope, policy, state, group.Key })))) : "";
             if (key.Length > 0 && cache.TryGetValue(key, out var hit))
             {
                 ledger.Hit();
@@ -206,7 +242,6 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
             }
             finally
             {
-                ledger.Observe(timer.Elapsed.TotalMilliseconds);
                 ledger.Finish(response?.InputTokens, response?.OutputTokens, response?.CostUsd, bound);
                 quota?.Meter.Finish(response?.InputTokens, response?.OutputTokens, response?.CostUsd, null);
             }

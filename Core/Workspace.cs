@@ -13,9 +13,11 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     public TodoBoard Todos { get; } = new();
     private readonly ScriptModel[] scriptModels = models?.ToArray() ?? [];
     public Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? AuthorizeScriptDecision { get; init; }
+    // Hosts with mutable external resources can supply a permission/resource epoch. Null disables reuse.
+    public Func<string?>? DecisionCacheVersion { get; init; }
     internal Workspace ForSubagent(Sandbox? tree = null) => new(tree == null ? resources :
         resources.Where(x => !x.Value.Mutates).ToDictionary(), mode, ask, recommend, clarify, tree ?? Isolation, scriptModels)
-        { AuthorizeScriptDecision = AuthorizeScriptDecision };
+        { AuthorizeScriptDecision = AuthorizeScriptDecision, DecisionCacheVersion = DecisionCacheVersion };
     public void Reset() { Scripts.Clear(); Todos.Clear(); }
 
     public Dictionary<string, string> Tools(bool readOnly)
@@ -65,6 +67,12 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     private readonly FrozenDictionary<string, ReadGrant> resources =
         grants.ToFrozenDictionary(StringComparer.Ordinal);
 
+    internal bool MayMutate(ReadCall call) =>
+        Sandbox.Changes(call.Name) ||
+        call.Name == "read" && resources.TryGetValue(call.Resource, out var grant) && grant.Mutates ||
+        call.Name.StartsWith("mcp__", StringComparison.Ordinal) &&
+        resources.Any(x => Alias(x.Key) == call.Name && x.Value.Mutates);
+
     internal bool CanRunInParallel(ReadCall call) =>
         call.Name is "ls" or "grep" or "find" or "tool_search" ||
         call.Name == "read" && (!resources.TryGetValue(call.Resource, out var grant) ||
@@ -93,7 +101,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             return await Scripts.Run(call, tools, readOnly ? [] : scriptModels,
                 nestedDispatch ?? ((nested, ct) => ExecuteAsync(nested, ct, readOnly, advisor, report)), token,
                 !readOnly && decisions is DecisionEngine { ScriptEnabled: true } e ? e : null,
-                AuthorizeScriptDecision);
+                AuthorizeScriptDecision, DecisionCacheVersion);
         }
         try
         {

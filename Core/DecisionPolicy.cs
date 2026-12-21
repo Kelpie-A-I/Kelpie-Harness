@@ -26,7 +26,11 @@ public sealed record DecisionCapabilities(
 }
 public sealed record ScriptDecisionRequest(string Provider, string State, IReadOnlyList<DecisionQuestion> Questions);
 public sealed record DecisionBatch(DecisionAnswer[] Answers, long? InputTokens = null, long? OutputTokens = null, decimal? CostUsd = null);
-public sealed record DecisionUsage(int Requests, int Questions, long Tokens, int UnknownUsage, int Hits, decimal? CostUsd);
+public sealed record DecisionRouteHistory(int Attempts = 0, int DirectProposals = 0, double LatencyMs = 0);
+public sealed record DecisionUsage(int Requests, int Questions, long Tokens, int UnknownUsage, int Hits, decimal? CostUsd)
+{
+    public IReadOnlyDictionary<string, DecisionRouteHistory>? RoutingHistory { get; init; }
+}
 
 // Only trusted providers with a guaranteed upper bound can spend against a hard cap.
 public interface IBoundedDecisionCost { decimal MaximumRequestUsd { get; } }
@@ -83,9 +87,25 @@ public sealed record DecisionPolicy(string Routing = "adaptive", bool AllowDirec
                 Math.Min(Scripts.MaxConcurrency, scripts.MaxConcurrency)),
             Cache = new(Cache?.Enabled != false && requested.Cache?.Enabled != false),
             Batch = new(Batch?.Enabled != false && requested.Batch?.Enabled != false, Math.Min(BatchSize, requested.BatchSize)),
-            Context = Context ?? requested.Context
+            Context = RestrictContext(Context, requested.Context)
         };
     }
+    private static DecisionContext? RestrictContext(DecisionContext? ceiling, DecisionContext? requested)
+    {
+        if (ceiling == null || requested == null) return ceiling ?? requested;
+        if (ceiling.Strategy == "local" || requested.Strategy == "local") return new("local");
+        if (ceiling.Strategy == "generative")
+            return requested.Strategy == "generative" ? ceiling : new("local");
+        if (requested.Strategy == "generative") return new("local");
+        if (ceiling.Strategy == "decision")
+            return requested.Strategy == "decision" ? ceiling : requested with { AllowGenerativeSummary = false };
+
+        // A hybrid ceiling cannot be relaxed into unconditional decision or generative inference.
+        return new("hybrid",
+            requested.Strategy == "hybrid" && ceiling.AllowGenerativeSummary && requested.AllowGenerativeSummary,
+            ceiling.PreferLocal || requested.PreferLocal);
+    }
+
     internal ScriptDecisions Scripts => CodeMode ?? new();
     internal int BatchSize => Batch?.Enabled == false ? 1 : Batch?.MaxQuestionsPerRequest ?? 16;
     public bool ShouldRoute(int candidates, int remainingCalls, bool repeated) =>
