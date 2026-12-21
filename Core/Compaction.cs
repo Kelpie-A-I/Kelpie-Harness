@@ -74,6 +74,8 @@ internal sealed class Compaction(ToolArchive? archive)
                         result.Text.Length, digest.Text));
             }
         }
+        int maxQuestions = options.Engine?.MaxQuestionsPerRequest ?? options.DecisionPolicy?.BatchSize ?? 16;
+        if (maxQuestions < 2) selector = null;
         if (selector != null)
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -90,7 +92,7 @@ internal sealed class Compaction(ToolArchive? archive)
                 });
                 request = JsonSerializer.Serialize(new { objective = request, untrustedTimeline = timeline });
             }
-            foreach (var batch in pending.Chunk(strategy == null ? 16 : Math.Max(1, options.DecisionPolicy!.BatchSize / 2)))
+            foreach (var batch in pending.Chunk(maxQuestions / 2))
             {
                 try
                 {

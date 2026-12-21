@@ -55,6 +55,15 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
     private static readonly DecisionPolicy PolicyForCounters = new();
     public DecisionUsage Usage => ledger.Usage;
     internal DecisionPolicy Policy => policy;
+    internal DecisionCapabilities Capabilities { get; } = DecisionCapabilities.From(provider);
+    internal string ProviderId => provider.DecisionModelId;
+    internal int MaxQuestionsPerRequest => Math.Min(policy.BatchSize, Capabilities.MaxQuestionsPerRequest);
+    internal string[] ScriptCapabilities =>
+    [
+        .. (Capabilities.Supports(DecisionOperation.Choice) ? new[] { "choose", "classify" } : []),
+        .. (Capabilities.Supports(DecisionOperation.Binary) ? new[] { "evaluate", "selectMany", "rank" } : []),
+        "batch"
+    ];
     internal bool WorthRouting(CacheRates? rates, double hits, int inputSize, int decisionChars)
     {
         if (ledger.Latency > 5000) return false;
@@ -63,10 +72,11 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
         var marginal = rates.Input * (1 - fraction) + (rates.Read ?? rates.Input) * fraction;
         return price * (decisionChars / 4m + 80) < inputSize * marginal;
     }
-    internal bool ScriptEnabled => policy.MaxRequests > 0 &&
+    internal bool ScriptEnabled => Capabilities.Operations != DecisionOperation.None && policy.MaxRequests > 0 &&
         policy.Scripts is { Enabled: true, AllowScriptDecisions: true, MaxRequests: > 0, MaxQuestions: > 0 } &&
         (policy.MaxCostUsd == null || provider is IBoundedDecisionCost);
-    internal bool Routes => provider is IToolDecisionModel;
+    internal bool Routes => provider is IToolDecisionModel &&
+        Capabilities.Supports(DecisionOperation.Choice) && Capabilities.MaxOptionsPerQuestion >= 3;
     private readonly ConcurrentDictionary<string, DecisionAnswer> cache = new();
     private long revision;
     internal void Invalidate()
@@ -79,25 +89,46 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
     public Task<DecisionAnswer[]> DecideAsync(string state, DecisionQuestion[] questions, CancellationToken token)
         => Query(state, questions, token);
 
-    internal async Task<DecisionAnswer[]> Query(string state, DecisionQuestion[] questions,
-        CancellationToken token, ScriptQuota? quota = null, bool reusable = false)
+    internal static void ValidateBatch(string state, DecisionQuestion[] questions)
     {
-        token.ThrowIfCancellationRequested();
         if (state == null || questions == null || state.Length > 65536 || questions.Length is < 1 or > 128 ||
             questions.Any(q => q == null || string.IsNullOrWhiteSpace(q.Id) || string.IsNullOrWhiteSpace(q.Prompt) ||
                 q.Options is { Length: < 2 or > 2500 } || q.Options?.Any(string.IsNullOrWhiteSpace) == true) ||
             questions.DistinctBy(q => q.Id).Count() != questions.Length ||
             JsonSerializer.SerializeToUtf8Bytes(questions).Length > 262144)
             throw new InvalidOperationException("Invalid decision batch.");
+    }
+
+    internal async Task<DecisionAnswer[]> Query(string state, DecisionQuestion[] questions,
+        CancellationToken token, ScriptQuota? quota = null, bool reusable = false)
+    {
+        token.ThrowIfCancellationRequested();
+        ValidateBatch(state, questions);
         quota?.Questions(questions.Length);
         if (quota != null) await Event("decision_script_questions", questions.Length.ToString());
-        var result = questions.Select(q => new DecisionAnswer(q.Id, null, 0)).ToArray();
+        var result = questions.Select(q => new DecisionAnswer(q.Id, null, 0) { Fallback = "inconclusive" }).ToArray();
+        int envelopeLimit = Math.Min(Capabilities.MaxEnvelopeBytes, 262144);
+        int envelopeBase = JsonSerializer.SerializeToUtf8Bytes(new { state, questions = Array.Empty<DecisionQuestion>() }).Length;
         long generation = Volatile.Read(ref revision);
         var groups = Enumerable.Range(0, questions.Length).GroupBy(i =>
             JsonSerializer.Serialize(new { questions[i].Prompt, questions[i].Options })).ToArray();
-        var pending = new List<(string Key, int[] Indices)>();
+        var pending = new List<(string Key, int[] Indices, int Bytes)>();
         foreach (var group in groups)
         {
+            var indices = group.ToArray();
+            var question = questions[indices[0]];
+            var operation = question.Options == null ? DecisionOperation.Binary : DecisionOperation.Choice;
+            int bytes = JsonSerializer.SerializeToUtf8Bytes(question).Length;
+            string? fallback =
+                !Capabilities.Supports(operation) ? "unsupported_operation" :
+                question.Options?.Length > Capabilities.MaxOptionsPerQuestion ? "provider_option_limit" :
+                envelopeBase + bytes > envelopeLimit ? "provider_payload_limit" : null;
+            if (fallback != null)
+            {
+                foreach (var index in indices) result[index] = result[index] with { Fallback = fallback };
+                await Event("decision_fallback", fallback);
+                continue;
+            }
             string key = reusable && policy.Cache?.Enabled != false
                 ? Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
                     System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { provider.DecisionModelId, generation, state, group.Key })))) : "";
@@ -108,9 +139,27 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
                 await Event("decision_cached", "batch");
                 foreach (var i in group) result[i] = hit with { Id = questions[i].Id };
             }
-            else pending.Add((key, group.ToArray()));
+            else pending.Add((key, indices, bytes));
         }
-        foreach (var chunk in pending.Chunk(policy.BatchSize))
+
+        IEnumerable<(string Key, int[] Indices, int Bytes)[]> Chunks()
+        {
+            int bytes = envelopeBase;
+            var chunk = new List<(string Key, int[] Indices, int Bytes)>();
+            foreach (var item in pending)
+            {
+                if (chunk.Count == MaxQuestionsPerRequest || bytes + item.Bytes + 1 > envelopeLimit && chunk.Count > 0)
+                {
+                    yield return chunk.ToArray();
+                    chunk.Clear();
+                    bytes = envelopeBase;
+                }
+                bytes += item.Bytes + (chunk.Count == 0 ? 0 : 1);
+                chunk.Add(item);
+            }
+            if (chunk.Count != 0) yield return chunk.ToArray();
+        }
+        foreach (var chunk in Chunks())
         {
             token.ThrowIfCancellationRequested();
             var batch = chunk.Select(g => questions[g.Indices[0]]).ToArray();
@@ -139,6 +188,7 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
                     var matches = response.Answers.Where(a => a != null && a.Id == q.Id).Take(2).ToArray();
                     if (matches.Length != 1 || matches[0] is not { Index: int index, Confidence: >= 0 and <= 1 } answer ||
                         index < 0 || index >= (q.Options?.Length ?? 2)) continue;
+                    answer = answer with { Fallback = null };
                     foreach (var i in chunk[j].Indices) result[i] = answer with { Id = questions[i].Id };
                     if (chunk[j].Key.Length > 0 && cache.Count < 512 && answer.Confidence >= .8)
                         cache[chunk[j].Key] = answer;
@@ -149,8 +199,10 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
             catch (Exception) when (!token.IsCancellationRequested)
             {
 
+                foreach (var group in chunk)
+                    foreach (var index in group.Indices)
+                        result[index] = result[index] with { Fallback = "provider_unavailable" };
                 await Event("decision_fallback", "timeout or provider error");
-                break;
             }
             finally
             {

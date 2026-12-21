@@ -42,12 +42,13 @@ internal sealed class CodeMode
 
     public async Task<Result> Run(ReadCall call, Dictionary<string, string> catalog,
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
-        CancellationToken token, DecisionEngine? engine = null)
+        CancellationToken token, DecisionEngine? engine = null,
+        Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision = null)
     {
         await gate.WaitAsync(token);
         try
         {
-            return await Execute(call, catalog, models, invoke, token, engine);
+            return await Execute(call, catalog, models, invoke, token, engine, authorizeDecision);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
@@ -62,7 +63,8 @@ internal sealed class CodeMode
 
     private async Task<Result> Execute(ReadCall call, Dictionary<string, string> catalog,
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
-        CancellationToken token, DecisionEngine? engine)
+        CancellationToken token, DecisionEngine? engine,
+        Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision)
     {
         bool windows = OperatingSystem.IsWindows() && !WslRunner.Enabled;
         if (!windows) ExecutionRunner.RequireProcessIsolation();
@@ -147,9 +149,20 @@ internal sealed class CodeMode
                     await modelSlots.WaitAsync(ct);
                     try
                     {
-                        var answers = await engine.Query(state, questions, ct, quota, true);
-                        value = new { answers, usage = quota.Meter.Usage };
-                        ok = true;
+                        DecisionEngine.ValidateBatch(state, questions);
+                        if (authorizeDecision != null &&
+                            !await authorizeDecision(new(engine.ProviderId, state, Array.AsReadOnly(questions)), ct).AsTask().WaitAsync(ct))
+                        {
+                            await engine.Event("decision_skipped", "script data not authorized");
+                            value = "Decision data is not authorized by the host.";
+                        }
+                        else
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            var answers = await engine.Query(state, questions, ct, quota, true);
+                            value = new { answers, usage = quota.Meter.Usage };
+                            ok = true;
+                        }
                     }
                     finally { modelSlots.Release(); }
                 }
@@ -189,7 +202,7 @@ internal sealed class CodeMode
         {
             var input = new
             {
-                source, store, decisions = engine != null,
+                source, store, decisions = engine != null, decisionCapabilities = engine?.ScriptCapabilities ?? [],
                 catalog = catalog.Select(x => new { name = x.Key, description = x.Value }),
                 models = models.Select(x => new { type = x.Type, provider = x.Provider, id = x.Id, name = x.Id })
             };

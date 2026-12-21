@@ -4,7 +4,11 @@ using System.Text.Json;
 namespace Kelpie.Providers;
 
 public sealed class Snap(HttpClient client, string apiKey, double threshold = 0.8)
-    : SystemOne(client, apiKey, threshold, SubQ.SnapModel, "https://api.subq.ai/v1/systemone");
+    : SystemOne(client, apiKey, threshold, SubQ.SnapModel, "https://api.subq.ai/v1/systemone")
+{
+    // Snap 1.3 server limits are larger than the Harness's 16-question physical cap.
+    public override DecisionCapabilities Capabilities { get; } = new(MaxQuestionsPerRequest: 256);
+}
 
 public sealed class Jev(HttpClient client, string apiKey, double threshold = 0.8)
     : SystemOne(client, apiKey, threshold, "jev-latest", "https://api.typesafe.ai/v1/systemone");
@@ -74,6 +78,7 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolD
     }
 
     public string DecisionModelId => model;
+    public virtual DecisionCapabilities Capabilities { get; } = new();
     public decimal? InputPricePerMillion { get; init; }
     public decimal? OutputPricePerMillion { get; init; }
     private decimal? Estimate(long? input, long? output) => input.HasValue && InputPricePerMillion >= 0 &&
@@ -82,7 +87,9 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolD
 
     public async Task<DecisionBatch> BatchAsync(string state, IReadOnlyList<DecisionQuestion> questions, CancellationToken token)
     {
-        if (questions.Count is < 1 or > 16) throw new ArgumentOutOfRangeException(nameof(questions));
+        if (questions.Count < 1 || questions.Count > Capabilities.MaxQuestionsPerRequest ||
+            questions.Any(q => q.Options is { } choices && choices.Length > Capabilities.MaxOptionsPerQuestion))
+            throw new ArgumentOutOfRangeException(nameof(questions));
         var body = new Dictionary<string, object>();
         for (int i = 0; i < questions.Count; i++)
         {

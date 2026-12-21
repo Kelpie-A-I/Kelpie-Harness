@@ -2,7 +2,29 @@ namespace Kelpie;
 
 public enum RoutingMode { Direct, Forced, Hint, None, Passthrough }
 public sealed record DecisionQuestion(string Id, string Prompt, string[]? Options = null);
-public sealed record DecisionAnswer(string Id, int? Index, double Confidence);
+public sealed record DecisionAnswer(string Id, int? Index, double Confidence)
+{
+    public string? Fallback { get; init; }
+}
+[Flags]
+public enum DecisionOperation { None = 0, Binary = 1, Choice = 2 }
+
+public sealed record DecisionCapabilities(
+    DecisionOperation Operations = DecisionOperation.Binary | DecisionOperation.Choice,
+    int MaxQuestionsPerRequest = 16, int MaxOptionsPerQuestion = 2500, int MaxEnvelopeBytes = 262144)
+{
+    internal static DecisionCapabilities From(IBatchDecisionModel provider)
+    {
+        var value = provider.Capabilities;
+        if (value is null || (value.Operations & ~(DecisionOperation.Binary | DecisionOperation.Choice)) != 0 ||
+            value.MaxQuestionsPerRequest < 1 || value.MaxOptionsPerQuestion < 2 || value.MaxEnvelopeBytes < 64)
+            return new(DecisionOperation.None);
+        return value;
+    }
+
+    public bool Supports(DecisionOperation operation) => (Operations & operation) == operation;
+}
+public sealed record ScriptDecisionRequest(string Provider, string State, IReadOnlyList<DecisionQuestion> Questions);
 public sealed record DecisionBatch(DecisionAnswer[] Answers, long? InputTokens = null, long? OutputTokens = null, decimal? CostUsd = null);
 public sealed record DecisionUsage(int Requests, int Questions, long Tokens, int UnknownUsage, int Hits, decimal? CostUsd);
 
@@ -11,6 +33,7 @@ public interface IBoundedDecisionCost { decimal MaximumRequestUsd { get; } }
 public interface IBatchDecisionModel : IDecisionModel
 {
     string DecisionModelId { get; }
+    DecisionCapabilities Capabilities => new();
     decimal? InputPricePerMillion => null;
     Task<DecisionBatch> BatchAsync(string state, IReadOnlyList<DecisionQuestion> questions, CancellationToken token);
 }

@@ -12,8 +12,10 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     public Sandbox Isolation { get; } = sandbox ?? new();
     public TodoBoard Todos { get; } = new();
     private readonly ScriptModel[] scriptModels = models?.ToArray() ?? [];
+    public Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? AuthorizeScriptDecision { get; init; }
     internal Workspace ForSubagent(Sandbox? tree = null) => new(tree == null ? resources :
-        resources.Where(x => !x.Value.Mutates).ToDictionary(), mode, ask, recommend, clarify, tree ?? Isolation, scriptModels);
+        resources.Where(x => !x.Value.Mutates).ToDictionary(), mode, ask, recommend, clarify, tree ?? Isolation, scriptModels)
+        { AuthorizeScriptDecision = AuthorizeScriptDecision };
     public void Reset() { Scripts.Clear(); Todos.Clear(); }
 
     public Dictionary<string, string> Tools(bool readOnly)
@@ -90,7 +92,8 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             foreach (var pair in extraTools ?? new Dictionary<string, string>()) tools.TryAdd(pair.Key, pair.Value);
             return await Scripts.Run(call, tools, readOnly ? [] : scriptModels,
                 nestedDispatch ?? ((nested, ct) => ExecuteAsync(nested, ct, readOnly, advisor, report)), token,
-                !readOnly && decisions is DecisionEngine { ScriptEnabled: true } e ? e : null);
+                !readOnly && decisions is DecisionEngine { ScriptEnabled: true } e ? e : null,
+                AuthorizeScriptDecision);
         }
         try
         {
