@@ -8,6 +8,11 @@ internal static class CodeComparison
     public static async Task<int> Run()
     {
         if (SubQ.SavantKey is not string savant || SubQ.SnapKey is not string snap) return 2;
+        if (!ExecutionRunner.CanIsolateCodeMode())
+        {
+            Console.Error.WriteLine("Code Mode isolation unavailable on this host.");
+            return 2;
+        }
         using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(12));
         var budget = new Live.Limited(175);
         using var http = new HttpClient(budget);

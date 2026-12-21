@@ -70,7 +70,8 @@ public sealed record DecisionBatchPolicy(bool Enabled = true, int MaxQuestionsPe
 public sealed record DecisionPolicy(string Routing = "adaptive", bool AllowDirectReads = true,
     double DirectConfidence = .95, double RoutingConfidence = .8, int MaxConsecutiveDirectCalls = 1,
     ScriptDecisions? CodeMode = null, DecisionContext? Context = null, DecisionCache? Cache = null,
-    DecisionBatchPolicy? Batch = null, int MaxRequests = 128, decimal? MaxCostUsd = null) : IDecisionPolicy
+    DecisionBatchPolicy? Batch = null, int MaxRequests = 128, decimal? MaxCostUsd = null,
+    bool RouteReasoning = true) : IDecisionPolicy
 {
     internal DecisionPolicy Restrict(DecisionPolicy? requested)
     {
@@ -95,7 +96,8 @@ public sealed record DecisionPolicy(string Routing = "adaptive", bool AllowDirec
             Cache = new(Cache?.Enabled != false && requested.Cache?.Enabled != false),
             Batch = new(Batch?.Enabled != false && requested.Batch?.Enabled != false, Math.Min(BatchSize, requested.BatchSize),
                 Batch?.CoalesceReadOnlySubagents == true && requested.Batch?.CoalesceReadOnlySubagents != false),
-            Context = RestrictContext(Context, requested.Context)
+            Context = RestrictContext(Context, requested.Context),
+            RouteReasoning = RouteReasoning && requested.RouteReasoning
         };
     }
     private static DecisionContext? RestrictContext(DecisionContext? ceiling, DecisionContext? requested)

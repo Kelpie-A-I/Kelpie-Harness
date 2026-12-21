@@ -70,6 +70,7 @@ public sealed partial class Session
                     choices.Count < Math.Min(256, Math.Max(2, maxChoices - catalog.Count)))
                     choices.Add(($"{name} {resource}", name, resource));
             }
+            bool hasDirectTarget = false;
             if (policy.AllowDirectReads && policy.MaxConsecutiveDirectCalls > 0 && canReplay)
             {
                 // Resolve an unambiguous request for one known grant without paying an advisor.
@@ -81,13 +82,17 @@ public sealed partial class Session
                         catalog.ContainsKey("read") && !tried.Contains(("read", key)))
                         return await Propose(Direct("read", key));
                 }
+                int before = choices.Count;
                 foreach (var key in workspace.Catalog(true).Order(StringComparer.Ordinal))
                     Add("read", key);
+                int afterGrants = choices.Count;
                 Add("subagent_status", "{}");
                 Add("todo", """{"action":"list"}""");
                 Add("ls", """{"path":"."}""");
+                int beforeTargets = choices.Count;
                 foreach (var key in skills.Keys.Order(StringComparer.Ordinal)) Add("skill", key);
                 foreach (var (tool, resource) in DiscoveredReads(workspace, history)) Add(tool, resource);
+                hasDirectTarget = afterGrants > before || choices.Count > beforeTargets;
             }
             foreach (var name in catalog.Keys.Order(StringComparer.Ordinal).Take(maxChoices - choices.Count))
                 choices.Add(("Let the model fill arguments for " + name, name, null));
@@ -103,6 +108,13 @@ public sealed partial class Session
                 x.c.Resource is { Length: > 1 } key && !key.StartsWith('{') &&
                 words.Contains(key)).Take(2).ToArray();
             bool exact = named.Length == 1 && engine.Capabilities.Supports(DecisionOperation.Binary);
+            if (policy.Routing == "adaptive" && !exact && !hasDirectTarget && workspace.Isolation.Root != null &&
+                new[] { "find", "grep", "edit", "write" }.Any(name => catalog.ContainsKey(name) &&
+                    words.Contains(name, StringComparer.OrdinalIgnoreCase)))
+            {
+                await engine.Event("decision_skipped", "free-form filesystem task does not benefit from constrained_read");
+                return pass;
+            }
             string category = exact ? "named_read" : choices.Any(c => c.Resource != null) ? "constrained_read" : "tool_selection";
             if (policy.Routing == "adaptive" && !engine.WorthRouting(category, rates, hitRate, inputSize,
                 state.Length + (exact ? 128 : choices.Sum(c => c.Label.Length))))

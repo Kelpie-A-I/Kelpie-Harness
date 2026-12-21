@@ -160,12 +160,25 @@ internal static class DecisionReviewChecks
             foreach (var (help, example) in new[]
             {
                 (choiceHelp, CodeModeHelp.ReadExample), (choiceHelp, CodeModeHelp.ChoiceExample),
-                (binaryHelp, CodeModeHelp.BinaryExample)
+                (choiceHelp, CodeModeHelp.BatchExample), (binaryHelp, CodeModeHelp.BinaryExample)
             })
             {
                 check(help.Contains(example, StringComparison.Ordinal) && await CompileExample(example, token),
                     "Exact published script example compiles with the worker's compiler");
             }
+            const string listInterop = """
+                var questions = new System.Collections.Generic.List<DecisionQuestion>
+                    { new("a", "q", new[] { "x", "y" }) };
+                var labels = new System.Collections.Generic.List<string> { "x", "y" };
+                var batch = await Decisions.Batch(questions);
+                var chosen = await Decisions.Choose("q", labels);
+                var cls = await Decisions.Classify("t", labels);
+                var many = await Decisions.SelectMany("q", labels);
+                var ranked = await Decisions.Rank("q", labels);
+                return $"{batch.Length}:{chosen}:{cls}:{many.Length}:{ranked.Length}";
+                """;
+            check(await CompileExample(listInterop, token),
+                "Decision SDK accepts List<T> / IEnumerable<T> without CS1503");
         }
     }
 

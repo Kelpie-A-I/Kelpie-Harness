@@ -20,6 +20,14 @@ internal static class EngineBench
         for (int step = 0; step < modes.Length; step++)
         {
             string mode = modes[(round + step) % modes.Length];
+            if (mode == "code" && !ExecutionRunner.CanIsolateCodeMode())
+            {
+                Console.WriteLine(JsonSerializer.Serialize(new { round, mode, correct = false, reads = 0,
+                    failure = "blocked:no_isolation", requests = 0, routes = Array.Empty<string>(),
+                    calls = 0, inferences = 0, input = 0, output = 0, cached = 0,
+                    decisions = new DecisionUsage(0, 0, 0, 0, 0, 0), ms = 0 }));
+                continue;
+            }
             int reads = 0, requests = limit.Count;
             var expected = $"KELPIE{new Random(round + 19).Next(100000,999999)}";
             var grants = new Dictionary<string, ReadGrant>

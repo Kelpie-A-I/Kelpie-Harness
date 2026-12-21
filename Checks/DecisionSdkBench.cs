@@ -10,6 +10,11 @@ internal static class DecisionSdkBench
     public static async Task<int> Run()
     {
         if (SubQ.SnapKey is not string key) return 2;
+        if (!ExecutionRunner.CanIsolateCodeMode())
+        {
+            Console.Error.WriteLine("Code Mode isolation unavailable on this host.");
+            return 2;
+        }
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(8));
         var limit = new Live.Limited(65);
         using var client = new HttpClient(limit);

@@ -11,6 +11,22 @@ internal sealed class DecisionContracts : HttpMessageHandler
             => Task.FromResult(new HttpResponseMessage { Content = new StringContent(response) });
     }
 
+    private sealed class CaptureHandler(Action<string> capture) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            capture(await request.Content!.ReadAsStringAsync(token));
+            return new()
+            {
+                Content = JsonContent.Create(new
+                {
+                    answers = new { call_0 = new { noul = 0.99 }, result_0 = new { noul = 0.01 } },
+                    usage = new { input_tokens = 10, output_tokens = 0 }
+                })
+            };
+        }
+    }
+
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
     {
         var payload = await request.Content!.ReadFromJsonAsync<JsonElement>(token);
@@ -115,6 +131,20 @@ internal sealed class DecisionContracts : HttpMessageHandler
             .Restrict(new DecisionPolicy());
         check(!merged.AllowDirectReads && merged.Routing == "off" &&
             merged.Scripts is { MaxRequests: 1, AllowScriptDecisions:false }, "Request policy cannot relax host limits");
+        check(new DecisionPolicy().RouteReasoning &&
+            new DecisionPolicy(RouteReasoning: true).Restrict(new(RouteReasoning: true)).RouteReasoning &&
+            !new DecisionPolicy(RouteReasoning: true).Restrict(new(RouteReasoning: false)).RouteReasoning &&
+            !new DecisionPolicy(RouteReasoning: false).Restrict(new(RouteReasoning: true)).RouteReasoning &&
+            !new DecisionPolicy(RouteReasoning: false).Restrict(new(RouteReasoning: false)).RouteReasoning,
+            "RouteReasoning defaults to true and restricts monotonically");
+        string? selectPayload = null;
+        using (var selectHttp = new HttpClient(new CaptureHandler(body => selectPayload = body)))
+        {
+            var snap = new Snap(selectHttp, "fixture");
+            await snap.SelectAsync("objective", [new(1, "read", "note", true, 2000, "preview")], default);
+        }
+        check(selectPayload?.Contains("beyond the shown preview", StringComparison.Ordinal) == true,
+            "Context retention prompt distinguishes full output from preview");
         var cancel = new CancellationToken(true);
         try
         {

@@ -96,6 +96,8 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
     {
         var observed = ledger.History(category);
         if (observed.LatencyMs > 5000) return false;
+        if (category == "constrained_read" && observed.Attempts >= 2 && observed.DirectProposals == 0)
+            return false;
         if (provider.InputPricePerMillion is not decimal price || rates == null || category == "tool_selection") return true;
         if (price < 0 || rates.Input < 0 || rates.Read < 0) return true;
         var fraction = (decimal)Math.Clamp(double.IsFinite(hits) ? hits : 0, 0, 1);

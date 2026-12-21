@@ -10,6 +10,11 @@ internal static class EngineeringBench
     public static async Task<int> Run()
     {
         if (SubQ.SavantKey is not string savant || SubQ.SnapKey is not string snap) return 2;
+        if (!ExecutionRunner.CanIsolateCodeMode())
+        {
+            Console.Error.WriteLine("Code Mode isolation unavailable on this host.");
+            return 2;
+        }
         using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(15));
         using var concurrency = new SemaphoreSlim(2);
         var limit = new Live.Limited(175);
