@@ -115,7 +115,8 @@ internal sealed record WindowsShell(string PathName, bool PowerShell)
         }
         if (PowerShell)
         {
-            string script = (Legacy ? "$PSModuleAutoLoadingPreference = 'None'\n" : "") +
+            string script = (Legacy ? "$PSModuleAutoLoadingPreference = 'None'\n" +
+                "Import-Module -Assembly ([Reflection.Assembly]::Load('Microsoft.PowerShell.Commands.Management, Version=3.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35'))\n" : "") +
                 "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n" + command;
             return (exe, "-NoLogo -NoProfile -NonInteractive -InputFormat Text -OutputFormat Text -EncodedCommand " +
                 Convert.ToBase64String(Encoding.Unicode.GetBytes(script)));

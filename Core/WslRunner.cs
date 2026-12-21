@@ -38,7 +38,10 @@ internal static class WslRunner
         string[] command, Func<string, string> translate, string runtime)
     {
         void Add(params string[] args) { foreach (var arg in args) start.ArgumentList.Add(arg); }
-        Add("-i",
+        Add("-i");
+        // Windows SDK assemblies may carry native ReadyToRun sections for a different OS.
+        if (root == null) Add("DOTNET_ReadyToRun=0");
+        Add(
             "PATH=/usr/bin:/bin", "LANG=C.UTF-8", "HOME=/tmp", "DOTNET_EnableDiagnostics=0",
             "DOTNET_GCHeapHardLimit=20000000", "DOTNET_PROCESSOR_COUNT=2", "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1",
             "/usr/bin/timeout", "-s", "KILL", seconds.ToString(System.Globalization.CultureInfo.InvariantCulture),

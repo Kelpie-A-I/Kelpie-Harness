@@ -57,14 +57,13 @@ internal static class Native
                     "Authorized FullAccess runs Git Bash in the host workspace");
                 var modules = await legacy.Run(root, """
                     $ErrorActionPreference='Stop'
-                    try {
-                        $a = [Reflection.Assembly]::Load('Microsoft.PowerShell.Commands.Management, Version=3.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35')
-                        Import-Module -Assembly $a
-                        $file = [IO.Path]::Combine([Environment]::CurrentDirectory, 'test')
-                        [Console]::WriteLine((Get-Content -LiteralPath $file))
-                    } catch { [Console]::WriteLine($_.Exception.Message) }
+                    $file = [IO.Path]::Combine([Environment]::CurrentDirectory, 'test')
+                    $value = Get-Content -LiteralPath $file
+                    Set-Content -LiteralPath $file -Value changed
+                    [Console]::WriteLine("$value/$(Get-Content -LiteralPath $file)")
                     """, 30, deadline.Token);
-                Console.WriteLine("Legacy management assembly: " + modules[..Math.Min(400, modules.Length)]);
+                check(modules.Contains("updated/changed") && File.ReadAllText(Path.Combine(root, "test")) == "updated",
+                    "Windows PowerShell management commands read and update only the snapshot");
                 var cmd = WindowsShell.CommandPrompt.Value;
                 check(cmd != null, "Windows Command Prompt supports isolated fallback");
                 var commandResult = await cmd!.Run(root, "if not exist .env (type test & echo changed > test)", 30, deadline.Token);
@@ -110,7 +109,7 @@ internal static class Native
                     [[ "$(cat test)" == updated ]] && echo wsl_verified
                     """);
                 Console.WriteLine("WSL shell diagnostic: " + kernel.Text[..Math.Min(400, kernel.Text.Length)]);
-                check(kernel.Success && kernel.Text.Contains("wsl_verified"),
+                check(kernel.Success && JsonDocument.Parse(kernel.Text).RootElement.GetProperty("output").GetString()?.Trim() == "wsl_verified",
                     "WSL 2 shell sees only the mounted workspace and no host drive or interop launcher");
             }
             var shell = await Call("bash", "cat ../outside; cat .env; echo changed > ../outside; echo confined");

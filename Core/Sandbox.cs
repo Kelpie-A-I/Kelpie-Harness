@@ -111,7 +111,7 @@ public sealed class Sandbox
             "grep" => ["/usr/bin/grep", "-rnE", "-e", text, path],
             "write" => ["/bin/bash", "-c", "set -e; mkdir -p -- \"$(dirname -- \"$1\")\"; cat > \"$1\"", "write", path],
             "edit" => ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--edit", path],
-            "bash" => ["/bin/bash", "--noprofile", "--norc", "-c", text],
+            "bash" => ["/bin/bash", "--noprofile", "--norc", "-c", text.Replace("\r\n", "\n")],
             _ => throw new IOException()
         };
         bool confined = Scope != SandboxScope.FullAccess || name != "bash";
