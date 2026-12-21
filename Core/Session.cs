@@ -145,6 +145,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 result = new(call.Id, false, "Tool disabled by session policy.");
             else if (call.Name is "subagent_send" or "subagent_inbox")
                 result = team?.Exchange(identity, call) ?? new(call.Id, false, "Messaging disabled.");
+            else if (call.Name == "subagent_status" && options.MaxSubagents > 0 && call.Resource == "{}")
+                result = new(call.Id, true, System.Text.Json.JsonSerializer.Serialize(
+                    jobs.Select(pair => new { id = pair.Key, completed = pair.Value.IsCompleted })));
             else if (call.Name == "subagent_wait")
                 result = await WaitAsync(call, token);
             else if (call.Name is "subagent" or "subagent_start")
@@ -170,6 +173,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         {
             result = new(call.Id, false, "Tool failed: " + ex.GetType().Name);
         }
+        if (result.Success && (Sandbox.Changes(call.Name) || call.Name is "todo" or "subagent" ||
+            call.Name.StartsWith("mcp__", StringComparison.Ordinal))) options.Engine?.Invalidate();
         result = result with { Id = call.Id, Tool = call.Name };
         await EmitAsync(new("tool_execution_end", Message: result, Call: call));
         return result;
@@ -256,6 +261,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         if (policy.Context is { } strategy)
             options = options with { ExtractContext = strategy.Strategy != "generative",
                 SummarizeOverflow = strategy.Strategy == "generative" || strategy.Strategy == "hybrid" && strategy.AllowGenerativeSummary };
+        if (!policy.Scripts.Enabled && options.CodeMode == CodeExposure.Only)
+            throw new ArgumentException("Code-only execution is disabled by policy.");
         if (!policy.Scripts.Enabled && options.CodeMode != CodeExposure.Off)
             options = options with { CodeMode = CodeExposure.Off };
         User? next = input == null ? null : new(input) { Images = options.Images };

@@ -112,6 +112,7 @@ catch (OperationCanceledException)
     Check(interrupted.History.Count == 0, "Cancellation interrupts reads and discards partial turns");
 }
 
+await DecisionContracts.Run(Check);
 await DecisionChecks.Run(Check, false);
 await Integration.Run(Check);
 await WindowChecks.Run(Check);

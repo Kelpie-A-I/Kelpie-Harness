@@ -41,6 +41,7 @@ public sealed partial class Session
             {
                 foreach (var key in workspace.Catalog(true).Order(StringComparer.Ordinal))
                     Add("read", key);
+                Add("subagent_status", "{}");
                 Add("todo", """{"action":"list"}""");
                 Add("ls", """{"path":"."}""");
                 foreach (var key in skills.Keys.Order(StringComparer.Ordinal)) Add("skill", key);
@@ -60,10 +61,11 @@ public sealed partial class Session
             var last = history.LastOrDefault() as Result;
             var state = JsonSerializer.Serialize(new { objective = prompt, lastTool = last?.Tool, success = last?.Success });
             // Avoid competing "read" and "read with arguments" options for a single named resource.
+            var words = prompt.Split([' ', '\n', '\t', ',', '.', ':', '"', '\'', '`'], StringSplitOptions.RemoveEmptyEntries)
+                .ToHashSet(StringComparer.Ordinal);
             var named = choices.Select((c, i) => (c, i)).Where(x => x.c.Tool == "read" &&
                 x.c.Resource is { Length: > 1 } key && !key.StartsWith('{') &&
-                prompt.Split([' ', '\n', '\t', ',', '.', ':', '"', '\'', '`'], StringSplitOptions.RemoveEmptyEntries)
-                    .Contains(key, StringComparer.Ordinal)).Take(2).ToArray();
+                words.Contains(key)).Take(2).ToArray();
             bool exact = named.Length == 1;
             if (policy.Routing == "adaptive" && !engine.WorthRouting(rates, hitRate, inputSize,
                 state.Length + (exact ? 128 : choices.Sum(c => c.Label.Length))))

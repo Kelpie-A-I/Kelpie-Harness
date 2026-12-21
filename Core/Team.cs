@@ -52,6 +52,7 @@ public sealed partial class Session
         {
             catalog["subagent"] = DelegationHelp;
             catalog["subagent_start"] = "Start a read-only background task. Returns an ID. " + DelegationHelp;
+            catalog["subagent_status"] = "List background child IDs and completion state with {} without collecting results.";
             catalog["subagent_wait"] = "Wait for a background report by {id}. Collect before answering.";
         }
         if (options.AllowSubagentMessages && (options.MaxSubagents > 0 || options.IsDelegate))
