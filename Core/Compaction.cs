@@ -11,6 +11,9 @@ internal sealed class Compaction(ToolArchive? archive)
     private readonly Dictionary<int, OutputDigest> digests = [];
     private string? lastObjective;
     private DecisionContext? lastStrategy;
+    private string? lastVersion;
+    private DecisionEngine? lastEngine;
+    private long lastGeneration;
 
     private static string Preview(string text, int limit)
     {
@@ -41,13 +44,18 @@ internal sealed class Compaction(ToolArchive? archive)
                 options with { SummarizeOverflow = false }, null, model, usage, token);
             if (Estimate(local) <= options.ContextTokenBudget) return local;
         }
-        if (lastObjective != objective || lastStrategy != strategy || options.DecisionPolicy?.Cache?.Enabled == false)
-        {
-            cache.Clear();
+        long generation = options.Engine?.CacheGeneration ?? 0;
+        if (lastObjective != objective || lastStrategy != strategy)
             digests.Clear();
-            lastObjective = objective;
-            lastStrategy = strategy;
-        }
+        if (lastObjective != objective || lastStrategy != strategy || options.ContextCacheVersion != lastVersion ||
+            options.ContextCacheVersion is not { Length: <= 1024 } || options.Engine != lastEngine ||
+            generation != lastGeneration || options.DecisionPolicy?.Cache?.Enabled == false)
+            cache.Clear();
+        lastObjective = objective;
+        lastStrategy = strategy;
+        lastVersion = options.ContextCacheVersion;
+        lastEngine = options.Engine;
+        lastGeneration = generation;
         int cut = options.KeepRecentTokens is int recent
             ? ContextWindow.Cut(history, recent, 1) : history.Length - 6;
         if (cut <= 1 || Estimate(history) <= options.ContextTokenBudget) return history;
@@ -120,7 +128,8 @@ internal sealed class Compaction(ToolArchive? archive)
             pick ??= new Retention(true, false);
             // Keep matching evidence even when the provider votes to drop the pair.
             if (pick.KeepResult) continue;
-            if (digest.Relevant) pick = new Retention(true, false);
+            var artifact = result.Tool == "codemode" ? result.ArtifactKey : null;
+            if (digest.Relevant || artifact != null) pick = new Retention(true, false);
             var original = (Assistant)history[owner];
             if (archive != null)
             {
@@ -136,7 +145,8 @@ internal sealed class Compaction(ToolArchive? archive)
             }
             if (pick.KeepCall)
             {
-                projected[index] = result with { Text = $"[Partial output. Recall {index} for full data.]\n" + digest.Text };
+                string reference = artifact == null ? "" : $"[Full Code Mode output: {artifact}]\n";
+                projected[index] = result with { Text = $"[Partial output. Recall {index} for full data.]\n" + reference + digest.Text };
                 continue;
             }
             removed.Add(index);

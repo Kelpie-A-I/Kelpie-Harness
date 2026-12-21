@@ -228,6 +228,24 @@ internal static class DecisionChecks
             projectedReport.Contains("subagent_report") && reportEngine.Usage.Requests > 0,
             "An authorized report projection prioritizes late evidence and points to the intact child report");
 
+        var trivialAdvisor = new Advisor("read note");
+        var trivial = new Session(new("test", new Dictionary<string, ModelProfile> { ["test"] = new(new Recorder(), true) }),
+            new Workspace(new Dictionary<string, ReadGrant>()), trivialAdvisor);
+        check((await trivial.SendAsync("Reply with fixture-1").ToArrayAsync(ct)).Single() == "done" &&
+            trivialAdvisor.Count == 0, "A literal output request does not spend an auxiliary routing call");
+
+        const string artifact = "output/01234567890123456789012345678901";
+        var codeOutput = string.Concat(Enumerable.Repeat("Repeated fixture data\n", 500)) + "Diagnostic observation";
+        Message[] sampleHistory = [new User("inspect code"), new Assistant("", [new("code", "codemode", "return true;")]),
+            new Result("code", true, codeOutput, "codemode") { ArtifactKey = artifact },
+            new User("one"), new Assistant("one", []), new User("two"), new Assistant("two", []),
+            new User("three"), new Assistant("three", [])];
+        var projection = await new Compaction(null).ProjectAsync(sampleHistory, "inspect",
+            new(ExtractContext: true, ContextTokenBudget: 512), null, new Recorder(), _ => Task.CompletedTask, ct);
+        check(projection.OfType<Result>().Single() is { ArtifactKey: artifact } excerpt &&
+            excerpt.Text.Length < codeOutput.Length && excerpt.Text.Contains(artifact, StringComparison.Ordinal),
+            "Code Mode context compaction preserves the broker's full output reference");
+
         var routeLedger = new DecisionLedger();
         var adaptiveEngine = new DecisionEngine(advisor, new(), routeLedger, _ => Task.CompletedTask);
         adaptiveEngine.ObserveRouting("named_read", false, 6000);

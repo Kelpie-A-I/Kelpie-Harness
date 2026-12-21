@@ -98,6 +98,8 @@ internal static class RoutingProtocols
         var output = await session.SendAsync("Read the allowed resource").ToArrayAsync();
         check(output.Single() == "ok" && fallbackWire.Payloads.Count == 2 &&
             fallbackWire.Payloads[0].TryGetProperty("tool_choice", out _) && !fallbackWire.Payloads[1].TryGetProperty("tool_choice", out _) &&
+            fallbackWire.Payloads[1].GetProperty("messages").EnumerateArray().Last().GetProperty("content")
+                .GetString()!.Contains("suggestedRoute", StringComparison.Ordinal) &&
             events.Any(e => e.Kind == "decision_fallback" && e.Detail == "provider rejected tool choice"),
             "A rejected forced tool choice retries once before output without replaying a tool");
     }

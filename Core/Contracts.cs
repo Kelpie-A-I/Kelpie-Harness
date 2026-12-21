@@ -41,7 +41,11 @@ public sealed record User(string Text) : Message
     }
 }
 public sealed record Assistant(string Text, IReadOnlyList<ReadCall> Calls) : Message;
-public sealed record Result(string Id, bool Success, string Text, string Tool = "read") : Message;
+public sealed record Result(string Id, bool Success, string Text, string Tool = "read") : Message
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? ArtifactKey { get; init; }
+}
 
 public sealed record ReadCall(string Id, string Name, string Resource)
 {

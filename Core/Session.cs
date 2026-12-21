@@ -245,7 +245,18 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                         input.OfType<Instructions>().Any(x => x.ToolChoice != null))
                     {
                         choiceRetried = true;
-                        input = input.Select(m => m is Instructions g ? g with { ToolChoice = null } : m).ToArray();
+                        var selection = input.OfType<Instructions>().First(g => g.ToolChoice != null).ToolChoice;
+                        var downgraded = input.Select(m => m is Instructions g
+                            ? g with { ToolChoice = null, SuggestedRoute = selection == "none" ? null : selection } : m).ToArray();
+                        int lastUser = Array.FindLastIndex(downgraded, m => m is User);
+                        if (lastUser >= 0 && downgraded[lastUser] is User user && selection is not (null or "none"))
+                        {
+                            var data = user.TurnData == null ? [] : System.Text.Json.JsonSerializer
+                                .Deserialize<Dictionary<string, System.Text.Json.JsonElement>>(user.TurnData) ?? [];
+                            data["suggestedRoute"] = System.Text.Json.JsonSerializer.SerializeToElement(selection);
+                            downgraded[lastUser] = user with { TurnData = System.Text.Json.JsonSerializer.Serialize(data) };
+                        }
+                        input = downgraded;
                         await EmitAsync(new("decision_fallback", "provider rejected tool choice"));
                         attempt--;
                         break;
@@ -396,7 +407,13 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     prompt = pending.OfType<User>().LastOrDefault()?.Text ?? prompt;
                     var overhead = Compaction.Estimate(pending) + Compaction.Estimate([guidance]);
                     var available = (int)Math.Max(256L, options.ContextTokenBudget - options.ReserveTokens - overhead);
-                    context = await compaction.ProjectAsync(history, prompt, options with { ContextTokenBudget = available }, advisor is IContextSelector && policy.Context?.Strategy != "local" ? metered as IContextSelector : null,
+                    var contextOptions = options with
+                    {
+                        ContextTokenBudget = available,
+                        ContextCacheVersion = workspace.DecisionCacheVersion == null ? "" : workspace.DecisionCacheVersion()
+                    };
+                    context = await compaction.ProjectAsync(history, prompt, contextOptions,
+                        advisor is IContextSelector && policy.Context?.Strategy != "local" ? metered as IContextSelector : null,
                         profile.Provider, u => EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(u), ModelKey: name, Measured: u)), token);
                     if (!ReferenceEquals(context, history))
                         await EmitAsync(new("context_compacted", history.Length.ToString()));

@@ -115,6 +115,7 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
         Capabilities.Supports(DecisionOperation.Choice) && Capabilities.MaxOptionsPerQuestion >= 3;
     private readonly ConcurrentDictionary<string, DecisionAnswer> cache = new();
     private long revision;
+    internal long CacheGeneration => Volatile.Read(ref revision);
     internal void Invalidate()
     {
         Interlocked.Increment(ref revision);
@@ -218,17 +219,20 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
                 await Event("decision_started", quota == null ? "agent" : "script");
                 response = await provider.BatchAsync(state, batch, stop.Token).WaitAsync(stop.Token);
                 token.ThrowIfCancellationRequested();
+                int accepted = 0;
                 for (var j = 0; j < batch.Length; j++)
                 {
                     var q = batch[j];
                     var matches = response.Answers.Where(a => a != null && a.Id == q.Id).Take(2).ToArray();
                     if (matches.Length != 1 || matches[0] is not { Index: int index, Confidence: >= 0 and <= 1 } answer ||
                         index < 0 || index >= (q.Options?.Length ?? 2)) continue;
+                    accepted++;
                     answer = answer with { Fallback = null };
                     foreach (var i in chunk[j].Indices) result[i] = answer with { Id = questions[i].Id };
                     if (chunk[j].Key.Length > 0 && cache.Count < 512 && answer.Confidence >= .8)
                         cache[chunk[j].Key] = answer;
                 }
+                await Event("decision_completed", JsonSerializer.Serialize(new { count = batch.Length, accepted }));
                 await Event("decision_batch_completed", JsonSerializer.Serialize(new { count = batch.Length, response.InputTokens,
                     response.OutputTokens, response.CostUsd, ms = timer.ElapsedMilliseconds }));
             }

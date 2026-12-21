@@ -230,14 +230,15 @@ internal sealed class CodeMode
                     store.Clear();
                     foreach (var entry in values.EnumerateObject()) store[entry.Name] = entry.Value.Clone();
                 }
+                string? key = null;
                 if (output.Length > limit)
                 {
-                    string key = "output/" + Guid.NewGuid().ToString("N");
+                    key = "output/" + Guid.NewGuid().ToString("N");
                     outputs[key] = output;
                     output = output[..(limit / 2)] + $"\n[Full output: {key}]\n" + output[^(limit / 2)..];
                 }
                 if (!success) output += "\nScript error: " + message.GetProperty("error").GetString();
-                return new(call.Id, success, output, call.Name);
+                return new(call.Id, success, output, call.Name) { ArtifactKey = key };
             }
             throw new IOException("Worker exited.");
         }

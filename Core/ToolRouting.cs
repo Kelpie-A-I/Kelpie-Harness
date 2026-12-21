@@ -42,6 +42,14 @@ public sealed partial class Session
             var policy = engine.Policy;
             var catalog = guidance.Tools!;
             var pass = new RoutingDecision(RoutingMode.Passthrough);
+            string trimmed = prompt.Trim();
+            if (policy.Routing == "adaptive" && trimmed.StartsWith("Reply with ", StringComparison.OrdinalIgnoreCase) &&
+                trimmed[11..].TrimEnd('.') is { Length: > 0 and <= 64 } literal &&
+                literal.All(c => char.IsLetterOrDigit(c) || c is '-' or '_'))
+            {
+                await engine.Event("decision_skipped", "literal response does not need routing");
+                return pass;
+            }
             if (consecutive > 0 || !policy.ShouldRoute(catalog.Count, remaining, previous == prompt && history.LastOrDefault() is not Result { Tool: "find", Success: true }))
             {
                 consecutive = 0;
