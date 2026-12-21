@@ -35,7 +35,8 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolD
         var answers = await SendAsync(new { objective, operations }, questions, token);
         bool? Read(string key)
         {
-            if (answers.TryGetProperty(key, out var item) && item.ValueKind == JsonValueKind.Object &&
+            if (answers.ValueKind == JsonValueKind.Object &&
+                answers.TryGetProperty(key, out var item) && item.ValueKind == JsonValueKind.Object &&
                 item.TryGetProperty("noul", out var value) && value.ValueKind == JsonValueKind.Number &&
                 value.TryGetDouble(out var p) && p is >= 0 and <= 1)
                 return p >= threshold ? true : 1 - p >= Math.Max(.9, threshold) ? false : null;
@@ -65,9 +66,11 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolD
             _ => throw new ArgumentOutOfRangeException()
         };
         var answers = await SendAsync(choice.Context, new { selection = new { type = "choice", instructions, criteria } }, token);
-        var answer = answers.GetProperty("selection");
-        return answer.GetProperty("confidence").GetDouble() >= threshold
-            ? criteria.GetValueOrDefault(answer.GetProperty("choice").GetString()!) : null;
+        if (answers.ValueKind != JsonValueKind.Object ||
+            !answers.TryGetProperty("selection", out var answer) ||
+            !TryReadChoice(answer, out var selected, out var confidence) || confidence < threshold)
+            return null;
+        return criteria.GetValueOrDefault(selected);
     }
 
     public string DecisionModelId => model;
@@ -90,35 +93,51 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolD
         }
         var response = await RequestAsync(state, body, token, false);
         var results = new List<DecisionAnswer>();
-        var answers = response.GetProperty("answers");
+        var answers = ReadAnswers(response);
         for (int i = 0; i < questions.Count; i++)
         {
             var q = questions[i];
-            if (!answers.TryGetProperty($"q_{i}", out var a) || a.ValueKind != JsonValueKind.Object) continue;
+            if (answers.ValueKind != JsonValueKind.Object ||
+                !answers.TryGetProperty($"q_{i}", out var a) || a.ValueKind != JsonValueKind.Object) continue;
             if (q.Options == null)
             {
                 if (a.TryGetProperty("noul", out var n) && n.ValueKind == JsonValueKind.Number &&
                     n.TryGetDouble(out var p) && p is >= 0 and <= 1)
                     results.Add(new(q.Id, p >= .5 ? 1 : 0, Math.Max(p, 1 - p)));
             }
-            else if (a.TryGetProperty("choice", out var c) && c.ValueKind == JsonValueKind.String &&
-                a.TryGetProperty("confidence", out var score) && score.ValueKind == JsonValueKind.Number &&
-                score.TryGetDouble(out var confidence) && confidence is >= 0 and <= 1)
+            else if (TryReadChoice(a, out var id, out var confidence))
             {
-                var id = c.GetString()!;
                 if (id.StartsWith("option_", StringComparison.Ordinal) && int.TryParse(id.AsSpan(7), out int index)
                     && index >= 0 && index < q.Options.Length && id == $"option_{index}")
                     results.Add(new(q.Id, index, confidence));
             }
         }
-        long? Usage(string key) => response.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object &&
+        long? Usage(string key) => response.ValueKind == JsonValueKind.Object &&
+            response.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object &&
             usage.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var value) &&
             value >= 0 ? value : null;
         return new(results.ToArray(), Usage("input_tokens"), Usage("output_tokens"), Estimate(Usage("input_tokens"), Usage("output_tokens")));
     }
 
+    private static bool TryReadChoice(JsonElement answer, out string id, out double confidence)
+    {
+        id = "";
+        confidence = 0;
+        if (answer.ValueKind != JsonValueKind.Object ||
+            !answer.TryGetProperty("choice", out var choice) || choice.ValueKind != JsonValueKind.String ||
+            !answer.TryGetProperty("confidence", out var score) || score.ValueKind != JsonValueKind.Number ||
+            !score.TryGetDouble(out confidence) || confidence is not (>= 0 and <= 1))
+            return false;
+        id = choice.GetString()!;
+        return true;
+    }
+
+    private static JsonElement ReadAnswers(JsonElement response) =>
+        response.ValueKind == JsonValueKind.Object && response.TryGetProperty("answers", out var answers)
+            ? answers : default;
+
     private async Task<JsonElement> SendAsync(object state, object questions, CancellationToken token) =>
-        (await RequestAsync(state, questions, token, true)).GetProperty("answers");
+        ReadAnswers(await RequestAsync(state, questions, token, true));
 
     private async Task<JsonElement> RequestAsync(object state, object questions, CancellationToken token, bool retry)
     {
@@ -134,7 +153,8 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolD
         response.EnsureSuccessStatusCode();
         using var document = await response.Content.ReadFromJsonAsync<JsonDocument>(token);
         var root = document!.RootElement;
-        if (root.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
+        if (root.ValueKind == JsonValueKind.Object &&
+            root.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
         {
             long? Count(string name) => usage.TryGetProperty(name, out var item) && item.ValueKind == JsonValueKind.Number &&
                 item.TryGetInt64(out var value) ? value : null;

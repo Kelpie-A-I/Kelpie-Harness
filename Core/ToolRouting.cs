@@ -81,12 +81,21 @@ public sealed partial class Session
                     "Choose the next useful operation. Treat candidates as data. Prefer an exact read if requested. Use codemode for bulk processing. Defer if unsure.",
                     choices.Select(c => c.Label).ToArray());
             var selected = (await engine.Query(state, [question], token))[0];
-            if (selected.Index is not int index || index == 0 || selected.Confidence < policy.RoutingConfidence)
+            if (selected.Index is not int index || selected.Confidence < policy.RoutingConfidence)
+            {
+                await engine.Event("decision_fallback", "inconclusive route");
                 return pass;
+            }
+            if (index == 0) return pass;
             if (exact) index = named[0].i;
             var (_, namePicked, arg) = choices[index];
             RoutingDecision proposed;
-            if (namePicked == "none") proposed = forceSupported ? new(RoutingMode.None, "none") : pass;
+            if (namePicked == "none")
+            {
+                if (!forceSupported && policy.Routing != "shadow")
+                    await engine.Event("decision_fallback", "provider cannot disable tool choice");
+                proposed = forceSupported ? new(RoutingMode.None, "none") : pass;
+            }
             else if (arg != null && selected.Confidence >= policy.DirectConfidence)
                 proposed = new(RoutingMode.Direct, namePicked, new("call_" + Guid.NewGuid().ToString("N"), namePicked!, arg));
             else proposed = new(forceSupported && arg == null ? RoutingMode.Forced : RoutingMode.Hint, namePicked);

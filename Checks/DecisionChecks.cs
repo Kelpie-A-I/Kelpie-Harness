@@ -16,9 +16,10 @@ internal static class DecisionChecks
         }
     }
 
-    private sealed class Recorder : ILanguageModel, IToolChoiceProvider
+    private sealed class Recorder(bool force = true, bool? replay = null) : ILanguageModel, IToolChoiceProvider
     {
-        public bool SupportsToolChoice => true;
+        public bool SupportsToolChoice => force;
+        public bool SupportsSyntheticToolCalls => replay ?? force;
         public string? Choice;
         public string? Hint;
         public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
@@ -28,6 +29,19 @@ internal static class DecisionChecks
             Choice = history.OfType<Instructions>().First().ToolChoice;
             Hint = history.OfType<User>().Last().TurnData;
             yield return new Delta("done");
+        }
+    }
+
+    private sealed class RejectProtectedEvidence : ILanguageModel
+    {
+        public int Requests;
+        public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
+            [EnumeratorCancellation] CancellationToken token)
+        {
+            await Task.Yield();
+            token.ThrowIfCancellationRequested();
+            if (++Requests != 1) throw new ContextOverflowException("Synthetic provider response");
+            yield return new Request(new ReadCall("evidence", "read", "note"));
         }
     }
 
@@ -86,6 +100,24 @@ internal static class DecisionChecks
             catch (ContextOverflowException) { overflow = true; }
             check(overflow, "Protected pending input counts toward the context limit: " + strategy);
         }
+        var content = new string('v', 5000);
+        var overflowModel = new RejectProtectedEvidence();
+        var overflowSession = new Session(overflowModel, new Workspace(new Dictionary<string, ReadGrant>
+        {
+            ["note"] = new(_ => Task.FromResult(content), false)
+        }));
+        try
+        {
+            await overflowSession.RunAsync("inspect note", new()
+                { DecisionPolicy = new(Context: new("local")) }, ct).ToArrayAsync(ct);
+            check(false, "Protected provider overflow should not retry");
+        }
+        catch (ContextOverflowException)
+        {
+            check(overflowModel.Requests == 2 && overflowSession.History.OfType<Result>().Single().Text == content,
+                "An explicit context policy does not retry by truncating protected recent evidence");
+        }
+
         var approvals = 0;
         var executions = 0;
         var guarded = new Workspace(new Dictionary<string, ReadGrant>
@@ -123,6 +155,30 @@ internal static class DecisionChecks
             check(events.First(e => e.Kind == "tool_routed").Detail == expected && reads == (expected == "Direct" ? 1 : 0)
                 && llm.Choice == (expected == "Forced" ? "codemode" : expected == "None" ? "none" : null) &&
                 (expected != "Hint" || llm.Hint?.Contains("read") == true), $"Decision route {expected} ({mode}, {confidence}, {selection})");
+        }
+
+        foreach (var (force, selection, expected) in new[]
+        {
+            (true, "Let the model fill arguments for read", "Forced"),
+            (true, "read note", "Passthrough"),
+            (false, "Let the model fill arguments for read", "Hint"),
+            (false, "Answer without tools", "Passthrough")
+        })
+        {
+            var reads = 0;
+            var workspace = new Workspace(new Dictionary<string, ReadGrant>
+            {
+                ["note"] = new(_ => { reads++; return Task.FromResult("verified"); })
+            });
+            var model = new Recorder(force, replay: false);
+            List<Activity> events = [];
+            var session = new Session(new("test", new Dictionary<string, ModelProfile> { ["test"] = new(model, true) }),
+                workspace, new Advisor(selection), report: events.Add);
+            await session.RunAsync("Inspect the resource", new(), ct).ToArrayAsync(ct);
+            check(reads == 0 && events.Any(e => e.Kind == "tool_routed" && e.Detail == expected) &&
+                model.Choice == (expected == "Forced" ? "read" : null) &&
+                (expected != "Passthrough" || events.Any(e => e.Kind == "decision_fallback")),
+                $"Provider capabilities route {expected} without unsupported synthetic tool history ({selection})");
         }
     }
 }

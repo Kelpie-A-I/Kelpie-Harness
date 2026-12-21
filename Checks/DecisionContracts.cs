@@ -5,6 +5,12 @@ using Kelpie.Providers;
 
 internal sealed class DecisionContracts : HttpMessageHandler
 {
+    private sealed class ReplyFixture(string response) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+            => Task.FromResult(new HttpResponseMessage { Content = new StringContent(response) });
+    }
+
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
     {
         var payload = await request.Content!.ReadFromJsonAsync<JsonElement>(token);
@@ -24,6 +30,15 @@ internal sealed class DecisionContracts : HttpMessageHandler
         }) };
     }
 
+    private sealed class CancellingAdvisor(CancellationTokenSource source) : IDecisionModel
+    {
+        public Task<string?> ChooseAsync(Choice choice, CancellationToken token)
+        {
+            source.Cancel();
+            return Task.FromResult<string?>("alpha");
+        }
+    }
+
     public static async Task Run(Action<bool, string> check)
     {
         using var http = new HttpClient(new DecisionContracts());
@@ -37,6 +52,39 @@ internal sealed class DecisionContracts : HttpMessageHandler
             check(replies is [{ Index: 1 }, { Index: 0 }, { Index: null }, { Index: null }] &&
                 engine.Usage is { Requests: 1, Tokens: 123 }, "Valid questions survive malformed siblings: " + provider.GetType().Name);
         }
+        foreach (var (body, expected) in new (string, string?)[]
+        {
+            ("""{"answers":{"selection":{"choice":"option_1","confidence":0.8}}}""", "approve"),
+            ("""{"answers":{"selection":{"choice":"option_1","confidence":1.1}}}""", null),
+            ("""{"answers":{"selection":{"choice":"option_1","confidence":0.79}}}""", null),
+            ("""{"answers":{"selection":{"choice":"option_1","confidence":"0.99"}}}""", null),
+            ("""{"answers":{"selection":{"choice":"unknown","confidence":1}}}""", null),
+            ("""{"answers":{"selection":null}}""", null),
+            ("""{"answers":[]}""", null),
+            ("""{"usage":{"input_tokens":12,"output_tokens":0}}""", null)
+        })
+        {
+            using var legacyHttp = new HttpClient(new ReplyFixture(body));
+            var legacy = new Snap(legacyHttp, "fixture");
+            var answer = await legacy.ChooseAsync(new(Decision.Approval, "synthetic consent fixture", ["ask", "approve"]), default);
+            check(answer == expected, "Single-choice decisions reject untrusted confidence and unknown options");
+        }
+
+        using var incompleteHttp = new HttpClient(new ReplyFixture("""{"usage":{"input_tokens":12,"output_tokens":0}}"""));
+        var incomplete = new DecisionEngine(new Snap(incompleteHttp, "fixture"), new(), new(), _ => Task.CompletedTask);
+        var missing = await incomplete.DecideAsync("test", questions, default);
+        check(missing.All(a => a.Index == null) && incomplete.Usage is { Requests: 1, Tokens: 12, UnknownUsage: 0 },
+            "Missing answers are inconclusive without losing measured usage");
+
+        using var midflight = new CancellationTokenSource();
+        var cancelled = false;
+        try
+        {
+            await new CancellingAdvisor(midflight).Suggest(Decision.Model, "test", ["alpha", "beta"], midflight.Token);
+        }
+        catch (OperationCanceledException) { cancelled = true; }
+        check(cancelled, "Cancellation cannot be converted to a successful legacy decision");
+
         var ledger = new DecisionLedger();
         var policy = new DecisionPolicy(MaxCostUsd: .1m);
         check(!ledger.Reserve(policy, 1, null) && ledger.Reserve(policy, 1, .09m) &&

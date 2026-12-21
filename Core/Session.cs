@@ -197,7 +197,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         => LoopAsync(null, options, token);
 
     private async IAsyncEnumerable<ModelEvent> StreamWithRecovery(string name, ModelProfile profile, bool compacted,
-        IReadOnlyList<Message> input, string objective, [EnumeratorCancellation] CancellationToken token)
+        IReadOnlyList<Message> input, string objective, bool protectedContext,
+        [EnumeratorCancellation] CancellationToken token)
     {
         long previous = long.MaxValue;
         bool choiceRetried = false;
@@ -232,7 +233,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                         attempt--;
                         break;
                     }
-                    catch (ContextOverflowException) when (attempt == 0 && !started && !token.IsCancellationRequested)
+                    catch (ContextOverflowException) when (!protectedContext && attempt == 0 &&
+                        !started && !token.IsCancellationRequested)
                     {
                         previous = Compaction.Estimate(request);
                         input = ContextWindow.Reduce(input, objective);
@@ -329,7 +331,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             var canForce = profile.Provider is IToolChoiceProvider { SupportsToolChoice: true } &&
                 profile.Cache.Strategy != CacheStrategy.Ephemeral;
             var router = new Router();
-            var canReplay = profile.Provider is not IToolChoiceProvider || canForce;
+            var canReplay = profile.Provider is not IToolChoiceProvider ||
+                profile.Provider is IToolChoiceProvider { SupportsSyntheticToolCalls: true } &&
+                    profile.Cache.Strategy != CacheStrategy.Ephemeral;
             if (budget != null) profile = profile with { Provider = budget.Track(profile.Provider) };
             options = options with { Model = name };
             await EmitAsync(new("model", name));
@@ -422,7 +426,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 }
                 if (calls.Count == 0)
                 {
-                    await foreach (var item in StreamWithRecovery(name, profile, !ReferenceEquals(context, history), requestContext, prompt, token))
+                    // An explicit strategy already selected safe reductions; do not truncate protected evidence to retry.
+                    await foreach (var item in StreamWithRecovery(name, profile, !ReferenceEquals(context, history),
+                        requestContext, prompt, protectedContext: policy.Context != null, token))
                     {
                         token.ThrowIfCancellationRequested();
                         switch (item)

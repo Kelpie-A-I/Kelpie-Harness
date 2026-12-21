@@ -42,6 +42,7 @@ internal class MeteredAdvisor(IDecisionModel inner, DecisionLedger ledger, Decis
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(TimeSpan.FromSeconds(10));
             var result = await run(deadline.Token).WaitAsync(deadline.Token);
+            token.ThrowIfCancellationRequested();
             await notify(new("decision_completed", point));
             return result;
         }

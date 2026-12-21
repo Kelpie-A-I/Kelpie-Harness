@@ -20,7 +20,13 @@ public interface IDecisionEngine : IDecisionMeter
 {
     Task<DecisionAnswer[]> DecideAsync(string state, DecisionQuestion[] questions, CancellationToken token);
 }
-public interface IToolChoiceProvider { bool SupportsToolChoice { get; } }
+public interface IToolChoiceProvider
+{
+    bool SupportsToolChoice { get; }
+
+    // A provider can force a native call yet reject calls written by the Harness.
+    bool SupportsSyntheticToolCalls => SupportsToolChoice;
+}
 public interface IDecisionPolicy { bool ShouldRoute(int candidates, int remainingCalls, bool repeated); }
 
 public sealed record ScriptDecisions(bool Enabled = true, bool AllowScriptDecisions = true,

@@ -33,6 +33,7 @@ public static class Decisions
         {
             var answer = await advisor.ChooseAsync(new(point, context, Array.AsReadOnly(allowed)),
                 timeout.Token).WaitAsync(timeout.Token);
+            token.ThrowIfCancellationRequested();
             return allowed.Contains(answer) ? answer : null;
         }
         catch (Exception) when (!token.IsCancellationRequested)

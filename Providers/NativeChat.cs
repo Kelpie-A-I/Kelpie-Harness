@@ -8,6 +8,8 @@ namespace Kelpie.Providers;
 internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, string key, bool gemini, CachePolicy cache) : ILanguageModel, IToolChoiceProvider
 {
     public bool SupportsToolChoice => gemini || cache.Strategy != CacheStrategy.Ephemeral;
+    // Gemini can require a provider-issued thought signature on function call history.
+    public bool SupportsSyntheticToolCalls => !gemini && SupportsToolChoice;
     private readonly Uri target = !gemini ? endpoint :
         model.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') && model.Any(char.IsAsciiLetterOrDigit)
             ? new Uri(endpoint.AbsoluteUri + model + ":streamGenerateContent?alt=sse")
