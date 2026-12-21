@@ -9,7 +9,7 @@ public sealed class Snap(HttpClient client, string apiKey, double threshold = 0.
 public sealed class Jev(HttpClient client, string apiKey, double threshold = 0.8)
     : SystemOne(client, apiKey, threshold, "jev-latest", "https://api.typesafe.ai/v1/systemone");
 
-public abstract class SystemOne : IConcurrentDecisions, IContextSelector
+public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolDecisionModel
 {
     private readonly HttpClient client;
     private readonly string apiKey, model, endpoint;
@@ -70,7 +70,52 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector
             ? criteria.GetValueOrDefault(answer.GetProperty("choice").GetString()!) : null;
     }
 
-    private async Task<JsonElement> SendAsync(object state, object questions, CancellationToken token)
+    public string DecisionModelId => model;
+
+    public async Task<DecisionBatch> BatchAsync(string state, IReadOnlyList<DecisionQuestion> questions, CancellationToken token)
+    {
+        if (questions.Count is < 1 or > 16) throw new ArgumentOutOfRangeException(nameof(questions));
+        var body = new Dictionary<string, object>();
+        for (int i = 0; i < questions.Count; i++)
+        {
+            var q = questions[i];
+            body[$"q_{i}"] = q.Options == null ? new { type = "noul", instructions = q.Prompt } :
+                new { type = "choice", instructions = q.Prompt, criteria = q.Options.Select((v, n) => (v, n))
+                    .ToDictionary(x => $"option_{x.n}", x => x.v) };
+        }
+        var response = await RequestAsync(state, body, token, false);
+        var results = new List<DecisionAnswer>();
+        var answers = response.GetProperty("answers");
+        for (int i = 0; i < questions.Count; i++)
+        {
+            var q = questions[i];
+            if (!answers.TryGetProperty($"q_{i}", out var a) || a.ValueKind != JsonValueKind.Object) continue;
+            if (q.Options == null)
+            {
+                if (a.TryGetProperty("noul", out var n) && n.ValueKind == JsonValueKind.Number &&
+                    n.TryGetDouble(out var p) && p is >= 0 and <= 1)
+                    results.Add(new(q.Id, p >= .5 ? 1 : 0, Math.Max(p, 1 - p)));
+            }
+            else if (a.TryGetProperty("choice", out var c) && c.ValueKind == JsonValueKind.String &&
+                a.TryGetProperty("confidence", out var score) && score.ValueKind == JsonValueKind.Number &&
+                score.TryGetDouble(out var confidence) && confidence is >= 0 and <= 1)
+            {
+                var id = c.GetString()!;
+                if (id.StartsWith("option_", StringComparison.Ordinal) && int.TryParse(id.AsSpan(7), out int index)
+                    && index >= 0 && index < q.Options.Length && id == $"option_{index}")
+                    results.Add(new(q.Id, index, confidence));
+            }
+        }
+        long? Usage(string key) => response.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object &&
+            usage.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var value) &&
+            value >= 0 ? value : null;
+        return new(results.ToArray(), Usage("input_tokens"), Usage("output_tokens"));
+    }
+
+    private async Task<JsonElement> SendAsync(object state, object questions, CancellationToken token) =>
+        (await RequestAsync(state, questions, token, true)).GetProperty("answers");
+
+    private async Task<JsonElement> RequestAsync(object state, object questions, CancellationToken token, bool retry)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
@@ -80,9 +125,9 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector
             })
         };
         request.Headers.Authorization = new("Bearer", apiKey);
-        using var response = await InferenceHttp.SendAsync(client, request, token);
+        using var response = retry ? await InferenceHttp.SendAsync(client, request, token) : await client.SendAsync(request, token);
         response.EnsureSuccessStatusCode();
         using var document = await response.Content.ReadFromJsonAsync<JsonDocument>(token);
-        return document!.RootElement.GetProperty("answers").Clone();
+        return document!.RootElement.Clone();
     }
 }
