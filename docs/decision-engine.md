@@ -18,7 +18,7 @@ Include these fields in a session or goal request. The host accepts the policy o
     "maxRequests": 128,
     "context": { "strategy": "hybrid", "preferLocal": true, "allowGenerativeSummary": false },
     "codeMode": { "enabled": true, "allowScriptDecisions": true, "maxRequests": 16, "maxQuestions": 128, "maxConcurrency": 4 },
-    "batch": { "enabled": true, "maxQuestionsPerRequest": 16 },
+    "batch": { "enabled": true, "maxQuestionsPerRequest": 16, "coalesceReadOnlySubagents": false },
     "cache": { "enabled": true }
   }
 }
@@ -26,7 +26,7 @@ Include these fields in a session or goal request. The host accepts the policy o
 
 Choose `snap` or `jev` with the corresponding host credentials. Omitting the provider keeps the conventional loop. Enabling a provider may send objectives, candidate labels, tool previews, script inputs and evidence to that service. Only enable it for data approved for disclosure. Set `allowScriptDecisions` to false to keep the script callback closed. A read-only worker cannot use it.
 
-Host caps and confidence floors take precedence. A session may tighten a host context strategy, for example by choosing local-only extraction under an explicit hybrid ceiling. It cannot turn on generative compaction or disable local-first behavior when the host forbids it. Omit the context object to retain existing extraction and summary flags. A stricter session can disable routing or direct reads. Routing alone does not control classification, approval, compaction or Goal evaluation.
+Host caps and confidence floors take precedence. A session may tighten a host context strategy, for example by choosing local-only extraction under an explicit hybrid ceiling. It cannot turn on generative compaction or disable local-first behavior when the host forbids it. Omit the context object to retain existing extraction and summary flags. A stricter session can disable routing or direct reads. Routing alone does not control classification, approval, compaction or Goal evaluation. Off takes precedence over shadow, shadow takes precedence over hint, and a session cannot use observation-only mode to apply a route.
 
 ## Tool selection
 
@@ -62,3 +62,37 @@ When both skill selection and reasoning level need a decision, eligible adapters
 Under an explicit decision or hybrid context policy, a long child report can be projected using relevance scores over bounded excerpts. This can disclose those excerpts to the configured decision provider; choose local context to avoid it. The original report remains available to the parent using scoped `subagent_report` reads. Compact excerpts are not independent verification.
 
 Within one Goal run, later attempts skip exact mutating calls known to have completed in the same workspace, but run fresh independent evidence checks. This does not infer semantic equivalence between commands or guarantee exactly-once delivery for an interrupted external request; ambiguous checkpoint recovery still requires review.
+
+### Explicit stock host script authorization
+
+The stock Host does not send script-supplied data to a decision provider by default. Operators can configure `KELPIE_SCRIPT_DECISION_AUTHORIZATION` with the following shape:
+
+```json
+{
+  "providers": ["subq-snap-1.3"],
+  "approvedPayloadSha256": [],
+  "maxEnvelopeBytes": 16384,
+  "resourceVersion": "approved-dataset-revision-1"
+}
+```
+
+An empty approval list sends nothing. This does not disable conventional Code Mode: C# and permitted tools remain available with or without a decision model; only provider calls initiated by scripts are subject to this additional authorization. Approve only known data: calculate the digest with `ScriptDecisionAuthorization.Digest(ScriptDecisionRequest)` over the exact state, IDs, prompts and choices. Editing any of them invalidates approval. The provider name, envelope size, regular script policy, permissions and quotas must also pass. This setting does not grant tools, authorize a price cap, or receive credentials. Direct SDK hosts may provide their own broker authorizer and resource revision. Without a known revision the stock Host does not reuse these script decisions or coalesce child requests.
+
+The portable acceptance fixture approves one complete request, and rejects a changed provider, state, or question:
+
+```csharp
+var request = new ScriptDecisionRequest("fixture", "approved data",
+    [new("a", "approved question", ["one", "two"])]);
+var policy = new ScriptDecisionAuthorization(["fixture"],
+    [ScriptDecisionAuthorization.Digest(request)],
+    ResourceVersion: "approved-at-revision-3");
+policy.Validate();
+```
+
+A script can reproduce that payload through `Decisions.Batch` with the same question ID, options, and state. In production, compute the digest for a reviewed payload and the actual configured adapter ID; do not approve an unknown payload just because a script proposes it.
+
+### Optional read-only sibling coalescing
+
+The host may set `batch.coalesceReadOnlySubagents` to true in its default policy. A session cannot enable it independently. Matching read-only children inside the same root run can then combine questions that use the same batch-capable adapter instance, exact shared state bytes, workspace permission scope and resource epoch, and the same effective policy. Different states, writable children, script decisions and separate workspaces do not share requests. Snap and Jev opt into this shared-state contract; custom adapters must explicitly advertise it.
+
+The short bounded queue uses unique physical IDs and restores each child's logical IDs when returning answers. One physical request reserves the shared budget once. Canceling one child releases its waiter without canceling other children; when all participants cancel, the provider request can be canceled. The queue never expands the smaller host or provider cap. No request state, arguments or credentials are written to coalescing events.

@@ -22,6 +22,7 @@ public sealed partial class Conversation
     public Guid Id { get; private set; } = Guid.NewGuid();
     public string Project { get; }
     public Workspace Permissions { get; }
+    public ScriptDecisionAuthorization? ScriptDecisionAuthorization { get; init; }
     public ApprovalMode Approval { get; }
     public ActionMode Mode { get; private set; }
     public bool Busy { get { lock (sync) return current != null; } }
@@ -37,13 +38,22 @@ public sealed partial class Conversation
         var granted = new Dictionary<string, ReadGrant>(grants, StringComparer.Ordinal);
         var catalog = skills?.ToDictionary();
         var configuredModels = scriptModels?.ToArray();
-        createBranch = () => new Conversation(project, models, granted, mode, advisor, catalog, sandbox, configuredModels, archive);
+        createBranch = () => new Conversation(project, models, granted, mode, advisor, catalog, sandbox, configuredModels, archive)
+            { ScriptDecisionAuthorization = ScriptDecisionAuthorization };
         Project = project;
         Approval = mode;
         Advisor = advisor;
         Permissions = new Workspace(grants, mode,
             async (call, token) => await Ask("approval", call.Resource, token, call.Name) == "approve",
-            clarify: (text, token) => Ask("question", text, token), sandbox: sandbox, models: scriptModels);
+            clarify: (text, token) => Ask("question", text, token), sandbox: sandbox, models: scriptModels)
+        {
+            AuthorizeScriptDecision = (request, token) =>
+            {
+                token.ThrowIfCancellationRequested();
+                return ValueTask.FromResult(ScriptDecisionAuthorization?.Allows(request) ?? true);
+            },
+            DecisionCacheVersion = () => ScriptDecisionAuthorization == null ? "" : ScriptDecisionAuthorization.ResourceVersion
+        };
         Agent = new Session(models, Permissions, advisor, skills, activity => Publish(activity, null), archive: archive);
     }
 

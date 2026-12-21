@@ -4,9 +4,10 @@ using System.Text.Json;
 namespace Kelpie;
 
 // Shared by a root run, including all children and goal attempts.
-internal sealed class DecisionLedger : IDecisionMeter
+internal sealed class DecisionLedger(DecisionCoalescer? coalescer = null) : IDecisionMeter
 {
     private int requests, questions, hits, unknown;
+    internal DecisionCoalescer Coalescer { get; } = coalescer ?? new();
     private readonly Dictionary<string, DecisionRouteHistory> routing = new(StringComparer.Ordinal);
     internal DecisionRouteHistory History(string category)
     {
@@ -75,7 +76,7 @@ internal sealed class DecisionLedger : IDecisionMeter
 }
 
 internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolicy policy, DecisionLedger ledger,
-    Func<Activity, Task> report) : IDecisionEngine
+    Func<Activity, Task> report, Func<DecisionShareScope?>? sharing = null) : IDecisionEngine
 {
     private static readonly DecisionPolicy PolicyForCounters = new();
     public DecisionUsage Usage => ledger.Usage;
@@ -201,58 +202,85 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
             token.ThrowIfCancellationRequested();
             var batch = chunk.Select(g => questions[g.Indices[0]]).ToArray();
             quota?.Request();
-            var bound = policy.MaxCostUsd.HasValue ? (provider as IBoundedDecisionCost)?.MaximumRequestUsd : null;
-            if (!ledger.Reserve(policy, batch.Length, bound))
+            var sharedScope = quota == null &&
+                policy.Batch is { Enabled: true, CoalesceReadOnlySubagents: true } &&
+                Capabilities.SupportsSharedStateBatching && MaxQuestionsPerRequest > 1 ? sharing?.Invoke() : null;
+            var dispatched = sharedScope is { } scope
+                ? await ledger.Coalescer.Enqueue(new(provider, policy, state, scope, MaxQuestionsPerRequest, envelopeLimit),
+                    batch, (merged, ct) => DispatchPhysical(state, merged, null, ct, "subagent"), token)
+                : await DispatchPhysical(state, batch, quota, token, quota == null ? "agent" : "script");
+            token.ThrowIfCancellationRequested();
+            if (dispatched.Batch is not { } response)
             {
-                await Event("decision_budget_exhausted", "request or cost limit");
-                if (quota != null) throw new InvalidOperationException("Decision budget exhausted.");
-                break;
-            }
-            quota?.Meter.Reserve(PolicyForCounters, batch.Length, null);
-
-            using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
-            stop.CancelAfter(TimeSpan.FromSeconds(10));
-            var timer = System.Diagnostics.Stopwatch.StartNew();
-            DecisionBatch? response = null;
-            try
-            {
-                await Event("decision_started", quota == null ? "agent" : "script");
-                response = await provider.BatchAsync(state, batch, stop.Token).WaitAsync(stop.Token);
-                token.ThrowIfCancellationRequested();
-                int accepted = 0;
-                for (var j = 0; j < batch.Length; j++)
-                {
-                    var q = batch[j];
-                    var matches = response.Answers.Where(a => a != null && a.Id == q.Id).Take(2).ToArray();
-                    if (matches.Length != 1 || matches[0] is not { Index: int index, Confidence: >= 0 and <= 1 } answer ||
-                        index < 0 || index >= (q.Options?.Length ?? 2)) continue;
-                    accepted++;
-                    answer = answer with { Fallback = null };
-                    foreach (var i in chunk[j].Indices) result[i] = answer with { Id = questions[i].Id };
-                    if (chunk[j].Key.Length > 0 && cache.Count < 512 && answer.Confidence >= .8)
-                        cache[chunk[j].Key] = answer;
-                }
-                await Event("decision_completed", JsonSerializer.Serialize(new { count = batch.Length, accepted }));
-                await Event("decision_batch_completed", JsonSerializer.Serialize(new { count = batch.Length, response.InputTokens,
-                    response.OutputTokens, response.CostUsd, ms = timer.ElapsedMilliseconds }));
-            }
-            catch (Exception) when (!token.IsCancellationRequested)
-            {
-
                 foreach (var group in chunk)
-                    foreach (var index in group.Indices)
-                        result[index] = result[index] with { Fallback = "provider_unavailable" };
-                await Event("decision_fallback", "timeout or provider error");
+                    foreach (var i in group.Indices)
+                        result[i] = result[i] with { Fallback = dispatched.Fallback };
+                if (dispatched.Fallback == "budget_exhausted")
+                {
+                    if (quota != null) throw new InvalidOperationException("Decision budget exhausted.");
+                    break;
+                }
+                continue;
             }
-            finally
+
+            if (dispatched.Participants > 1)
+                await Event("decision_coalesced", dispatched.Participants.ToString());
+            int accepted = 0;
+            for (var j = 0; j < batch.Length; j++)
             {
-                ledger.Finish(response?.InputTokens, response?.OutputTokens, response?.CostUsd, bound);
-                quota?.Meter.Finish(response?.InputTokens, response?.OutputTokens, response?.CostUsd, null);
+                var q = batch[j];
+                var matches = response.Answers.Where(a => a != null && a.Id == q.Id).Take(2).ToArray();
+                if (matches.Length != 1 || matches[0] is not { Index: int index, Confidence: >= 0 and <= 1 } answer ||
+                    index < 0 || index >= (q.Options?.Length ?? 2)) continue;
+                accepted++;
+                answer = answer with { Fallback = null };
+                foreach (var i in chunk[j].Indices) result[i] = answer with { Id = questions[i].Id };
+                if (chunk[j].Key.Length > 0 && cache.Count < 512 && answer.Confidence >= .8)
+                    cache[chunk[j].Key] = answer;
             }
+            await Event("decision_completed", JsonSerializer.Serialize(new { count = batch.Length, accepted }));
         }
         token.ThrowIfCancellationRequested();
         return result;
     }
+
+    private async Task<DecisionDispatch> DispatchPhysical(string state, DecisionQuestion[] batch, ScriptQuota? quota,
+        CancellationToken token, string source)
+    {
+        token.ThrowIfCancellationRequested();
+        var bound = policy.MaxCostUsd.HasValue ? (provider as IBoundedDecisionCost)?.MaximumRequestUsd : null;
+        if (!ledger.Reserve(policy, batch.Length, bound))
+        {
+            await Event("decision_budget_exhausted", "request or cost limit");
+            return new(null, "budget_exhausted");
+        }
+        quota?.Meter.Reserve(PolicyForCounters, batch.Length, null);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        stop.CancelAfter(TimeSpan.FromSeconds(10));
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        DecisionBatch? response = null;
+        try
+        {
+            await Event("decision_started", source);
+            response = await provider.BatchAsync(state, batch, stop.Token).WaitAsync(stop.Token);
+            token.ThrowIfCancellationRequested();
+            if (response?.Answers == null) return new(null, "provider_unavailable");
+            await Event("decision_batch_completed", JsonSerializer.Serialize(new { count = batch.Length, response.InputTokens,
+                response.OutputTokens, response.CostUsd, ms = timer.ElapsedMilliseconds }));
+            return new(response);
+        }
+        catch (Exception) when (!token.IsCancellationRequested)
+        {
+            await Event("decision_fallback", "timeout or provider error");
+            return new(null, "provider_unavailable");
+        }
+        finally
+        {
+            ledger.Finish(response?.InputTokens, response?.OutputTokens, response?.CostUsd, bound);
+            quota?.Meter.Finish(response?.InputTokens, response?.OutputTokens, response?.CostUsd, null);
+        }
+    }
+
 }
 
 internal sealed class ScriptQuota(ScriptDecisions limits)

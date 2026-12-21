@@ -7,11 +7,14 @@ public sealed class Snap(HttpClient client, string apiKey, double threshold = 0.
     : SystemOne(client, apiKey, threshold, SubQ.SnapModel, "https://api.subq.ai/v1/systemone")
 {
     // Snap 1.3 server limits are larger than the Harness's 16-question physical cap.
-    public override DecisionCapabilities Capabilities { get; } = new(MaxQuestionsPerRequest: 256);
+    public override DecisionCapabilities Capabilities { get; } = new(MaxQuestionsPerRequest: 256, SupportsSharedStateBatching: true);
 }
 
 public sealed class Jev(HttpClient client, string apiKey, double threshold = 0.8)
-    : SystemOne(client, apiKey, threshold, "jev-latest", "https://api.typesafe.ai/v1/systemone");
+    : SystemOne(client, apiKey, threshold, "jev-latest", "https://api.typesafe.ai/v1/systemone")
+{
+    public override DecisionCapabilities Capabilities { get; } = new(SupportsSharedStateBatching: true);
+}
 
 public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolDecisionModel
 {

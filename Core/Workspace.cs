@@ -15,12 +15,21 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     public Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? AuthorizeScriptDecision { get; init; }
     // Hosts with mutable external resources can supply a permission/resource epoch. Null disables reuse.
     public Func<string?>? DecisionCacheVersion { get; init; }
+    private sealed class ResourceEpoch { public long Sequence; }
+    private ResourceEpoch Epoch { get; init; } = new();
     internal Guid ResourceScope { get; init; } = Guid.NewGuid();
+    internal void AdvanceDecisionEpoch() => Interlocked.Increment(ref Epoch.Sequence);
+    internal DecisionShareScope? ShareScope()
+    {
+        var version = DecisionCacheVersion == null ? "" : DecisionCacheVersion();
+        return version is { Length: <= 1024 } ? new(ResourceScope, Volatile.Read(ref Epoch.Sequence), version) : null;
+    }
     internal Workspace ForSubagent(Sandbox? tree = null) => new(tree == null ? resources :
         resources.Where(x => !x.Value.Mutates).ToDictionary(), mode, ask, recommend, clarify, tree ?? Isolation, scriptModels)
         {
             AuthorizeScriptDecision = AuthorizeScriptDecision, DecisionCacheVersion = DecisionCacheVersion,
-            ResourceScope = tree != null && tree.Root != Isolation.Root ? Guid.NewGuid() : ResourceScope
+            ResourceScope = tree != null && tree.Root != Isolation.Root ? Guid.NewGuid() : ResourceScope,
+            Epoch = tree != null && tree.Root != Isolation.Root ? new() : Epoch
         };
     public void Reset() { Scripts.Clear(); Todos.Clear(); }
 

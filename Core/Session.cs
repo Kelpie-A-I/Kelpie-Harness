@@ -137,7 +137,11 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         bool affectsDecisions = mutates || call.Name is "todo" or "subagent" or "subagent_start";
         var replay = mutates && !options.ReadOnly ? options.GoalReplay : null;
         var resourceScope = workspace.Isolation.Root ?? workspace.ResourceScope.ToString("N");
-        if (affectsDecisions) options.Engine?.Invalidate();
+        if (affectsDecisions)
+        {
+            options.Engine?.Invalidate();
+            if (mutates) workspace.AdvanceDecisionEpoch();
+        }
         Result result;
         try
         {
@@ -190,7 +194,11 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         finally
         {
             // A tool may change external state before returning an error or cancellation.
-            if (affectsDecisions) options.Engine?.Invalidate();
+            if (affectsDecisions)
+            {
+                options.Engine?.Invalidate();
+                if (mutates) workspace.AdvanceDecisionEpoch();
+            }
         }
         result = result with { Id = call.Id, Tool = call.Name };
         await EmitAsync(new("tool_execution_end", Message: result, Call: call));
@@ -284,10 +292,15 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         var policy = DefaultDecisionPolicy?.Restrict(options.DecisionPolicy) ?? options.DecisionPolicy ?? new();
         policy.Validate();
         var ledger = options.Ledger ?? new DecisionLedger();
+        bool mayShare = options.IsDelegate ? options.SharedBatchAllowedByHost :
+            DefaultDecisionPolicy?.Batch is { Enabled: true, CoalesceReadOnlySubagents: true };
+        Func<DecisionShareScope?>? sharing = mayShare && options.IsDelegate && options.ReadOnly
+            ? workspace.ShareScope : null;
         var engine = advisor is IBatchDecisionModel provider && !options.EvaluationOnly
-            ? new DecisionEngine(provider, policy, ledger, EmitAsync) : null;
+            ? new DecisionEngine(provider, policy, ledger, EmitAsync, sharing) : null;
         var metered = MeteredAdvisor.Wrap(advisor, ledger, policy, EmitAsync);
-        options = options with { Ledger = ledger, Engine = engine, Metered = metered, DecisionPolicy = policy };
+        options = options with { Ledger = ledger, Engine = engine, Metered = metered, DecisionPolicy = policy,
+            SharedBatchAllowedByHost = mayShare };
         if (policy.Context is { } strategy)
             options = options with { ExtractContext = strategy.Strategy != "generative",
                 SummarizeOverflow = strategy.Strategy == "generative" || strategy.Strategy == "hybrid" && strategy.AllowGenerativeSummary };

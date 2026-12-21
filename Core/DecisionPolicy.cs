@@ -11,7 +11,8 @@ public enum DecisionOperation { None = 0, Binary = 1, Choice = 2 }
 
 public sealed record DecisionCapabilities(
     DecisionOperation Operations = DecisionOperation.Binary | DecisionOperation.Choice,
-    int MaxQuestionsPerRequest = 16, int MaxOptionsPerQuestion = 2500, int MaxEnvelopeBytes = 262144)
+    int MaxQuestionsPerRequest = 16, int MaxOptionsPerQuestion = 2500, int MaxEnvelopeBytes = 262144,
+    bool SupportsSharedStateBatching = false)
 {
     internal static DecisionCapabilities From(IBatchDecisionModel provider)
     {
@@ -60,7 +61,8 @@ public sealed record ScriptDecisions(bool Enabled = true, bool AllowScriptDecisi
     int MaxRequests = 16, int MaxQuestions = 128, int MaxConcurrency = 4);
 public sealed record DecisionContext(string Strategy = "hybrid", bool AllowGenerativeSummary = false, bool PreferLocal = true);
 public sealed record DecisionCache(bool Enabled = true);
-public sealed record DecisionBatchPolicy(bool Enabled = true, int MaxQuestionsPerRequest = 16);
+public sealed record DecisionBatchPolicy(bool Enabled = true, int MaxQuestionsPerRequest = 16,
+    bool CoalesceReadOnlySubagents = false);
 
 public sealed record DecisionPolicy(string Routing = "adaptive", bool AllowDirectReads = true,
     double DirectConfidence = .95, double RoutingConfidence = .8, int MaxConsecutiveDirectCalls = 1,
@@ -75,8 +77,10 @@ public sealed record DecisionPolicy(string Routing = "adaptive", bool AllowDirec
         var scripts = requested.Scripts;
         return requested with
         {
-            Routing = Routing == "adaptive" || requested.Routing == "off" ? requested.Routing : Routing,
-            AllowDirectReads = AllowDirectReads && requested.AllowDirectReads,
+            Routing = Routing == "off" || requested.Routing == "off" ? "off" :
+                Routing == "shadow" || requested.Routing == "shadow" ? "shadow" :
+                Routing == "hint" || requested.Routing == "hint" ? "hint" : "adaptive",
+            AllowDirectReads = AllowDirectReads && requested.AllowDirectReads && Routing != "hint",
             DirectConfidence = Math.Max(DirectConfidence, requested.DirectConfidence),
             RoutingConfidence = Math.Max(RoutingConfidence, requested.RoutingConfidence),
             MaxConsecutiveDirectCalls = Math.Min(MaxConsecutiveDirectCalls, requested.MaxConsecutiveDirectCalls),
@@ -86,7 +90,8 @@ public sealed record DecisionPolicy(string Routing = "adaptive", bool AllowDirec
                 Math.Min(Scripts.MaxRequests, scripts.MaxRequests), Math.Min(Scripts.MaxQuestions, scripts.MaxQuestions),
                 Math.Min(Scripts.MaxConcurrency, scripts.MaxConcurrency)),
             Cache = new(Cache?.Enabled != false && requested.Cache?.Enabled != false),
-            Batch = new(Batch?.Enabled != false && requested.Batch?.Enabled != false, Math.Min(BatchSize, requested.BatchSize)),
+            Batch = new(Batch?.Enabled != false && requested.Batch?.Enabled != false, Math.Min(BatchSize, requested.BatchSize),
+                Batch?.CoalesceReadOnlySubagents == true && requested.Batch?.CoalesceReadOnlySubagents != false),
             Context = RestrictContext(Context, requested.Context)
         };
     }

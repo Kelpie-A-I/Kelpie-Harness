@@ -102,6 +102,15 @@ internal sealed class DecisionContracts : HttpMessageHandler
             ceiling.Restrict(new(Context: new("generative", AllowGenerativeSummary: true))).Context is { Strategy: "local" },
             "Session context overrides may remove capabilities but cannot relax the host policy");
 
+        string[] routingModes = ["adaptive", "hint", "shadow", "off"];
+        foreach (var host in routingModes)
+        foreach (var session in routingModes)
+        {
+            var restricted = new DecisionPolicy(host).Restrict(new(session));
+            check(restricted.Routing == routingModes[Math.Max(Array.IndexOf(routingModes, host), Array.IndexOf(routingModes, session))],
+                $"Routing policy cannot apply routes when either side selects observation-only or off ({host}/{session})");
+        }
+
         var merged = new DecisionPolicy("off", false, CodeMode: new(AllowScriptDecisions:false, MaxRequests: 1))
             .Restrict(new DecisionPolicy());
         check(!merged.AllowDirectReads && merged.Routing == "off" &&

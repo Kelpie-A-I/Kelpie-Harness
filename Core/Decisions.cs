@@ -68,6 +68,7 @@ public sealed record TurnOptions(string? Model = null, string[]? Skills = null,
     internal DecisionEngine? Engine { get; init; }
     internal DecisionLedger? Ledger { get; init; }
     internal bool IsDelegate { get; init; }
+    internal bool SharedBatchAllowedByHost { get; init; }
     internal GoalReplayJournal? GoalReplay { get; init; }
     internal int GoalAttempt { get; init; }
     internal string? ContextCacheVersion { get; init; } = "";

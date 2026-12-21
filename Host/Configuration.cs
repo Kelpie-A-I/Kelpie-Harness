@@ -88,8 +88,17 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
         var skills = Bindings.Load(grants, client);
         var profiles = Models();
         var fallback = profiles.FirstOrDefault(p => p.Value.Automatic).Key ?? "savant";
+        var authorization = ScriptDecisionAuthorization.DenyAll;
+        if (Environment.GetEnvironmentVariable("KELPIE_SCRIPT_DECISION_AUTHORIZATION") is string authorizationJson)
+        {
+            authorization = System.Text.Json.JsonSerializer.Deserialize<ScriptDecisionAuthorization>(authorizationJson,
+                new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)
+                { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow })
+                ?? throw new ArgumentException("Expected script decision authorization.");
+            authorization.Validate();
+        }
         var conversation = new Conversation(project, new ModelCatalog(fallback, profiles), grants, mode,
-            advisor, skills, sandbox, archive: archive);
+            advisor, skills, sandbox, archive: archive) { ScriptDecisionAuthorization = authorization };
         if (Environment.GetEnvironmentVariable("KELPIE_DECISION_POLICY") is string json)
         {
             var policy = System.Text.Json.JsonSerializer.Deserialize<DecisionPolicy>(json,
