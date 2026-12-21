@@ -36,6 +36,11 @@ jobs:
           fi
           bwrap --unshare-user --ro-bind / / /usr/bin/true
           dotnet run --no-build -c Release --project Checks
+      - name: Benchmark native Code Mode fixtures
+        if: runner.os == 'Linux'
+        shell: bash
+        timeout-minutes: 4
+        run: dotnet run --no-build -c Release --project Checks -- --offline-bench-native
       - name: Exercise desktop isolation
         if: runner.os != 'Linux'
         run: dotnet run --no-build -c Release --project Checks -- --native
