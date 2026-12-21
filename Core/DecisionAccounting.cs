@@ -23,7 +23,7 @@ internal class MeteredAdvisor(IDecisionModel inner, DecisionLedger ledger, Decis
         _ => new MeteredAdvisor(inner, ledger, policy, notify)
     };
 
-    private async Task<T> Run<T>(string point, int count, Func<Task<T>> run, CancellationToken token)
+    private async Task<T> Run<T>(string point, int count, Func<CancellationToken, Task<T>> run, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         var bound = policy.MaxCostUsd.HasValue ? (inner as IBoundedDecisionCost)?.MaximumRequestUsd : null;
@@ -39,7 +39,9 @@ internal class MeteredAdvisor(IDecisionModel inner, DecisionLedger ledger, Decis
         try
         {
             await notify(new("decision_started", point));
-            var result = await run().WaitAsync(token);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(TimeSpan.FromSeconds(10));
+            var result = await run(deadline.Token).WaitAsync(deadline.Token);
             await notify(new("decision_completed", point));
             return result;
         }
@@ -58,10 +60,10 @@ internal class MeteredAdvisor(IDecisionModel inner, DecisionLedger ledger, Decis
     public Task<string?> ChooseAsync(Choice choice, CancellationToken token) =>
         inner is IBatchDecisionModel && choice.Options.Count == 1 && choice.Point == Decision.Model
             ? Task.FromResult<string?>(choice.Options[0])
-            : Run(choice.Point.ToString(), 1, () => inner.ChooseAsync(choice, token), token);
+            : Run(choice.Point.ToString(), 1, ct => inner.ChooseAsync(choice, ct), token);
 
     public Task<Retention?[]> SelectAsync(string objective, IReadOnlyList<ToolPreview> operations, CancellationToken token) =>
         inner is IContextSelector selector
-            ? Run("Context", operations.Count * 2, () => selector.SelectAsync(objective, operations, token), token)
+            ? Run("Context", operations.Count * 2, ct => selector.SelectAsync(objective, operations, ct), token)
             : Task.FromResult(new Retention?[operations.Count]);
 }

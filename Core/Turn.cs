@@ -60,8 +60,8 @@ internal static class Turn
         if (options.CodeMode != CodeExposure.Off)
             catalog["codemode"] = "Run a C# async body. Use await Tools.Read(\"note\"), Tools.Call(name,args), AllTools, SearchTools, Text, Store, Load<T> and return. No host filesystem or network.";
         if (options.CodeMode != CodeExposure.Off && !options.ReadOnly &&
-            options.Engine?.Policy.Scripts is { Enabled: true, AllowScriptDecisions: true })
-            catalog["codemode"] += " Decisions.Available exposes async decision helpers: Decisions.SelectMany(objective,string[]), Choose(prompt,string[]), Classify(text,string[]), Evaluate(question,text), Rank(prompt,string[]) and Batch(DecisionQuestion[],state). Prefer local filters for exact matches.";
+            workspace.Isolation.Scope != SandboxScope.ReadOnly && options.Engine?.ScriptEnabled == true)
+            catalog["codemode"] += " Decisions.Available exposes async decision helpers: Decisions.SelectMany(objective,string[]), Choose(prompt,string[]), Classify(text,string[]), Evaluate(question,text), Rank(prompt,string[]) and Batch(DecisionQuestion[],string state = \"\"). Use new DecisionQuestion(stringId,prompt,stringOptions) and read DecisionAnswer.Index (nullable int, zero-based). Prefer local filters for exact matches.";
         var selected = options.Skills;
         if (selected == null && skills.Count > 0)
         {

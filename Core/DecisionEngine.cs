@@ -63,6 +63,9 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
         var marginal = rates.Input * (1 - fraction) + (rates.Read ?? rates.Input) * fraction;
         return price * (decisionChars / 4m + 80) < inputSize * marginal;
     }
+    internal bool ScriptEnabled => policy.MaxRequests > 0 &&
+        policy.Scripts is { Enabled: true, AllowScriptDecisions: true, MaxRequests: > 0, MaxQuestions: > 0 } &&
+        (policy.MaxCostUsd == null || provider is IBoundedDecisionCost);
     internal bool Routes => provider is IToolDecisionModel;
     private readonly ConcurrentDictionary<string, DecisionAnswer> cache = new();
     private long revision;

@@ -73,6 +73,18 @@ internal static class DecisionChecks
                 "Read-only scripts cannot send decision requests");
             return;
         }
+        var approvals = 0;
+        var executions = 0;
+        var guarded = new Workspace(new Dictionary<string, ReadGrant>
+        {
+            ["note"] = new(_ => { executions++; return Task.FromResult("private"); }, MandatoryConfirmation: true)
+        }, ApprovalMode.FullAccess, (_, _) => { approvals++; return Task.FromResult(false); });
+        var guardedSession = new Session(new("test", new Dictionary<string, ModelProfile> { ["test"] = new(new Recorder(), true) }),
+            guarded, new Advisor("read note"));
+        await guardedSession.RunAsync("Inspect the resource", new(), ct).ToArrayAsync(ct);
+        check(approvals == 1 && executions == 0, "Direct reads cannot override denied mandatory confirmation");
+        check(!new DecisionEngine(advisor, new(MaxRequests: 0), new(), _ => Task.CompletedTask).ScriptEnabled,
+            "A zero host budget disables script decisions");
         foreach (var (selection, expected, mode, confidence) in new[]
         {
             ("read note", "Direct", "adaptive", 1d),

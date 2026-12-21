@@ -90,7 +90,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             foreach (var pair in extraTools ?? new Dictionary<string, string>()) tools.TryAdd(pair.Key, pair.Value);
             return await Scripts.Run(call, tools, readOnly ? [] : scriptModels,
                 nestedDispatch ?? ((nested, ct) => ExecuteAsync(nested, ct, readOnly, advisor, report)), token,
-                !readOnly && decisions is DecisionEngine { Policy.Scripts: { Enabled: true, AllowScriptDecisions: true } } e ? e : null);
+                !readOnly && decisions is DecisionEngine { ScriptEnabled: true } e ? e : null);
         }
         try
         {
