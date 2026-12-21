@@ -250,8 +250,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         policy.Validate();
         var ledger = options.Ledger ?? new DecisionLedger();
         var engine = advisor is IBatchDecisionModel provider && !options.EvaluationOnly
-            ? new DecisionEngine(provider, policy, ledger, a => EmitAsync(a).GetAwaiter().GetResult()) : null;
-        var metered = MeteredAdvisor.Wrap(advisor, ledger, policy, a => EmitAsync(a).GetAwaiter().GetResult());
+            ? new DecisionEngine(provider, policy, ledger, EmitAsync) : null;
+        var metered = MeteredAdvisor.Wrap(advisor, ledger, policy, EmitAsync);
         options = options with { Ledger = ledger, Engine = engine, Metered = metered, DecisionPolicy = policy };
         if (policy.Context is { } strategy)
             options = options with { ExtractContext = strategy.Strategy != "generative",

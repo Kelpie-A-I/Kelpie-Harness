@@ -24,7 +24,7 @@ internal static class DecisionSdkBench
                 $"Ticket {round}-{i}: " + ((i + round) % 2 == 0 ? "Unable to reset password." : "Refund invoice paid twice.")).ToArray();
             var workspace = new Workspace(new Dictionary<string, ReadGrant>
                 { ["tickets"] = new(_ => Task.FromResult(JsonSerializer.Serialize(docs)), false) });
-            var engine = new DecisionEngine(advisor, new(), new(), _ => { });
+            var engine = new DecisionEngine(advisor, new(), new(), _ => Task.CompletedTask);
             var source = """
                 var tickets = JsonSerializer.Deserialize<string[]>(await Tools.Read("tickets"));
                 var labels = new[] { "authentication", "billing" };

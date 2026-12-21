@@ -20,7 +20,7 @@ internal static class CodeComparison
         {
             var mode = variants[(round + offset) % variants.Length];
             var tickets = Enumerable.Range(0,5).Select(i => (round + i) % 2 == 0 ?
-                "I forgot my password and cannot sign in" : "The invoice charged me twice").ToArray();
+                $"Ticket {i}: I forgot my password and cannot sign in" : $"Ticket {i}: The invoice charged me twice").ToArray();
             var expected = string.Concat(tickets.Select(t => t.Contains("password") ? "A" : "B"));
             int reads = 0;
             var grants = tickets.Index().ToDictionary(x => "ticket" + x.Index,
@@ -54,10 +54,11 @@ internal static class CodeComparison
             var usage = events.Select(e => e.Measured).OfType<Usage>().ToArray();
             var valid = error == null && reads == 5 && session.History.LastOrDefault() is Assistant a && a.Text.Trim() == expected;
             var decisions = session.DecisionUsage;
-            var compliant = !semantic || decisions?.Questions == 5 && decisions.Requests == (mode == "batch" ? 1 : 5);
+            var logical = events.Where(e => e.Kind == "decision_script_questions").Select(e => int.Parse(e.Detail)).ToArray();
+            var compliant = !semantic || logical.Sum() == 5 && logical.Length == (mode == "batch" ? 1 : 5);
             all &= valid && compliant;
             process.Refresh();
-            Console.WriteLine(JsonSerializer.Serialize(new { round, mode, valid, compliant, error, reads, decisions,
+            Console.WriteLine(JsonSerializer.Serialize(new { round, mode, valid, compliant, error, reads, decisions, logical,
                 requests = budget.Count - start, ms = watch.ElapsedMilliseconds,
                 inferences = usage.Length, tools = events.Count(x => x.Kind == "tool_execution_start"),
                 input = usage.Sum(x => x.InputTokens), output = usage.Sum(x => x.OutputTokens), cached = usage.Sum(x => x.CachedTokens),

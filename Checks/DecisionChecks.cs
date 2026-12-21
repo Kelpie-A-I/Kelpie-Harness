@@ -36,14 +36,14 @@ internal static class DecisionChecks
         using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var ct = stop.Token;
         var advisor = new Advisor("yes");
-        var engine = new DecisionEngine(advisor, new(), new(), _ => { });
+        var engine = new DecisionEngine(advisor, new(), new(), _ => Task.CompletedTask);
         var batch = Enumerable.Range(0, 33).Select(i => new DecisionQuestion(i.ToString(), $"Question {i}")).ToArray();
         var answers = await engine.Query("", batch, ct, reusable: true);
         await engine.Query("", batch, ct, reusable: true);
         check(answers.Select(a => a.Id).SequenceEqual(batch.Select(q => q.Id)) && engine.Usage is
             { Requests: 3, Hits: 33, Tokens: 30 }, "Decision batches preserve order, split at 16 and reuse matching inputs");
         var budget = new DecisionLedger();
-        var capped = new DecisionEngine(advisor, new(MaxRequests: 1), budget, _ => { });
+        var capped = new DecisionEngine(advisor, new(MaxRequests: 1), budget, _ => Task.CompletedTask);
         await Task.WhenAll(Enumerable.Range(0, 16).Select(i => Task.Run(() => capped.Query(i.ToString(), batch, ct))));
         check(budget.Usage.Requests == 1, "Concurrent requests respect the shared decision cap");
         if (native)

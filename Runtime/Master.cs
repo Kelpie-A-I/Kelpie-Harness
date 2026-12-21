@@ -59,7 +59,7 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
         var policy = worker.Agent.DefaultDecisionPolicy?.Restrict(options.DecisionPolicy) ?? options.DecisionPolicy ?? new();
         var ledger = new DecisionLedger();
         options = options with { Ledger = ledger, DecisionPolicy = policy };
-        var reviewer = MeteredAdvisor.Wrap(advisor ?? worker.Advisor, ledger, policy, a => worker.Notify(a.Kind, a.Detail));
+        var reviewer = MeteredAdvisor.Wrap(advisor ?? worker.Advisor, ledger, policy, a => { worker.Notify(a.Kind, a.Detail); return Task.CompletedTask; });
         var timer = Stopwatch.StartNew();
         var prompt = objective + "\nCompletion criteria:\n" + string.Join("\n", checks.Select(c => c.Requirement));
         var attempt = prompt;

@@ -22,7 +22,7 @@ public sealed partial class Session
             if (consecutive > 0 || !policy.ShouldRoute(catalog.Count, remaining, previous == prompt && history.LastOrDefault() is not Result { Tool: "find", Success: true }))
             {
                 consecutive = 0;
-                engine.Event("decision_skipped", "unchanged objective or limits");
+                await engine.Event("decision_skipped", "unchanged objective or limits");
                 return pass;
             }
             previous = prompt;
@@ -68,7 +68,7 @@ public sealed partial class Session
             if (policy.Routing == "adaptive" && !engine.WorthRouting(rates, hitRate, inputSize,
                 state.Length + (exact ? 128 : choices.Sum(c => c.Label.Length))))
             {
-                engine.Event("decision_skipped", "estimated decision cost or recent provider latency");
+                await engine.Event("decision_skipped", "estimated decision cost or recent provider latency");
                 return pass;
             }
             var question = exact
@@ -89,7 +89,7 @@ public sealed partial class Session
             else proposed = new(forceSupported && arg == null ? RoutingMode.Forced : RoutingMode.Hint, namePicked);
             if (policy.Routing == "shadow")
             {
-                engine.Event("decision_skipped", "shadow:" + proposed.Mode);
+                await engine.Event("decision_skipped", "shadow:" + proposed.Mode);
                 return pass;
             }
             if (proposed.Call is { } call)

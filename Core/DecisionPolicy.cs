@@ -6,6 +6,8 @@ public sealed record DecisionAnswer(string Id, int? Index, double Confidence);
 public sealed record DecisionBatch(DecisionAnswer[] Answers, long? InputTokens = null, long? OutputTokens = null, decimal? CostUsd = null);
 public sealed record DecisionUsage(int Requests, int Questions, long Tokens, int UnknownUsage, int Hits, decimal? CostUsd);
 
+// Only trusted providers with a guaranteed upper bound can spend against a hard cap.
+public interface IBoundedDecisionCost { decimal MaximumRequestUsd { get; } }
 public interface IBatchDecisionModel : IDecisionModel
 {
     string DecisionModelId { get; }

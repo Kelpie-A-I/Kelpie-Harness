@@ -6,7 +6,7 @@ namespace Kelpie;
 internal sealed class Compaction(ToolArchive? archive)
 {
     private readonly RollingSummary rolling = new();
-    public Guid Id { get; } = Guid.NewGuid();
+    public Guid Id { get; private init; } = Guid.NewGuid();
     private readonly Dictionary<int, Retention?> cache = [];
     private readonly Dictionary<int, OutputDigest> digests = [];
     private string? lastObjective;
@@ -37,7 +37,7 @@ internal sealed class Compaction(ToolArchive? archive)
         var strategy = options.DecisionPolicy?.Context;
         if (strategy is { Strategy: "hybrid", PreferLocal: true } && selector != null)
         {
-            var local = await new Compaction(archive).ProjectAsync(history, objective,
+            var local = await new Compaction(archive) { Id = Id }.ProjectAsync(history, objective,
                 options with { SummarizeOverflow = false }, null, model, usage, token);
             if (Estimate(local) <= options.ContextTokenBudget) return local;
         }

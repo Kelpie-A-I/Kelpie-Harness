@@ -10,13 +10,13 @@ public static class DecisionAccounting
 }
 
 internal class MeteredAdvisor(IDecisionModel inner, DecisionLedger ledger, DecisionPolicy policy,
-    Action<Activity> notify) : IDecisionModel, IContextSelector
+    Func<Activity, Task> notify) : IDecisionModel, IContextSelector
 {
     private sealed class ParallelAdvisor(IDecisionModel inner, DecisionLedger ledger, DecisionPolicy policy,
-        Action<Activity> notify) : MeteredAdvisor(inner, ledger, policy, notify), IConcurrentDecisions;
+        Func<Activity, Task> notify) : MeteredAdvisor(inner, ledger, policy, notify), IConcurrentDecisions;
 
     internal static IDecisionModel? Wrap(IDecisionModel? inner, DecisionLedger ledger, DecisionPolicy policy,
-        Action<Activity> notify) => inner switch
+        Func<Activity, Task> notify) => inner switch
     {
         null => null,
         IConcurrentDecisions => new ParallelAdvisor(inner, ledger, policy, notify),
@@ -26,9 +26,10 @@ internal class MeteredAdvisor(IDecisionModel inner, DecisionLedger ledger, Decis
     private async Task<T> Run<T>(string point, int count, Func<Task<T>> run, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (!ledger.Reserve(policy, count))
+        var bound = policy.MaxCostUsd.HasValue ? (inner as IBoundedDecisionCost)?.MaximumRequestUsd : null;
+        if (!ledger.Reserve(policy, count, bound))
         {
-            notify(new("decision_budget_exhausted", point));
+            await notify(new("decision_budget_exhausted", point));
             throw new InvalidOperationException("Decision budget exhausted.");
         }
         var previous = DecisionAccounting.Observer.Value;
@@ -37,20 +38,20 @@ internal class MeteredAdvisor(IDecisionModel inner, DecisionLedger ledger, Decis
         DecisionAccounting.Observer.Value = (i, o, usd) => (input, output, price) = (i, o, usd);
         try
         {
-            notify(new("decision_started", point));
+            await notify(new("decision_started", point));
             var result = await run().WaitAsync(token);
-            notify(new("decision_completed", point));
+            await notify(new("decision_completed", point));
             return result;
         }
         catch
         {
-            notify(new("decision_fallback", point));
+            await notify(new("decision_fallback", point));
             throw;
         }
         finally
         {
             DecisionAccounting.Observer.Value = previous;
-            ledger.Finish(input, output, price);
+            ledger.Finish(input, output, price, bound);
         }
     }
 
