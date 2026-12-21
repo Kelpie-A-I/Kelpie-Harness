@@ -7,8 +7,9 @@ namespace Kelpie.Providers;
 
 public sealed class Chat(HttpClient client, Uri endpoint, string model, string? key = null,
     Func<CancellationToken, Task<string>>? resolveKey = null, bool useCacheId = false,
-    string? budgetField = null, bool includeUsage = false, bool commandCode = false) : ILanguageModel
+    string? budgetField = null, bool includeUsage = false, bool commandCode = false) : ILanguageModel, IToolChoiceProvider
 {
+    public bool SupportsToolChoice => !commandCode && !endpoint.IsLoopback;
     private static object Encode(Message message) => message switch
     {
         Instructions system => new { role = "system", content = system.Text },
@@ -59,6 +60,8 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             payload["reasoning_effort"] = effort;
         if (useCacheId && instructions?.CacheId is string cacheId) payload["prompt_cache_key"] = cacheId;
         if (includeUsage) payload["stream_options"] = new { include_usage = true };
+        if (payload.ContainsKey("tools") && SupportsToolChoice && history.OfType<Instructions>().FirstOrDefault()?.ToolChoice is string selection)
+            payload["tool_choice"] = selection == "none" ? "none" : new { type = "function", function = new { name = selection } };
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
             Content = JsonContent.Create(payload)

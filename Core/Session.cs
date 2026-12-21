@@ -293,6 +293,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     throw new ArgumentException("Requested reserve exceeds the configured model context.");
                 options = options with { ContextTokenBudget = limitTokens };
             }
+            var canForce = profile.Provider is IToolChoiceProvider { SupportsToolChoice: true } &&
+                profile.Cache.Strategy != CacheStrategy.Ephemeral;
+            var router = new Router();
             if (budget != null) profile = profile with { Provider = budget.Track(profile.Provider) };
             options = options with { Model = name };
             await EmitAsync(new("model", name));
@@ -347,19 +350,38 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 List<ReadCall> calls = [];
                 await EmitAsync(new("message_start", Message: new Assistant("", [])));
                 var todos = workspace.Todos.Snapshot;
-                Message[] requestContext = [guidance, .. context, .. pending];
+                var turnGuide = guidance;
+                if (engine?.Routes == true && policy.Routing is "adaptive" or "shadow" && iterations < options.MaxTurns)
+                {
+                    var route = await router.Select(engine, guidance, pending.OfType<User>().LastOrDefault()?.Text ?? prompt,
+                        workspace, skills, pending, canForce && guidance.ThinkingTokens == null,
+                        hooks?.PrepareRequest == null && guidance.ThinkingTokens == null,
+                        options.MaxCalls - ids.Count, token);
+                    await EmitAsync(new("tool_routed", route.Mode.ToString()));
+                    if (route.Call is { } direct)
+                    {
+                        if (!ids.Add(direct.Id)) throw new InvalidDataException("Duplicate direct call.");
+                        calls.Add(direct);
+                        await EmitAsync(new("direct_tool_executed", direct.Name));
+                    }
+                    if (route.Mode == RoutingMode.Hint) turnGuide = guidance with { SuggestedRoute = route.Tool };
+                    if (route.Mode is RoutingMode.Forced or RoutingMode.None)
+                        turnGuide = guidance with { ToolChoice = route.Tool };
+                }
+                Message[] requestContext = [turnGuide, .. context, .. pending];
                 // Hints are transient, untrusted data. Keep permissions and skill instructions
                 // in the system prefix and never write hints back into canonical history.
-                if (guidance.SuggestedRoute != null || todos.Count != 0 || agents is { Length: > 0 })
+                if (turnGuide.SuggestedRoute != null || todos.Count != 0 || agents is { Length: > 0 })
                 {
                     Dictionary<string, object> hints = [];
-                    if (guidance.SuggestedRoute is string route) hints["suggestedRoute"] = route;
+                    if (turnGuide.SuggestedRoute is string route) hints["suggestedRoute"] = route;
                     if (todos.Count > 0) hints["sessionTasks"] = todos;
                     if (agents is { Length: > 0 }) hints["savedAgents"] = agents;
                     int index = Array.FindLastIndex(requestContext, m => m is User);
                     if (index >= 0 && requestContext[index] is User user)
                         requestContext[index] = user with { TurnData = System.Text.Json.JsonSerializer.Serialize(hints) };
                 }
+                if (calls.Count == 0)
                 await foreach (var item in StreamWithRecovery(name, profile, !ReferenceEquals(context, history), requestContext, prompt, token))
                 {
                     token.ThrowIfCancellationRequested();

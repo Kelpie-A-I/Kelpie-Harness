@@ -109,6 +109,7 @@ catch (OperationCanceledException)
     Check(interrupted.History.Count == 0, "Cancellation interrupts reads and discards partial turns");
 }
 
+await DecisionChecks.Run(Check, false);
 await Integration.Run(Check);
 await WindowChecks.Run(Check);
 await SubagentChecks.Run(Check);
@@ -148,6 +149,7 @@ using var retryClient = new HttpClient(transient) { BaseAddress = new Uri("https
 var recovered = await new Ollama(retryClient, "fixture").StreamAsync([new User("test")], default).ToArrayAsync();
 Check(transient.Attempts == 3 && recovered.OfType<Delta>().Single().Text == "ok", "Rate limits retry the same payload before streaming");
 if (args is ["--portable"]) return;
+await DecisionChecks.Run(Check, true);
 await Modes.Run(Check);
 await Workflows.Run(Check);
 

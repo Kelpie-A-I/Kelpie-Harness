@@ -1,0 +1,94 @@
+using System.Runtime.CompilerServices;
+using Kelpie;
+
+internal static class DecisionChecks
+{
+    private sealed class Advisor(string selection, double confidence = 1) : IToolDecisionModel
+    {
+        public int Count;
+        public string DecisionModelId => "fixture";
+        public Task<string?> ChooseAsync(Choice choice, CancellationToken token) => Task.FromResult<string?>(null);
+        public Task<DecisionBatch> BatchAsync(string state, IReadOnlyList<DecisionQuestion> questions, CancellationToken token)
+        {
+            Interlocked.Increment(ref Count);
+            return Task.FromResult(new DecisionBatch(questions.Reverse().Select(q =>
+                new DecisionAnswer(q.Id, q.Options == null ? 1 : Array.IndexOf(q.Options, selection), confidence)).ToArray(), 10, 0));
+        }
+    }
+
+    private sealed class Recorder : ILanguageModel, IToolChoiceProvider
+    {
+        public bool SupportsToolChoice => true;
+        public string? Choice;
+        public string? Hint;
+        public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
+            [EnumeratorCancellation] CancellationToken token)
+        {
+            await Task.Yield();
+            Choice = history.OfType<Instructions>().First().ToolChoice;
+            Hint = history.OfType<User>().Last().TurnData;
+            yield return new Delta("done");
+        }
+    }
+
+    public static async Task Run(Action<bool,string> check, bool native)
+    {
+        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var ct = stop.Token;
+        var advisor = new Advisor("yes");
+        var engine = new DecisionEngine(advisor, new(), new(), _ => { });
+        var batch = Enumerable.Range(0, 33).Select(i => new DecisionQuestion(i.ToString(), $"Question {i}")).ToArray();
+        var answers = await engine.Query("", batch, ct, reusable: true);
+        await engine.Query("", batch, ct, reusable: true);
+        check(answers.Select(a => a.Id).SequenceEqual(batch.Select(q => q.Id)) && engine.Usage is
+            { Requests: 3, Hits: 33, Tokens: 30 }, "Decision batches preserve order, split at 16 and reuse matching inputs");
+        var budget = new DecisionLedger();
+        var capped = new DecisionEngine(advisor, new(MaxRequests: 1), budget, _ => { });
+        await Task.WhenAll(Enumerable.Range(0, 16).Select(i => Task.Run(() => capped.Query(i.ToString(), batch, ct))));
+        check(budget.Usage.Requests == 1, "Concurrent requests respect the shared decision cap");
+        if (native)
+        {
+            var workspace = new Workspace(new Dictionary<string, ReadGrant>());
+            var script = new ReadCall("script", "codemode", """
+                var first = await Decisions.Choose("Select yes", new[] { "yes", "no" });
+                var list = await Decisions.SelectMany("match", new[] { "one", "two" });
+                var rank = await Decisions.Rank("match", list);
+                var ok = await Decisions.Evaluate("Is it true?", "true");
+                var type = await Decisions.Classify("data", new[] { "yes", "no" });
+                return $"{first}/{type}/{ok}/{rank.Length}";
+                """);
+            var result = await workspace.ExecuteAsync(script, ct, decisions: engine);
+            check(result.Success && result.Text == "yes/yes/True/2", "Decision SDK runs inside the isolated C# worker: " + result.Text);
+            var denied = await workspace.ExecuteAsync(script with { Resource = "return Decisions.Available;" }, ct, true, decisions: engine);
+            check(denied.Success && denied.Text.Equals("false", StringComparison.OrdinalIgnoreCase),
+                "Read-only scripts cannot send decision requests");
+            return;
+        }
+        foreach (var (selection, expected, mode, confidence) in new[]
+        {
+            ("read note", "Direct", "adaptive", 1d),
+            ("read note", "Hint", "adaptive", .9),
+            ("read note", "Passthrough", "shadow", 1d),
+            ("read note", "Passthrough", "adaptive", .5),
+            ("read secret", "Passthrough", "adaptive", 1d),
+            ("Answer without tools", "None", "adaptive", 1d),
+            ("Let the model fill arguments for codemode", "Forced", "adaptive", 1d)
+        })
+        {
+            int reads = 0;
+            var workspace = new Workspace(new Dictionary<string, ReadGrant>
+            {
+                ["note"] = new(_ => { reads++; return Task.FromResult("hello"); }, false),
+                ["secret"] = new(_ => throw new Exception("Unexpected mutation"), false, Mutates: true)
+            });
+            List<Activity> events = [];
+            var llm = new Recorder();
+            var session = new Session(new("test", new Dictionary<string, ModelProfile> { ["test"] = new(llm, true) }),
+                workspace, new Advisor(selection, confidence), report: events.Add);
+            await session.RunAsync("Read note", new() { DecisionPolicy = new(Routing: mode) }, ct).ToArrayAsync(ct);
+            check(events.First(e => e.Kind == "tool_routed").Detail == expected && reads == (expected == "Direct" ? 1 : 0)
+                && llm.Choice == (expected == "Forced" ? "codemode" : expected == "None" ? "none" : null) &&
+                (expected != "Hint" || llm.Hint?.Contains("read") == true), $"Decision route {expected} ({mode}, {confidence}, {selection})");
+        }
+    }
+}

@@ -20,7 +20,11 @@ internal static class Turn
         Task<string?> SelectSkill() => advisor.Suggest(Decision.Skills,
             prompt + "\n" + JsonSerializer.Serialize(descriptions), descriptions.Keys.Append("(none)"), token);
         Task<string?> SelectEffort() => advisor.Suggest(Decision.Reasoning, prompt, supported, token);
-        var routing = advisor.Suggest(Decision.Routing, prompt, tools.Concat(catalog.Keys.Order(StringComparer.Ordinal)), token);
+        var useHint = options.DecisionPolicy?.Routing != "off" &&
+            (options.Engine?.Routes != true || options.DecisionPolicy?.Routing == "hint");
+        var candidates = options.CodeMode == CodeExposure.Only ? new[] { "codemode" } :
+            tools.Concat(catalog.Keys.Order(StringComparer.Ordinal)).Concat(options.CodeMode == CodeExposure.Off ? [] : ["codemode"]);
+        var routing = useHint ? advisor.Suggest(Decision.Routing, prompt, candidates, token) : Task.FromResult<string?>(null);
         bool parallel = advisor is IConcurrentDecisions;
         var skillTask = parallel && options.Skills == null && skills.Count > 0 ? SelectSkill() : null;
         var effortTask = parallel && profile.SupportsReasoning && options.Reasoning == null ? SelectEffort() : null;
@@ -55,6 +59,9 @@ internal static class Turn
         }
         if (options.CodeMode != CodeExposure.Off)
             catalog["codemode"] = "Run a C# async body. Use await Tools.Read(\"note\"), Tools.Call(name,args), AllTools, SearchTools, Text, Store, Load<T> and return. No host filesystem or network.";
+        if (options.CodeMode != CodeExposure.Off && !options.ReadOnly &&
+            options.Engine?.Policy.Scripts is { Enabled: true, AllowScriptDecisions: true })
+            catalog["codemode"] += " Decisions.Available exposes async Decide helpers: Decisions.SelectMany(objective,string[]), Choose(prompt,string[]), Classify(text,string[]), Evaluate(question,text), Rank(prompt,string[]) and Batch(DecisionQuestion[],state). Prefer local filters for exact matches.";
         var selected = options.Skills;
         if (selected == null && skills.Count > 0)
         {

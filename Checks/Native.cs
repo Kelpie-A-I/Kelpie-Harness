@@ -5,6 +5,7 @@ internal static class Native
 {
     public static async Task Run(Action<bool, string> check)
     {
+        await DecisionChecks.Run(check, true);
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var folder = Directory.CreateTempSubdirectory("kelpie-native-").FullName;
         if (OperatingSystem.IsMacOS() && folder.StartsWith("/var/", StringComparison.Ordinal)) folder = "/private" + folder;
