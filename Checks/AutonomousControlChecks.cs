@@ -29,6 +29,7 @@ internal static class AutonomousControlChecks
         internal int Disposed => Volatile.Read(ref disposed);
         internal SurfaceAction[] Actions { get { lock (sync) return actions.ToArray(); } }
         internal Hold? NextAction { get; set; }
+        internal Action? Capturing { get; set; }
 
         internal void Change(string revision, string? context = "local-window", string? name = null)
         {
@@ -68,6 +69,7 @@ internal static class AutonomousControlChecks
         {
             token.ThrowIfCancellationRequested();
             Interlocked.Increment(ref captures);
+            Capturing?.Invoke();
             return Task.FromResult(new ControlScreenshot("image/png", Convert.FromBase64String(
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0xoAAAAASUVORK5CYII=")));
         }
@@ -218,6 +220,12 @@ internal static class AutonomousControlChecks
         check(await RejectAsync(() => lease.CaptureAsync(false, default)) && driver.Captures == 0 &&
             (await lease.CaptureAsync(true, default)).MediaType == "image/png" && driver.Captures == 1,
             "Each point-in-time screenshot needs separate explicit consent and an authorized bounded capture");
+        var imageView = await lease.ObserveAsync(default);
+        check(await RejectAsync(() => lease.CaptureAsync(true, default, expectedView: Guid.NewGuid())) &&
+            driver.Captures == 1, "A model cannot receive a screenshot for a stale accessibility view");
+        driver.Capturing = () => driver.Change("r8", "new-image-context");
+        check(await RejectAsync(() => lease.CaptureAsync(true, default, expectedView: imageView.Id)) &&
+            driver.Captures == 2, "A visual context capture is discarded if its surface changes during capture");
     }
 
     private static async Task WorkspaceBroker(Action<bool, string> check)

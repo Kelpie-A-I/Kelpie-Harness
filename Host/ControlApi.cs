@@ -14,7 +14,8 @@ internal static class ControlApi
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     public sealed record CaptureRequest([property: JsonRequired] bool Consent);
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    public sealed record Intent(string Text, string? Model = null, string? DecisionModel = null);
+    public sealed record Intent(string Text, string? Model = null, string? DecisionModel = null,
+        bool ShareScreenshotWithModel = false);
 
     private static readonly JsonSerializerOptions StreamJson = new(JsonSerializerDefaults.Web)
         { Converters = { new JsonStringEnumConverter() } };
@@ -78,15 +79,17 @@ internal static class ControlApi
                 }, "application/x-ndjson"));
             }));
         api.MapPost("/{id:guid}/intent", (Guid id, Intent intent, ControlRegistry registry, Configuration config, CancellationToken token) =>
-            With(registry, id, lease => Interpret(lease, intent, config, token)));
+            With(registry, id, lease => Interpret(lease, intent, config, true, token)));
+        api.MapPost("/{id:guid}/action-intent", (Guid id, Intent intent, ControlRegistry registry, Configuration config, CancellationToken token) =>
+            With(registry, id, lease => Interpret(lease, intent, config, false, token)));
     }
 
-    private static async Task<IResult> Interpret(ControlLease lease, Intent intent, Configuration config, CancellationToken token)
+    private static async Task<IResult> Interpret(ControlLease lease, Intent intent, Configuration config, bool forSky, CancellationToken token)
     {
-        if (string.IsNullOrWhiteSpace(intent.Text) || intent.Text.Length > 4000)
+        if (string.IsNullOrWhiteSpace(intent.Text) || intent.Text.Length > ControlIntent.MaxInput)
             throw new ArgumentException("Expected a bounded text or transcribed instruction.");
-        if (!lease.Status.SkyAttached) throw new ControlUnavailableException("Sky is not attached to this session.");
-        var command = intent.Text.Trim().TrimEnd('.', '!', '?').ToLowerInvariant() switch
+        if (forSky && !lease.Status.SkyAttached) throw new ControlUnavailableException("Sky is not attached to this session.");
+        var command = !forSky ? null : intent.Text.Trim().TrimEnd('.', '!', '?').ToLowerInvariant() switch
         {
             "stop" or "para" or "pare" or "parar" => ControlSignal.Stop,
             "pause" or "pausa" or "pausar" => ControlSignal.Pause,
@@ -97,10 +100,15 @@ internal static class ControlApi
         if (command.HasValue) return Results.Ok(new { status = "control", control = lease.Signal(command.Value) });
         var profiles = config.Models();
         var key = intent.Model ?? profiles.FirstOrDefault(entry => entry.Value.Automatic).Key;
-        if (key == null || !profiles.TryGetValue(key, out var profile))
-            throw new ControlUnavailableException("Select a configured chat model for Sky.");
+        ModelProfile? profile = key == null ? null : profiles.GetValueOrDefault(key);
+        if (intent.Model != null && profile == null)
+            throw new ControlUnavailableException("The requested control chat model is unavailable.");
+        if (!lease.AllowsActions) throw new ControlUnavailableException("The attached control session is read-only.");
+        if (intent.ShareScreenshotWithModel &&
+            (intent.Model == null || profile?.SupportsImages != true || !lease.AllowsScreenshot))
+            throw new ControlUnavailableException("Sharing one screenshot requires a capture-enabled session and an explicitly selected image-capable chat model.");
         IBatchDecisionModel? advisor = null;
-        if (lease.DecisionProvider != null && intent.DecisionModel != null &&
+        if (!intent.ShareScreenshotWithModel && lease.DecisionProvider != null && intent.DecisionModel != null &&
             config.DecisionModels().TryGetValue(intent.DecisionModel, out var decision))
         {
             var price = config.Prices.GetValueOrDefault(intent.DecisionModel);
@@ -109,20 +117,26 @@ internal static class ControlApi
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(20));
         long input = 0, output = 0;
-        var resolved = await lease.PlanSkyAsync(async (view, ct) =>
+        DecisionUsage? decisionUsage = null;
+        var policy = config.ConfiguredDecisionPolicy;
+        async Task<(ControlIntentResolution Answer, ControlRequest? Command)> Resolve(ControlView view, CancellationToken ct)
         {
-            var choice = await SkyIntent.ResolveAsync(intent.Text, view.Elements, profile.Provider, advisor,
-                lease.DecisionProvider, ct, usage: usage =>
+            var choice = await ControlIntent.ResolveAsync(intent.Text, view.Elements, profile?.Provider, advisor,
+                lease.DecisionProvider, ct, policy, usage =>
                 {
                     input += usage.InputTokens;
                     output += usage.OutputTokens;
                     return Task.CompletedTask;
-                });
+                }, usage => decisionUsage = usage,
+                intent.ShareScreenshotWithModel ? ct => lease.CaptureAsync(true, ct, forSky, view.Id) : null);
             ControlRequest? action = choice.Status == "selection" && choice.ElementId != null && choice.Verb.HasValue
                 ? new(view.Id, choice.ElementId, choice.Verb.Value, choice.Text) : null;
-            return (Answer: choice, Command: action);
-        }, deadline.Token);
-        return Results.Ok(new { resolved.Answer.Status, resolved.Answer.Source, proposal = resolved.Proposal, usage = new { input, output } });
+            return (choice, action);
+        }
+        var resolved = forSky ? await lease.PlanSkyAsync(Resolve, deadline.Token) :
+            await lease.PlanSurfaceAsync(Resolve, deadline.Token);
+        return Results.Ok(new { resolved.Answer.Status, resolved.Answer.Source, proposal = resolved.Proposal,
+            usage = new { input, output, decisions = decisionUsage } });
     }
 
     private static Task<IResult> With(ControlRegistry registry, Guid id, Func<ControlLease, Task<IResult>> action) =>

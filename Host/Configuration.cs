@@ -181,15 +181,20 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
             advisor, skills, sandbox, archive: archive, subagentProfiles: subagentProfiles.Snapshot,
             decisionIdentity: decision == null ? null : new(decision.Provider, decision.Model, target),
             telemetryPrices: Prices) { ScriptDecisionAuthorization = authorization };
-        if (Environment.GetEnvironmentVariable("KELPIE_DECISION_POLICY") is string json)
-        {
-            var policy = System.Text.Json.JsonSerializer.Deserialize<DecisionPolicy>(json,
-                new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)
-                { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow })
-                ?? throw new ArgumentException("Expected decision policy.");
-            policy.Validate();
-            conversation.Agent.DefaultDecisionPolicy = policy;
-        }
+        conversation.Agent.DefaultDecisionPolicy = ConfiguredDecisionPolicy;
         return conversation;
+    }
+
+    internal DecisionPolicy ConfiguredDecisionPolicy => ReadDecisionPolicy();
+
+    private static DecisionPolicy ReadDecisionPolicy()
+    {
+        if (Environment.GetEnvironmentVariable("KELPIE_DECISION_POLICY") is not string json) return new();
+        var policy = System.Text.Json.JsonSerializer.Deserialize<DecisionPolicy>(json,
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)
+            { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow })
+            ?? throw new ArgumentException("Expected decision policy.");
+        policy.Validate();
+        return policy;
     }
 }

@@ -9,7 +9,7 @@ internal static class ControlConfiguration
         string? CaptureLibrary = null);
     private sealed record Target(string Id, string Owner, [property: JsonRequired] ControlTargetKind Kind, Browser? Browser = null,
         Desktop? Desktop = null, bool AllowActions = false, bool AllowScreenshot = false, string? DecisionProvider = null,
-        ControlVerb[]? Actions = null);
+        ControlVerb[]? Actions = null, bool ScreenObservations = false, string? ObservationDecisionProvider = null);
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -66,7 +66,8 @@ internal static class ControlConfiguration
             key = $"desktop:{desktop.ProcessId}:{desktop.ProcessInstance}:{desktop.WindowId}";
         }
         else throw new InvalidDataException("Control targets must use an explicitly attached visible browser or a dedicated desktop window.");
-        return new(entry.Id, entry.Owner, entry.Kind, key, adapter, entry.AllowActions, entry.AllowScreenshot, entry.DecisionProvider, entry.Actions);
+        return new(entry.Id, entry.Owner, entry.Kind, key, adapter, entry.AllowActions, entry.AllowScreenshot,
+            entry.DecisionProvider, entry.Actions, entry.ScreenObservations, entry.ObservationDecisionProvider);
     }
 
     private static string TrustedFile(string file, string? workspace, long cap)

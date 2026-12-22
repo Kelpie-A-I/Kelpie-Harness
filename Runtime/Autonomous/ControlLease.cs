@@ -25,6 +25,7 @@ public sealed class ControlLease
     private bool pendingSky;
     private bool actionInProgress;
     private int observingSky;
+    private int interpreting;
 
     internal ControlLease(ControlTarget target, ControlTargetInfo info, SemaphoreSlim surface, ControlOpen options,
         TimeProvider clock)
@@ -50,6 +51,8 @@ public sealed class ControlLease
     public DateTimeOffset ExpiresAt { get; }
     public bool IsDesktop => info.Kind is ControlTargetKind.PersonalDesktop or ControlTargetKind.DedicatedVm;
     public string? DecisionProvider => target.DecisionProvider;
+    internal bool ScreenObservations => target.ScreenObservations;
+    internal string? ObservationDecisionProvider => target.ObservationDecisionProvider;
 
     public ControlStatus Status
     {
@@ -183,34 +186,36 @@ public sealed class ControlLease
         finally { surface.Release(); }
     }
 
-    public async Task<ControlView> ObserveAsync(CancellationToken token, bool sky = false)
+    public Task<ControlView> ObserveAsync(CancellationToken token, bool sky = false) =>
+        ObserveAsync(Enter(sky), token);
+
+    private Task<ControlView> ObserveAsync(Epoch epoch, CancellationToken token) =>
+        SurfaceCall(epoch, ct => ObserveCoreAsync(epoch, ct), token);
+
+    private async Task<ControlView> ObserveCoreAsync(Epoch epoch, CancellationToken token)
     {
-        var epoch = Enter(sky);
-        return await SurfaceCall(epoch, async ct =>
+        lock (sync)
         {
-            lock (sync)
+            Verify(epoch);
+            if (pending != null && scene != null) return Copy(scene.View);
+        }
+        var observation = await target.Adapter.ObserveAsync(token);
+        token.ThrowIfCancellationRequested();
+        var elements = Normalize(observation);
+        var title = observation.Title == null ? null : Scrub(observation.Title, 200);
+        lock (sync)
+        {
+            Verify(epoch);
+            if (pending != null && scene != null) return Copy(scene.View);
+            if (scene != null && Equivalent(scene, observation, title, elements))
             {
-                Verify(epoch, sky);
-                if (pending != null && scene != null) return Copy(scene.View);
-            }
-            var observation = await target.Adapter.ObserveAsync(ct);
-            ct.ThrowIfCancellationRequested();
-            var elements = Normalize(observation);
-            var title = observation.Title == null ? null : Scrub(observation.Title, 200);
-            lock (sync)
-            {
-                Verify(epoch, sky);
-                if (pending != null && scene != null) return Copy(scene.View);
-                if (scene != null && Equivalent(scene, observation, title, elements))
-                {
-                    scene = scene with { Revision = observation.Revision };
-                    return Copy(scene.View);
-                }
-                scene = new(observation.Revision, observation.Context, new(Guid.NewGuid(), title, elements));
-                pending = null;
+                scene = scene with { Revision = observation.Revision };
                 return Copy(scene.View);
             }
-        }, token);
+            scene = new(observation.Revision, observation.Context, new(Guid.NewGuid(), title, elements));
+            pending = null;
+            return Copy(scene.View);
+        }
     }
 
     private ControlElement[] Normalize(SurfaceObservation value)
@@ -334,14 +339,20 @@ public sealed class ControlLease
             finally { lock (sync) actionInProgress = false; }
         }, token);
 
-    public Task<ControlScreenshot> CaptureAsync(bool consent, CancellationToken token)
+    public Task<ControlScreenshot> CaptureAsync(bool consent, CancellationToken token, bool sky = false,
+        Guid? expectedView = null)
     {
         if (!consent || !AllowsScreenshot)
             throw new ControlUnavailableException("A point-in-time screenshot requires explicit consent and an enabled capability.");
-        return SurfaceCall(Enter(), async ct =>
+        var epoch = Enter(sky);
+        return SurfaceCall(epoch, async ct =>
         {
+            if (expectedView is Guid before && (await ObserveCoreAsync(epoch, ct)).Id != before)
+                throw new ControlUnavailableException("The observed surface changed before capturing visual context.");
             var screenshot = await target.Adapter.CaptureAsync(ct);
             ct.ThrowIfCancellationRequested();
+            if (expectedView is Guid after && (await ObserveCoreAsync(epoch, ct)).Id != after)
+                throw new ControlUnavailableException("The observed surface changed while capturing visual context.");
             if (screenshot.MediaType != "image/png" || screenshot.Bytes is not { Length: > 8 and <= 4194304 } data ||
                 !data.AsSpan(0, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }))
                 throw new InvalidDataException("Control adapter returned an invalid PNG capture.");
@@ -377,26 +388,53 @@ public sealed class ControlLease
     }
 
     public Task<T> ResolveSkyAsync<T>(Func<ControlView, CancellationToken, Task<T>> resolve, CancellationToken token) =>
-        EvaluateSkyAsync(resolve, static answer => answer, token);
+        EvaluateAsync(resolve, static answer => answer, static _ => false, true, token);
 
     public Task<(T Answer, ControlReview? Proposal)> PlanSkyAsync<T>(
         Func<ControlView, CancellationToken, Task<(T Answer, ControlRequest? Command)>> resolve, CancellationToken token) =>
-        EvaluateSkyAsync(resolve, answer => (answer.Answer,
-            answer.Command == null ? null : ProposeInner(answer.Command, true)), token);
+        PlanAsync(resolve, true, token);
 
-    private async Task<TResult> EvaluateSkyAsync<T, TResult>(Func<ControlView, CancellationToken, Task<T>> resolve,
-        Func<T, TResult> settle, CancellationToken token)
+    public Task<(T Answer, ControlReview? Proposal)> PlanSurfaceAsync<T>(
+        Func<ControlView, CancellationToken, Task<(T Answer, ControlRequest? Command)>> resolve, CancellationToken token) =>
+        PlanAsync(resolve, false, token);
+
+    private async Task<(T Answer, ControlReview? Proposal)> PlanAsync<T>(
+        Func<ControlView, CancellationToken, Task<(T Answer, ControlRequest? Command)>> resolve, bool forSky,
+        CancellationToken token)
     {
-        var epoch = Enter(sky: true);
-        var view = await ObserveAsync(token, sky: true);
+        if (Interlocked.CompareExchange(ref interpreting, 1, 0) != 0)
+            throw new ControlUnavailableException("An action intent is already being interpreted.");
+        try
+        {
+            lock (sync)
+            {
+                Active(forSky);
+                if (!AllowsActions || pending != null || actionInProgress)
+                    throw new ControlUnavailableException("The session cannot accept a new action intent.");
+            }
+            return await EvaluateAsync(resolve, answer => (answer.Answer,
+                answer.Command == null ? null : ProposeInner(answer.Command, forSky)),
+                static answer => answer.Command != null, forSky, token);
+        }
+        finally { Volatile.Write(ref interpreting, 0); }
+    }
+
+    private async Task<TResult> EvaluateAsync<T, TResult>(Func<ControlView, CancellationToken, Task<T>> resolve,
+        Func<T, TResult> settle, Func<T, bool> refresh, bool forSky, CancellationToken token)
+    {
+        var epoch = Enter(forSky);
+        var view = await ObserveAsync(epoch, token);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, epoch.Token, epoch.SkyToken);
-        lock (sync) Verify(epoch, sky: true);
+        lock (sync) Verify(epoch);
         var result = await resolve(view, linked.Token).WaitAsync(linked.Token);
         linked.Token.ThrowIfCancellationRequested();
+        if (refresh(result)) await ObserveAsync(epoch, linked.Token);
         lock (sync)
         {
-            Verify(epoch, sky: true);
-            if (scene?.View.Id != view.Id) throw new ControlUnavailableException("The observed surface changed while interpreting the intent.");
+            Verify(epoch);
+            linked.Token.ThrowIfCancellationRequested();
+            if (scene?.View.Id != view.Id)
+                throw new ControlUnavailableException("The observed surface changed while interpreting the intent.");
             return settle(result);
         }
     }

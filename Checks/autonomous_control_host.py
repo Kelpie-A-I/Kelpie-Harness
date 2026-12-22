@@ -33,6 +33,11 @@ class Peer:
         self.actions = []
         self.screenshots = []
         self.model_calls = []
+        self.decision_calls = []
+        self.screen_calls = []
+        self.decision_mode = 'select'
+        self.browser_model_waiting = Event()
+        self.browser_model_release = Event()
         self.conversation_results = []
         self.model_waiting = Event()
         self.model_release = Event()
@@ -54,7 +59,8 @@ class Peer:
             if method == "Accessibility.getFullAXTree" and args == {"frameId": "main"}:
                 return {"nodes": [{"frameId": "main", "ignored": False, "backendDOMNodeId": backend,
                                    "role": {"value": "button"}, "name": {"value": self.labels[target]},
-                                   "properties": []} for backend in self.backends[target]]}
+                                   "properties": ([{"name": "focused", "value": {"value": True}}]
+                                                  if backend == 56 else [])} for backend in self.backends[target]]}
             if method == "Page.createIsolatedWorld" and args == {"frameId": "main", "worldName": "kelpie-control"}:
                 return {"executionContextId": 7}
             if method == "DOM.resolveNode" and args == {"backendNodeId": 42, "executionContextId": 7}:
@@ -74,18 +80,57 @@ class Peer:
     def ollama(self, request):
         messages = request["messages"]
         assert request["model"] == "fixture-main"
-        assert all("images" not in row for row in messages)
+        visual = "Inspect this fixture screenshot"
         if request["tools"]:
+            assert all("images" not in row for row in messages)
             return self.conversation(request["tools"], messages)
         state = json.loads(messages[-1]["content"])
-        assert state["controls"][0]["name"] == "Save draft", state
+        if "questions" in state:
+            assert all("images" not in row for row in messages)
+            observed = json.loads(state["state"])
+            assert "Export summary" in observed["result"] and "Exercise the attached browser control." in observed["purpose"]
+            self.screen_calls.append("session_model")
+            answers = [{"id": q["id"], "index": 0 if q["id"] == "instructions" else 1,
+                        "confidence": .99} for q in state["questions"]]
+            return {"message": {"content": json.dumps(answers)}, "done": True}
+        assert state["controls"][0]["name"] in ("Save draft", "Export summary"), state
+        if state["transcript"] == visual:
+            assert messages[-1]["images"] == [base64.b64encode(PNG).decode()], messages[-1].keys()
+        else:
+            assert all("images" not in row for row in messages)
         with self.lock:
             self.model_calls.append(state["transcript"])
         if state["transcript"] == "Block the fixture interpreter":
             self.model_waiting.set()
             self.model_release.wait(8)
+        if state["transcript"] == "Block the browser interpreter":
+            self.browser_model_waiting.set()
+            self.browser_model_release.wait(8)
         answer = {"status": "selection", "id": state["controls"][0]["id"], "verb": "activate"}
         return {"message": {"content": json.dumps(answer)}, "done": True}
+
+    def decision(self, request):
+        assert request["model"] == "fixture-advisor", request["model"]
+        state = json.loads(request["state"])
+        if "result" in state:
+            assert "Export summary" in state["result"] and "Exercise the attached browser control." in state["purpose"]
+            assert len(request["questions"]) == 3 and all(q["type"] == "noul" for q in request["questions"].values())
+            self.screen_calls.append("decision_model")
+            return 200, {"answers": {"q_0": {"noul": .99}, "q_1": {"noul": .99}, "q_2": {"noul": .01}}}
+        assert state["operation"] == "activate" and len(state["candidates"]) == 2, state
+        assert all(set(item) == {"id", "role", "focused"} for item in state["candidates"]), state
+        assert state["candidates"][1]["focused"], state
+        question = request["questions"]["q_0"]
+        assert question["type"] == "choice" and question["criteria"] == {
+            "option_0": "abstain", "option_1": "target-1", "option_2": "target-2"
+        }, question
+        with self.lock:
+            self.decision_calls.append(state)
+            mode = self.decision_mode
+        if mode == "outage":
+            return 503, {"error": "fixture unavailable"}
+        return 200, {"answers": {"q_0": {"choice": "option_2" if mode == "select" else "option_0",
+                                         "confidence": .99}}, "usage": {"input_tokens": 5, "output_tokens": 1}}
 
     def conversation(self, tool_specs, messages):
         tools = {tool["function"]["name"] for tool in tool_specs}
@@ -103,7 +148,7 @@ class Peer:
         elif len(current) == 1:
             assert current[0]["tool_name"] == "control_observe", current
             result = json.loads(current[0]["content"])
-            assert result["Success"] and "untrusted data" in result["Text"]
+            assert result["Success"] and "untrusted data" in result["Text"] and "Advisory screen" in result["Text"]
             map_ = json.loads(result["Text"].split("\n", 1)[1])
             item, = [item for item in map_["elements"] if item["name"] == "Export summary"]
             name, args = "control_act", {"view": map_["id"], "elementId": item["id"], "verb": "Activate"}
@@ -124,12 +169,28 @@ class FixtureHandler(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        assert self.path == "/api/chat"
-        size = int(self.headers["Content-Length"])
-        assert 0 < size <= 65536
-        request = json.loads(self.rfile.read(size))
-        data = json.dumps(self.server.peer.ollama(request)).encode() + b"\n"
-        self.send_response(200)
+        assert self.path in ("/api/chat", "/systemone")
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            payload = bytearray()
+            while True:
+                size = int(self.rfile.readline(16).strip(), 16)
+                if size == 0:
+                    assert self.rfile.read(2) == b"\r\n"
+                    break
+                assert 0 < size <= 65536 - len(payload)
+                payload.extend(self.rfile.read(size))
+                assert self.rfile.read(2) == b"\r\n"
+        else:
+            size = int(self.headers["Content-Length"])
+            assert 0 < size <= 65536
+            payload = self.rfile.read(size)
+        request = json.loads(payload)
+        if self.path == "/systemone":
+            status, result = self.server.peer.decision(request)
+        else:
+            status, result = 200, self.server.peer.ollama(request)
+        data = json.dumps(result).encode() + b"\n"
+        self.send_response(status)
         self.send_header("Content-Type", "application/x-ndjson")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -193,8 +254,9 @@ def desktop_fixture(directory):
     cli = directory / "fixture-desktop"
     audit = directory / "desktop-clicks"
     cursor_audit = directory / "desktop-cursors"
+    twins = directory / "desktop-twins"
     cli.write_text(f"#!{Path(sys.executable).resolve()}\n" + f"audit = {str(audit)!r}\n" +
-                   f"cursor_audit = {str(cursor_audit)!r}\n" + """
+                   f"cursor_audit = {str(cursor_audit)!r}\ntwins = {str(twins)!r}\n" + """
 import json
 import os
 from pathlib import Path
@@ -242,15 +304,17 @@ elif command == "snapshot":
                     "--max-depth=16", "--interactive-only", "--timeout-ms=3000"]
     maps = Path(os.environ["AGENT_DESKTOP_HOME"]) / "sessions" / session / "snapshots" / "sfixture1"
     maps.mkdir(parents=True, exist_ok=True)
-    (maps / "refmap.json").write_text(json.dumps({"inner": {
-        "@e1": {"source_app": "Synthetic Notes", "source_window_id": "window-21", "pid": 47,
-                "process_instance": "generation-a", "role": "button", "native_id": {"kind": "fixture", "value": "save"},
-                "available_actions": ["Click"]}
-    }}))
+    first = {"source_app": "Synthetic Notes", "source_window_id": "window-21", "pid": 47,
+             "process_instance": "generation-a", "role": "button", "native_id": {"kind": "fixture", "value": "save"},
+             "available_actions": ["Click"]}
+    refs = {"@e1": first}
+    children = [{"role": "button", "name": "Save draft", "ref_id": "@sfixture1:e1", "available_actions": ["Click"]}]
+    if Path(twins).exists():
+        refs["@e2"] = dict(first, native_id={"kind": "fixture", "value": "save-focused"})
+        children.append(dict(children[0], ref_id="@sfixture1:e2", states=["focused"]))
+    (maps / "refmap.json").write_text(json.dumps({"inner": refs}))
     data = {"app": "Synthetic Notes", "snapshot_id": "sfixture1", "complete": True,
-            "window": {"id": "window-21", "title": "Drafts"},
-            "tree": {"role": "window", "children": [{"role": "button", "name": "Save draft",
-                       "ref_id": "@sfixture1:e1", "available_actions": ["Click"]}]}}
+            "window": {"id": "window-21", "title": "Drafts"}, "tree": {"role": "window", "children": children}}
 elif command == "click":
     assert args == ["@sfixture1:e1", "--timeout-ms=0"]
     if overlay:
@@ -276,7 +340,8 @@ class HostSmoke:
         port = server.server_port
         targets = [
             {"id": "code", "owner": "alpha", "kind": "KelpieCodeBrowser", "allowActions": True,
-             "allowScreenshot": True, "browser": {"endpoint": f"ws://127.0.0.1:{port}/devtools/page/embedded-test",
+             "allowScreenshot": True, "decisionProvider": "fixture-advisor", "screenObservations": True,
+             "observationDecisionProvider": "fixture-advisor", "browser": {"endpoint": f"ws://127.0.0.1:{port}/devtools/page/embedded-test",
                                                   "targetId": "embedded-test", "visible": True}},
             {"id": "browser", "owner": "beta", "kind": "KelpieAgentBrowser", "allowActions": False,
              "browser": {"endpoint": f"ws://127.0.0.1:{port}/devtools/page/agent-test",
@@ -284,20 +349,27 @@ class HostSmoke:
         ]
         if self.desktop:
             targets.append({"id": "virtual", "owner": "alpha", "kind": "DedicatedVm", "allowActions": True,
-                            "desktop": {"executable": str(self.desktop[0]), "application": "Synthetic Notes",
+                            "decisionProvider": "fixture-advisor", "desktop": {"executable": str(self.desktop[0]), "application": "Synthetic Notes",
                                         "windowId": "window-21", "processId": 47, "processInstance": "generation-a"}})
         config, models = directory / "targets.json", directory / "models.json"
+        decisions = directory / "decisions.json"
+        decisions.write_text(json.dumps({
+            "decision-fixture": {"provider": "custom", "model": "fixture-advisor",
+                                 "endpoint": f"http://127.0.0.1:{port}/systemone"},
+            "wrong-advisor": {"provider": "custom", "model": "different-advisor",
+                              "endpoint": f"http://127.0.0.1:{port}/systemone"}
+        }), encoding="utf-8")
         config.write_text(json.dumps(targets), encoding="utf-8")
         models.write_text(json.dumps({"fixture": {"Provider": "ollama", "Model": "fixture-main",
                                                   "Endpoint": f"http://127.0.0.1:{port}/api/chat",
-                                                  "Automatic": True}}), encoding="utf-8")
+                                                  "Automatic": True, "SupportsImages": True}}), encoding="utf-8")
         keep = ("HOME", "PATH", "USERPROFILE", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR", "SystemRoot", "WINDIR",
                 "DOTNET_ROOT", "DOTNET_CLI_HOME", "LANG", "LC_ALL")
         self.env = {name: os.environ[name] for name in keep if name in os.environ}
         if sys.platform.startswith("linux"):
             self.env.update(DISPLAY=":97", XDG_SESSION_TYPE="x11")
         self.env.update(KELPIE_SESSION_TOKEN=self.secret, KELPIE_CONTROL_TARGETS=str(config),
-                        KELPIE_PROFILES=str(models), KELPIE_SUBAGENT_PROFILES=str(directory / "profiles"))
+                        KELPIE_PROFILES=str(models), KELPIE_DECISION_PROFILES=str(decisions), KELPIE_SUBAGENT_PROFILES=str(directory / "profiles"))
 
     def call(self, method, path, expected=200, obj=None, authorized=True, binary=False, first_line=False):
         headers = {"Content-Type": "application/json"}
@@ -343,6 +415,7 @@ class HostSmoke:
                 raise AssertionError(f"{exc}\nHost output:\n{log_path.read_text(errors='replace')[-12000:]}") from exc
             finally:
                 self.peer.model_release.set()
+                self.peer.browser_model_release.set()
                 if host.poll() is None:
                     host.terminate()
                     try:
@@ -420,7 +493,30 @@ class HostSmoke:
         assert reordered["id"] != first["id"], (first, reordered)
         self.peer.set_order("embedded-test", [42])
 
+        self.call("POST", agent + "/action-intent", 409, {"text": "click Agent draft"})
+        self.intent_paths(code, "Export summary", "action-intent")
+        self.peer.set_order("embedded-test", [42])
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(self.call, "POST", code + "/action-intent", 409,
+                                 {"text": "Block the browser interpreter", "model": "fixture"})
+            try:
+                assert self.peer.browser_model_waiting.wait(5)
+                self.call("POST", code + "/action-intent", 409, {"text": "click Export summary"})
+                self.peer.replace_document("embedded-test")
+            finally:
+                self.peer.browser_model_release.set()
+            future.result(timeout=4)
+        self.call("POST", code + "/action-intent", 409,
+                  {"text": "Inspect this fixture screenshot", "shareScreenshotWithModel": True})
+        screenshots = len(self.peer.screenshots)
+        visual = self.call("POST", code + "/action-intent", obj={"text": "Inspect this fixture screenshot",
+                           "model": "fixture", "decisionModel": "decision-fixture", "shareScreenshotWithModel": True})
+        assert visual["source"] == "session_model" and visual["usage"]["decisions"] is None
+        assert len(self.peer.screenshots) == screenshots + 1
+        self.confirm(code, visual["proposal"], False)
         self.native_session(code_id)
+        self.native_session(code_id, "decision-fixture")
+        assert self.peer.screen_calls == ["session_model", "decision_model"]
         self.phase(code, "Pause", "paused")
         self.observe(code, 409)
         self.phase(code, "Resume", "active")
@@ -431,15 +527,55 @@ class HostSmoke:
         state = self.call("GET", code)
         assert state["phase"].lower() == "stopped"
         self.observe(code, 409)
-        assert self.peer.actions == ["embedded-test", "embedded-test"]
+        assert self.peer.actions == ["embedded-test"] * 3
         self.phase(agent, "Stop", "stopped")
 
-    def native_session(self, code_id):
+    def intent_paths(self, path, name, route):
+        endpoint = path + "/" + route
+        if name == "Export summary":
+            self.peer.set_order("embedded-test", [42, 56])
+        else:
+            (self.directory / "desktop-twins").touch()
+        request = {"text": "click " + name, "model": "fixture"}
+        calls = len(self.peer.decision_calls)
+        screenshots = len(self.peer.screenshots)
+        try:
+            for choice, mode, expected in (
+                (None, "select", "session_model"),
+                ("wrong-advisor", "select", "session_model"),
+                ("decision-fixture", "select", "decision_model"),
+                ("decision-fixture", "abstain", "session_model"),
+                ("decision-fixture", "outage", "session_model"),
+            ):
+                self.peer.decision_mode = mode
+                proposal = self.call("POST", endpoint, obj=dict(request, decisionModel=choice))
+                assert proposal["status"] == "selection" and proposal["source"] == expected, proposal
+                review = proposal["proposal"]
+                assert review["elementName"] == name
+                view = self.observe(path)
+                target, = [element for element in view["elements"] if element["id"] == review["command"]["elementId"]]
+                assert target["focused"] == (expected == "decision_model"), proposal
+                decision_usage = proposal["usage"]["decisions"]
+                assert (decision_usage is not None) == (choice == "decision-fixture"), proposal
+                if mode == "select" and choice == "decision-fixture":
+                    assert decision_usage["requests"] == 1 and decision_usage["tokens"] == 6, proposal
+                assert self.confirm(path, review, False) == {"executed": False}
+                self.confirm(path, review, True, 409)
+            assert len(self.peer.decision_calls) == calls + 3
+        finally:
+            self.peer.decision_mode = "select"
+            if name != "Export summary":
+                (self.directory / "desktop-twins").unlink(missing_ok=True)
+        assert len(self.peer.screenshots) == screenshots
+
+    def native_session(self, code_id, advisor=None):
         self.call("POST", "/sessions/", 409, {"project": "beta", "controlSession": code_id})
         opened = self.call("POST", "/sessions/", obj={"project": "alpha", "controlSession": code_id,
-                                                      "approval": "FullAccess"})
+                                                      "approval": "FullAccess", "decisionModel": advisor})
         route = "/sessions/" + opened["id"]
-        options = {"model": "fixture", "codeMode": "Off"}
+        previous_count = len(self.peer.actions)
+        options = {"model": "fixture", "codeMode": "Off",
+                   "decisionPolicy": {"routing": "off", "routeReasoning": False}}
         with ThreadPoolExecutor(max_workers=1) as pool:
             pending = pool.submit(self.call, "POST", route, 200,
                                   {"kind": "send", "text": "Exercise the attached browser control.",
@@ -453,11 +589,11 @@ class HostSmoke:
             interaction, = waits
             shown = json.loads(interaction["text"])
             assert interaction["kind"] == "approval" and interaction["tool"] == "control_act"
-            assert shown["verb"] == "Activate" and self.peer.actions == ["embedded-test"]
+            assert shown["verb"] == "Activate" and len(self.peer.actions) == previous_count
             self.call("POST", route, 204, {"kind": "reply", "interaction": interaction["id"], "text": "approve"})
             assert pending.result(timeout=4) == "Synthetic action completed."
-        assert self.peer.actions == ["embedded-test", "embedded-test"]
-        assert self.peer.conversation_results == ["approved"]
+        assert self.peer.actions == ["embedded-test"] * (previous_count + 1)
+        assert self.peer.conversation_results == ["approved"] * previous_count
         fork = self.call("POST", route + "/fork")
         self.call("POST", "/sessions/" + fork["id"], 200,
                   {"kind": "send", "text": "Check that the fork has no native control tools.", "options": options})
@@ -475,13 +611,18 @@ class HostSmoke:
         assert audit.read_text().splitlines() == ["saved synthetic draft"]
         assert cursor_audit.read_text().splitlines() == ["start", "profile", "click"]
         self.call("POST", path + "/screenshot", 409, {"consent": True})
+        self.call("POST", path + "/action-intent", 409,
+                  {"text": "Inspect this fixture screenshot", "model": "fixture", "shareScreenshotWithModel": True})
         self.call("POST", path + "/sky", 400, {"attached": True, "consent": False})
         assert self.call("POST", path + "/sky", 200, {"attached": True, "consent": True})["skyAttached"]
         streamed = self.call("GET", path + "/sky/maps", first_line=True)
         assert [item["name"] for item in streamed["elements"]] == [name]
         assert not self.call("POST", path + "/sky", 200, {"attached": False})["skyAttached"]
         assert [item["name"] for item in self.observe(path)["elements"]] == [name]
+        self.intent_paths(path, name, "action-intent")
+        self.call("POST", path + "/intent", 409, {"text": "Click Save draft"})
         assert self.call("POST", path + "/sky", 200, {"attached": True, "consent": True})["skyAttached"]
+        self.intent_paths(path, name, "intent")
         proposal = self.call("POST", path + "/intent", 200,
                              {"text": "Use the draft-saving control", "model": "fixture"})
         assert proposal["status"] == "selection" and proposal["source"] == "session_model", proposal
@@ -505,7 +646,7 @@ class HostSmoke:
             finally:
                 self.peer.model_release.set()
         assert audit.read_text().splitlines() == ["saved synthetic draft"]
-        assert self.peer.model_calls == ["Use the draft-saving control", "Block the fixture interpreter"]
+        assert self.peer.model_calls[-2:] == ["Use the draft-saving control", "Block the fixture interpreter"]
         assert duration is not None
         deadline = monotonic() + 4
         while monotonic() < deadline and "end" not in cursor_audit.read_text().splitlines():
@@ -532,10 +673,10 @@ def main():
                 smoke = HostSmoke(dotnet, assembly, Path(temporary), fixture)
                 with smoke.running():
                     smoke.browser()
-                    print("PASS authenticated Host browser target isolation, stable element identities, one-shot approval, capture, and native grants")
+                    print("PASS authenticated Host browser isolation, LLM-only and advisory intents, stale/concurrent rejection, one-shot approval, capture, and native grants")
                     if smoke.desktop:
                         smoke.sky()
-                        print("PASS authenticated Host synthetic desktop, Sky proposal, and immediate Portuguese stop during inference")
+                        print("PASS authenticated Host synthetic desktop and Sky intents (LLM-only, advisory, abstention, outage) and immediate Portuguese stop")
                     else:
                         print("SKIP synthetic desktop and Sky: executable Python fixture requires a Unix shebang")
             finally:

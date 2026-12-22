@@ -99,7 +99,8 @@ not the execution model. A requested lease owner must match the target.
 | POST | `/{id}/screenshot` | `{consent:true}` requests one PNG when both the lease and adapter allow it |
 | POST | `/{id}/sky` | `{attached,consent}` joins or leaves an existing desktop/VM lease |
 | GET | `/{id}/sky/maps` | Active Sky accessibility updates as NDJSON; ends on pause, takeover, detach, or stop |
-| POST | `/{id}/intent` | `{text,model?,decisionModel?}` takes text or a speech transcript |
+| POST | `/{id}/action-intent` | `{text,model?,decisionModel?,shareScreenshotWithModel?}` proposes one semantic action for Browser or Desktop; no Sky attachment required |
+| POST | `/{id}/intent` | `{text,model?,decisionModel?,shareScreenshotWithModel?}` proposes one semantic action or handles an immediate Sky control command; requires a Sky attachment |
 
 Effects need explicit per-action approval, including if the workspace
 conversation uses Full access. Approval binds an exact element and action
@@ -120,15 +121,42 @@ or subagent does not inherit live control grants. Code Mode uses the
 same broker and approvals. No API accepts model-supplied endpoints,
 shell commands, or native selectors.
 
-Sky watches accessibility changes only while attached and active. The
-client can send `para`, `pausa`, `assumir`, or `continuar` as a complete
-transcript; these commands never wait for a model. Other instructions
-can go to the selected chat model for a bounded proposal, clarification,
-or abstention. An optional decision model may select from bounded
-candidates if it exactly matches the target's `decisionProvider`; it
-receives only structural candidate data. It does not resolve questions or
-evaluate errors. A point-in-time screenshot is a separate, explicit
-capability. Sky never streams video or screenshots to its models.
+Browser, Desktop, and Sky use the same bounded intent resolver and lease
+checks. Exact commands such as `clica em Exportar` and `preencha "Destino" com "arquivo.csv"`
+can propose an action without calling a model. Other instructions can use the
+selected chat model to propose one action from the observed map, ask the client
+for clarification, or abstain. Large maps are narrowed by local label matching
+when possible; ambiguous maps are not arbitrarily truncated. After inference,
+the Harness re-observes the target before issuing a proposal, rejects concurrent
+intent requests, and still requires the one-shot human confirmation above.
+
+An optional `decisionModel` profile may disambiguate a bounded set of exact
+matches when its model ID matches the target's `decisionProvider` and the
+configured decision policy permits it. It receives only structural information
+(such as role, focus and action), not labels, identifiers, text, or images.
+An unavailable, incompatible, uncertain, or abstaining decision model falls
+back to the chat model. Responses identify the source and measured usage.
+Decision models cannot respond to clarification requests or decide how to
+handle adapter errors.
+
+For a conversation's `control_observe`, trusted target configuration can opt
+into advisory output screening with `screenObservations: true`. It uses the
+conversation's LLM by default. To separately authorize a bounded observation
+excerpt and task-purpose preview to be sent to a decision model, set the exact
+model ID in `observationDecisionProvider`; the conversation must also select
+that approved model. This is separate from the structural-only intent permission.
+Screening does not change raw evidence, views, or permissions.
+
+Sky watches accessibility changes only while attached and active. The client
+can send `para`, `pausa`, `assumir`, or `continuar` as a complete transcript;
+these commands never wait for a model. A client may explicitly request visual
+context for one intent with `shareScreenshotWithModel: true`, a capture-enabled
+lease, and the exact alias of an image-capable chat model. At most one
+target-scoped PNG goes to that selected chat model, never to a decision model.
+It supplements the accessibility map without enabling coordinates, targets
+outside the map, or additional permissions. Neither Sky nor action intent
+streams images or video to models. A VM does not require the Sky attachment
+to plan or execute work.
 
 ## Checks
 

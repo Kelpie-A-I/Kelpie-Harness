@@ -24,7 +24,9 @@ public sealed class ControlRegistry : IAsyncDisposable
             if (target == null || !Key(target.Id, 80) || !Key(target.Owner, 120) ||
                 !Enum.IsDefined(target.Kind) || target.Adapter == null ||
                 string.IsNullOrWhiteSpace(target.SurfaceKey) || target.SurfaceKey.Length > 512 ||
-                target.SurfaceKey.Any(char.IsControl) || target.DecisionProvider != null && !Key(target.DecisionProvider, 128))
+                target.SurfaceKey.Any(char.IsControl) || target.DecisionProvider != null && !Key(target.DecisionProvider, 128) ||
+                target.ObservationDecisionProvider != null &&
+                (!target.ScreenObservations || !Key(target.ObservationDecisionProvider, 128)))
                 throw new ArgumentException("Invalid control target.");
             var actions = (target.ActionScope ?? target.Adapter.SupportedActions.ToArray()).Distinct().Order().ToArray();
             if (actions.Any(verb => !Enum.IsDefined(verb) || !target.Adapter.SupportedActions.Contains(verb)) || target.AllowActions && actions.Length == 0 ||
