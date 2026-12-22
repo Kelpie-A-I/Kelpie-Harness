@@ -53,7 +53,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     internal Workspace ForSubagent(Sandbox? tree = null, Guid? worktreeId = null)
     {
         bool separate = tree != null && tree.Root != Isolation.Root;
-        return new(tree == null ? resources : resources.Where(x => !x.Value.Mutates).ToDictionary(),
+        return new(resources.Where(x => !x.Value.MainSessionOnly && (tree == null || !x.Value.Mutates)).ToDictionary(),
             mode, ask, recommend, clarify, tree ?? Isolation, scriptModels)
         {
             AuthorizeScriptDecision = AuthorizeScriptDecision, CanAuthorizeScriptDecisions = CanAuthorizeScriptDecisions,
@@ -117,9 +117,16 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
         JsonDocument.Parse("""{"type":"object","properties":{},"additionalProperties":false}""").RootElement.Clone();
     private static readonly JsonElement EmptyObject = JsonDocument.Parse("{}").RootElement.Clone();
 
-    private static string? Alias(string key) => key.StartsWith("mcp/", StringComparison.Ordinal)
-        ? "mcp__" + CatalogFormatter.SanitizeIdentifier(key[4..])
-        : null;
+    private static string? Alias(string key) => key switch
+    {
+        "control/observe" => "control_observe",
+        "control/act" => "control_act",
+        _ when key.StartsWith("mcp/", StringComparison.Ordinal) => "mcp__" + CatalogFormatter.SanitizeIdentifier(key[4..]),
+        _ => null
+    };
+
+    private static bool BoundTool(string name) =>
+        name is "control_observe" or "control_act" || name.StartsWith("mcp__", StringComparison.Ordinal);
 
     internal static string? NamespaceOf(string key, ReadGrant grant)
     {
@@ -237,7 +244,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     internal bool MayMutate(ReadCall call) =>
         Sandbox.Changes(call.Name) ||
         call.Name == "read" && resources.TryGetValue(call.Resource, out var grant) && grant.Mutates ||
-        call.Name.StartsWith("mcp__", StringComparison.Ordinal) &&
+        BoundTool(call.Name) &&
         resources.Any(x => Alias(x.Key) == call.Name && x.Value.Mutates);
 
     internal bool CanRunInParallel(ReadCall call) =>
@@ -305,7 +312,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
         ReadGrant? resolvedGrant = null;
         string? mcpKey = null;
         JsonElement? mcpArgs = null;
-        if (call.Name.StartsWith("mcp__", StringComparison.Ordinal))
+        if (BoundTool(call.Name))
         {
             var keys = Catalog(readOnly).Where(k => Alias(k) == call.Name).Take(2).ToArray();
             if (keys.Length != 1) return Denied();

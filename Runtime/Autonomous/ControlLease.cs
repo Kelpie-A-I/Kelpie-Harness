@@ -1,0 +1,391 @@
+using System.Runtime.CompilerServices;
+
+namespace Kelpie.Runtime.Autonomous;
+
+public sealed class ControlLease
+{
+    private sealed record Scene(string Revision, string? Context, ControlView View);
+    private sealed record Epoch(long Id, CancellationToken Token, long? SkyId = null, CancellationToken SkyToken = default);
+    private readonly object sync = new();
+    private readonly ControlTarget target;
+    private readonly ControlTargetInfo info;
+    private readonly SemaphoreSlim surface;
+    private readonly TimeProvider clock;
+    private readonly ITimer expiryTimer;
+    private CancellationTokenSource current = new();
+    private CancellationTokenSource sky = new();
+    private ControlPhase phase = ControlPhase.Active;
+    private bool skyAttached;
+    private long version;
+    private long skyVersion;
+    private Scene? scene;
+    private ControlReview? pending;
+    private bool pendingSky;
+    private bool actionInProgress;
+    private int observingSky;
+
+    internal ControlLease(ControlTarget target, ControlTargetInfo info, SemaphoreSlim surface, ControlOpen options,
+        TimeProvider clock)
+    {
+        this.target = target;
+        this.info = info;
+        this.surface = surface;
+        this.clock = clock;
+        AllowsActions = options.AllowActions;
+        AllowsScreenshot = options.AllowScreenshot;
+        skyAttached = options.Sky;
+        var lifetime = TimeSpan.FromMinutes(options.Minutes);
+        ExpiresAt = clock.GetUtcNow() + lifetime;
+        expiryTimer = clock.CreateTimer(_ => Signal(ControlSignal.Stop), null, lifetime, Timeout.InfiniteTimeSpan);
+    }
+
+    public Guid Id { get; } = Guid.NewGuid();
+    public string Owner => info.Owner;
+    public bool AllowsActions { get; }
+    public bool AllowsScreenshot { get; }
+    public DateTimeOffset ExpiresAt { get; }
+    public bool IsDesktop => info.Kind is ControlTargetKind.PersonalDesktop or ControlTargetKind.DedicatedVm;
+    public string? DecisionProvider => target.DecisionProvider;
+
+    public ControlStatus Status
+    {
+        get
+        {
+            CheckExpiry();
+            lock (sync)
+                return new(Id, ControlRegistry.Copy(info), phase, skyAttached, AllowsActions, AllowsScreenshot, ExpiresAt);
+        }
+    }
+
+    private void CheckExpiry()
+    {
+        if (clock.GetUtcNow() >= ExpiresAt) Signal(ControlSignal.Stop);
+    }
+
+    public ControlStatus Signal(ControlSignal signal)
+    {
+        var requested = signal switch
+        {
+            ControlSignal.Pause => ControlPhase.Paused,
+            ControlSignal.Takeover => ControlPhase.Manual,
+            ControlSignal.Resume => ControlPhase.Active,
+            ControlSignal.Stop => ControlPhase.Stopped,
+            _ => throw new ArgumentException("Invalid control signal.")
+        };
+        CancellationTokenSource? previous = null;
+        ControlStatus status;
+        lock (sync)
+        {
+            if (phase != ControlPhase.Stopped)
+            {
+                if (requested != ControlPhase.Stopped && clock.GetUtcNow() >= ExpiresAt) requested = ControlPhase.Stopped;
+                if (phase != requested && !(phase == ControlPhase.Manual && requested == ControlPhase.Paused))
+                {
+                    phase = requested;
+                    if (phase == ControlPhase.Stopped) skyAttached = false;
+                    previous = BeginEpoch();
+                }
+            }
+            status = new(Id, ControlRegistry.Copy(info), phase, skyAttached, AllowsActions, AllowsScreenshot, ExpiresAt);
+        }
+        if (previous != null) Cancel(previous);
+        if (status.Phase == ControlPhase.Stopped) expiryTimer.Dispose();
+        return status;
+    }
+
+    public ControlStatus SetSky(bool attached)
+    {
+        CheckExpiry();
+        CancellationTokenSource? previous = null;
+        lock (sync)
+        {
+            if (!IsDesktop || phase == ControlPhase.Stopped)
+                throw new ControlUnavailableException("Sky needs an explicitly attached desktop or VM session.");
+            if (skyAttached != attached)
+            {
+                skyAttached = attached;
+                previous = sky;
+                sky = new();
+                skyVersion++;
+                if (pendingSky) pending = null;
+            }
+        }
+        if (previous != null) Cancel(previous);
+        return Status;
+    }
+
+    private CancellationTokenSource BeginEpoch()
+    {
+        var previous = current;
+        current = new();
+        version++;
+        scene = null;
+        pending = null;
+        return previous;
+    }
+
+    private static void Cancel(CancellationTokenSource source)
+    {
+        _ = FinishCancellation(source);
+        static async Task FinishCancellation(CancellationTokenSource source)
+        {
+            try { await source.CancelAsync(); }
+            catch (AggregateException) { }
+            finally { source.Dispose(); }
+        }
+    }
+
+    private Epoch Enter(bool sky = false)
+    {
+        CheckExpiry();
+        lock (sync)
+        {
+            Active(sky);
+            return Current(sky);
+        }
+    }
+
+    private Epoch Current(bool forSky) => forSky ? new(version, current.Token, skyVersion, sky.Token) : new(version, current.Token);
+
+    private void Active(bool sky = false)
+    {
+        if (phase != ControlPhase.Active || sky && !skyAttached || clock.GetUtcNow() >= ExpiresAt)
+            throw new ControlUnavailableException("Control is paused, stopped, expired, or not attached.");
+    }
+
+    private void Verify(Epoch epoch, bool sky = false)
+    {
+        Active(sky || epoch.SkyId.HasValue);
+        if (version != epoch.Id || epoch.SkyId is long observed && observed != skyVersion) throw new ControlUnavailableException("The control session changed. Observe it again.");
+    }
+
+    private async Task<T> SurfaceCall<T>(Epoch epoch, Func<CancellationToken, Task<T>> execute, CancellationToken token)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, epoch.Token, epoch.SkyToken);
+        await surface.WaitAsync(linked.Token);
+        try
+        {
+            lock (sync) Verify(epoch);
+            var result = await execute(linked.Token);
+            linked.Token.ThrowIfCancellationRequested();
+            lock (sync) Verify(epoch);
+            return result;
+        }
+        finally { surface.Release(); }
+    }
+
+    public async Task<ControlView> ObserveAsync(CancellationToken token, bool sky = false)
+    {
+        var epoch = Enter(sky);
+        return await SurfaceCall(epoch, async ct =>
+        {
+            lock (sync)
+            {
+                Verify(epoch, sky);
+                if (pending != null && scene != null) return Copy(scene.View);
+            }
+            var observation = await target.Adapter.ObserveAsync(ct);
+            ct.ThrowIfCancellationRequested();
+            var elements = Normalize(observation);
+            var title = observation.Title == null ? null : Scrub(observation.Title, 200);
+            lock (sync)
+            {
+                Verify(epoch, sky);
+                if (pending != null && scene != null) return Copy(scene.View);
+                if (scene != null && Equivalent(scene, observation, title, elements))
+                {
+                    scene = scene with { Revision = observation.Revision };
+                    return Copy(scene.View);
+                }
+                scene = new(observation.Revision, observation.Context, new(Guid.NewGuid(), title, elements));
+                pending = null;
+                return Copy(scene.View);
+            }
+        }, token);
+    }
+
+    private ControlElement[] Normalize(SurfaceObservation value)
+    {
+        if (string.IsNullOrWhiteSpace(value.Revision) || value.Revision.Length > 256 || value.Revision.Any(char.IsControl) ||
+            value.Elements == null || value.Elements.Length > 256 ||
+            value.Context != null && (string.IsNullOrWhiteSpace(value.Context) || value.Context.Length > 256 || value.Context.Any(char.IsControl)))
+            throw new InvalidDataException("Control adapter returned an invalid accessibility map.");
+        HashSet<string> seen = new(StringComparer.Ordinal);
+        var result = new List<ControlElement>();
+        foreach (var element in value.Elements)
+        {
+            if (element == null || !ControlRegistry.Key(element.Id, 120) || !seen.Add(element.Id) ||
+                element.Role == null || element.Name == null || element.Actions == null || element.Actions.Length > 8)
+                throw new InvalidDataException("Control adapter returned an invalid accessibility element.");
+            ControlVerb[] allowed = !element.Enabled || !AllowsActions ? [] :
+                element.Actions.Where(info.Actions.Contains).Distinct().Order().ToArray();
+            result.Add(new(element.Id, Scrub(element.Role, 80), Scrub(element.Name, 200), allowed,
+                element.Focused, element.Enabled));
+        }
+        return result.ToArray();
+    }
+
+    private static string Scrub(string text, int limit)
+    {
+        int end = Math.Min(text.Length, limit);
+        if (end > 0 && char.IsHighSurrogate(text[end - 1])) end--;
+        return new string(text[..end].Where(c => !char.IsControl(c)).ToArray());
+    }
+
+    private static ControlView Copy(ControlView view) =>
+        view with { Elements = view.Elements.Select(element => element with { Actions = element.Actions.ToArray() }).ToArray() };
+
+    private static bool Equivalent(Scene current, SurfaceObservation next, string? title, ControlElement[] elements) =>
+        current.Context == next.Context && (next.Context != null || current.Revision == next.Revision) &&
+        current.View.Title == title && current.View.Elements.Length == elements.Length &&
+        current.View.Elements.Zip(elements).All(pair => pair.First.Id == pair.Second.Id &&
+            pair.First.Role == pair.Second.Role && pair.First.Name == pair.Second.Name &&
+            pair.First.Focused == pair.Second.Focused && pair.First.Enabled == pair.Second.Enabled &&
+            pair.First.Actions.SequenceEqual(pair.Second.Actions));
+
+    private (Scene Scene, ControlElement Element) Validate(ControlRequest request)
+    {
+        Active();
+        if (!AllowsActions || actionInProgress || scene == null || request.View != scene.View.Id ||
+            !Enum.IsDefined(request.Verb) || !ControlRegistry.Key(request.ElementId, 120))
+            throw new ControlUnavailableException("The action is unavailable or the observed surface changed.");
+        if (request.Verb == ControlVerb.Fill ? string.IsNullOrEmpty(request.Text) || request.Text.Length > 1024 ||
+            request.Text.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t')) : request.Text != null)
+            throw new ArgumentException("Invalid action text.");
+        var element = scene.View.Elements.FirstOrDefault(x => x.Id == request.ElementId);
+        if (element == null || !element.Enabled || !element.Actions.Contains(request.Verb))
+            throw new ControlUnavailableException("This element does not support the requested action.");
+        return (scene, element);
+    }
+
+    public ControlReview Propose(ControlRequest request)
+    {
+        CheckExpiry();
+        lock (sync) return ProposeInner(request, false);
+    }
+
+    private ControlReview ProposeInner(ControlRequest request, bool forSky)
+    {
+        Active(forSky);
+        if (pending != null) throw new ControlUnavailableException("A control action already awaits a decision.");
+        var accepted = Validate(request);
+        pendingSky = forSky;
+        pending = new(Guid.NewGuid(), request, accepted.Element.Name);
+        return pending;
+    }
+
+    public async Task<bool> ConfirmAsync(Guid id, bool approved, CancellationToken token)
+    {
+        CheckExpiry();
+        ControlRequest command;
+        Epoch epoch;
+        lock (sync)
+        {
+            Active();
+            if (pending is not { } review || review.Id != id)
+                throw new ControlUnavailableException("The proposed action is absent or no longer current.");
+            pending = null;
+            if (!approved) return false;
+            command = review.Command;
+            Active(pendingSky);
+            Validate(command);
+            epoch = Current(pendingSky);
+        }
+        await ActAsync(epoch, command, token);
+        return true;
+    }
+
+    internal Task ActFromApprovedToolAsync(ControlRequest request, CancellationToken token) =>
+        ActAsync(Enter(), request, token);
+
+    private Task<bool> ActAsync(Epoch epoch, ControlRequest request, CancellationToken token) =>
+        SurfaceCall(epoch, async ct =>
+        {
+            SurfaceAction action;
+            lock (sync)
+            {
+                Verify(epoch);
+                if (pending != null) throw new ControlUnavailableException("Resolve the pending control action first.");
+                var approved = Validate(request);
+                action = new(approved.Scene.Revision, request.ElementId, request.Verb, request.Text);
+                actionInProgress = true;
+                scene = null;
+            }
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                await target.Adapter.ActAsync(action, ct);
+                ct.ThrowIfCancellationRequested();
+                lock (sync) Verify(epoch);
+                return true;
+            }
+            finally { lock (sync) actionInProgress = false; }
+        }, token);
+
+    public Task<ControlScreenshot> CaptureAsync(bool consent, CancellationToken token)
+    {
+        if (!consent || !AllowsScreenshot)
+            throw new ControlUnavailableException("A point-in-time screenshot requires explicit consent and an enabled capability.");
+        return SurfaceCall(Enter(), async ct =>
+        {
+            var screenshot = await target.Adapter.CaptureAsync(ct);
+            ct.ThrowIfCancellationRequested();
+            if (screenshot.MediaType != "image/png" || screenshot.Bytes is not { Length: > 8 and <= 4194304 } data ||
+                !data.AsSpan(0, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }))
+                throw new InvalidDataException("Control adapter returned an invalid PNG capture.");
+            return new ControlScreenshot(screenshot.MediaType, data.ToArray());
+        }, token);
+    }
+
+    public async IAsyncEnumerable<ControlView> WatchSkyAsync(
+        [EnumeratorCancellation] CancellationToken token = default)
+    {
+        var epoch = Enter(sky: true);
+        if (Interlocked.CompareExchange(ref observingSky, 1, 0) != 0)
+            throw new ControlUnavailableException("Sky already has an accessibility observer.");
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, epoch.Token, epoch.SkyToken);
+        Guid last = Guid.Empty;
+        try
+        {
+            while (!linked.IsCancellationRequested)
+            {
+                ControlView next;
+                try { next = await ObserveAsync(linked.Token, sky: true); }
+                catch (OperationCanceledException) when (linked.IsCancellationRequested) { yield break; }
+                if (next.Id != last)
+                {
+                    last = next.Id;
+                    yield return next;
+                }
+                try { await Task.Delay(TimeSpan.FromMilliseconds(500), clock, linked.Token); }
+                catch (OperationCanceledException) when (linked.IsCancellationRequested) { yield break; }
+            }
+        }
+        finally { Volatile.Write(ref observingSky, 0); }
+    }
+
+    public Task<T> ResolveSkyAsync<T>(Func<ControlView, CancellationToken, Task<T>> resolve, CancellationToken token) =>
+        EvaluateSkyAsync(resolve, static answer => answer, token);
+
+    public Task<(T Answer, ControlReview? Proposal)> PlanSkyAsync<T>(
+        Func<ControlView, CancellationToken, Task<(T Answer, ControlRequest? Command)>> resolve, CancellationToken token) =>
+        EvaluateSkyAsync(resolve, answer => (answer.Answer,
+            answer.Command == null ? null : ProposeInner(answer.Command, true)), token);
+
+    private async Task<TResult> EvaluateSkyAsync<T, TResult>(Func<ControlView, CancellationToken, Task<T>> resolve,
+        Func<T, TResult> settle, CancellationToken token)
+    {
+        var epoch = Enter(sky: true);
+        var view = await ObserveAsync(token, sky: true);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, epoch.Token, epoch.SkyToken);
+        lock (sync) Verify(epoch, sky: true);
+        var result = await resolve(view, linked.Token).WaitAsync(linked.Token);
+        linked.Token.ThrowIfCancellationRequested();
+        lock (sync)
+        {
+            Verify(epoch, sky: true);
+            if (scene?.View.Id != view.Id) throw new ControlUnavailableException("The observed surface changed while interpreting the intent.");
+            return settle(result);
+        }
+    }
+}
