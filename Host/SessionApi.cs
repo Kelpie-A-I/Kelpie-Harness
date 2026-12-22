@@ -28,6 +28,8 @@ internal static class SessionApi
             return await next(context);
         });
 
+        api.MapSubagentProfiles();
+
         api.MapGet("/contract", () => Results.Ok(new
         {
             RuntimeContract.Major, RuntimeContract.Minor, RuntimeContract.EventCapacity,

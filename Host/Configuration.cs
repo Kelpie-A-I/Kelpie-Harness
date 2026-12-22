@@ -2,7 +2,7 @@ using Kelpie;
 using Kelpie.Providers;
 using Kelpie.Runtime;
 
-public sealed class Configuration(HttpClient client)
+public sealed class Configuration(HttpClient client, SubagentProfileStore subagentProfiles)
 {
     internal Dictionary<string, TokenPrice> Prices { get; } =
         System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, TokenPrice>>(
@@ -167,7 +167,7 @@ public sealed class Configuration(HttpClient client)
             authorization.Validate();
         }
         var conversation = new Conversation(project, new ModelCatalog(fallback, profiles), grants, mode,
-            advisor, skills, sandbox, archive: archive) { ScriptDecisionAuthorization = authorization };
+            advisor, skills, sandbox, archive: archive, subagentProfiles: subagentProfiles.Snapshot) { ScriptDecisionAuthorization = authorization };
         if (Environment.GetEnvironmentVariable("KELPIE_DECISION_POLICY") is string json)
         {
             var policy = System.Text.Json.JsonSerializer.Deserialize<DecisionPolicy>(json,

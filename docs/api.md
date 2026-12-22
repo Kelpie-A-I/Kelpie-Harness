@@ -278,6 +278,60 @@ has a 90-second deadline and no executable tools. Model usage is reported on
 the source branch. Busy, reset, unbranched or unfinished conversations can
 return 409. A failed summary does not create a session.
 
+### Reusable subagent profiles
+
+The local host persists user-managed profiles. They are configuration, not
+running agents: each delegation still starts a temporary child with an isolated
+history. The coordinator model chooses an eligible profile and supplies an
+assignment plus the relevant context. No decision provider is required or
+selects the profile.
+
+The initial catalog contains Explorer, Executor, Reviewer, and Tester. All
+can be edited, disabled, or deleted; deleted defaults are not recreated on
+restart. Explorer and Reviewer are initially read-only. Executor and Tester
+are initially eligible for writes only when the current run grants them.
+
+| Method and path (under `/sessions`) | Behavior |
+| --- | --- |
+| `GET /subagent-profiles` | Get the global `enabled` state and all definitions |
+| `GET /subagent-profiles/{id}` | Get one definition |
+| `POST /subagent-profiles` | Create a definition |
+| `PUT /subagent-profiles/{id}` | Replace a definition without changing the ID |
+| `DELETE /subagent-profiles/{id}` | Remove a definition |
+| `PUT /subagent-profiles/settings/enabled` | Set the global state with `{"enabled":false}` |
+
+```json
+{
+  "id": "docs-review",
+  "name": "Docs review",
+  "description": "Reviews documentation for incorrect examples and omissions.",
+  "instructions": "Review the requested documentation and cite the affected sections.",
+  "model": null,
+  "allowWrites": false,
+  "enabled": true
+}
+```
+
+IDs begin with a lowercase ASCII letter and may use lowercase ASCII letters,
+ASCII digits, and hyphens (up to 40 characters). `model: null` follows the
+coordinator's active model; a fixed value must name a configured chat model.
+Names and descriptions are bounded single-line text, and instructions are
+bounded Markdown applied only to the child. The coordinator sees the eligible
+IDs, descriptions, resolved models, and effective read-only state, not profile
+instructions. Disabled or unavailable profiles are not eligible. Catalog and
+model authorization are checked again before delegation or resumption.
+
+`KELPIE_SUBAGENT_PROFILES` optionally sets an absolute, private storage
+**directory outside the workspace**. By default the host uses
+`Kelpie/Harness/subagents` under the current user's local application-data
+folder. At first startup it seeds the store from packaged Markdown definitions
+in `Core/SubagentProfiles`, then the persisted store is authoritative, including
+when empty. The template filename is its profile ID. Templates use strict JSON
+frontmatter between `---` lines and Markdown instructions below. The packaged
+legacy alias and source requirement are retained when a default is edited.
+Treat this directory as trusted user-owned configuration, not workspace data;
+put no credentials in profile text.
+
 ### Temporary subagents
 
 Enable delegation for a single request or goal. A zero limit (default)
@@ -295,14 +349,15 @@ disables it. The coordinator chooses tasks and receives final reports.
 }
 ```
 
-The tool accepts `{"task":"Inspect the tests","role":"explore"}`. Use
-`explore` (default) to gather evidence, `review` for defects and test gaps,
-or `worker` for implementation. Only a worker with explicit write permission
-can change workspace resources. Plan, Ask, read-only scope, approvals,
+The tool accepts `{"task":"Inspect the tests","profile":"explorer"}`.
+The `subagent_profiles` tool provides the current eligible list. Older
+`role` arguments `explore`, `review`, and `worker` map to installed default
+profiles; deleting or disabling a profile also removes that route. A profile
+cannot grant writes by itself. Plan, Ask, read-only scope, approvals,
 mandatory confirmations and host hooks still apply. Grant callbacks and
 workspace files are shared. Cancellation does not undo committed changes.
 
-By default a child uses the selected parent model, enabled skills and system instructions.
+By default a child uses the selected parent model, enabled skills, and system instructions plus the profile's instructions.
 It starts with only its assignment, a separate history, TODO board, script
 store and context cache. It cannot start children. Only its final report
 (up to 16,000 characters), metadata and failed tool count go into the
@@ -311,13 +366,13 @@ Model calls can incur additional charges.
 
 The run limit is 0 to 8. With parallel reads enabled, a batch containing
 only read-only delegates runs up to three at a time. Results follow request
-order. Enabling worker writes serializes child execution. Each child has
+order. Enabling child writes serializes child execution. Each child has
 the parent's turn and call limits capped at 12 turns and 16 model tool
 calls. These limits are per child. The synchronous tool waits for reports. The same
 limits and policy apply to delegation from Code Mode.
 
 ```csharp
-return await Tools.Call("subagent", new { task = "Inspect failing tests", role = "review" });
+return await Tools.Call("subagent", new { task = "Inspect failing tests", profile = "reviewer" });
 ```
 
 Watch the parent event stream for `subagent_queued`, `subagent_start`,
@@ -329,7 +384,7 @@ reply endpoint and carry that same ID. `GET /sessions/{id}` includes
 cancel one queued or running child (204, or 404 if absent). Cancelling the
 parent cancels the entire group. Children are never listed as sessions.
 
-For `explore` tasks with an available read-only resource or workspace, a
+For the default Explorer and other profiles requiring source evidence, when a workspace or read-only resource is available, a
 report requires at least one successful read, list, search or bound MCP
 operation. If the first answer has no tool calls and at least three turns
 are available, the child receives one follow-up asking it to inspect a
@@ -339,11 +394,13 @@ whether a claim is correct or whether the right source was used.
 
 ### Model and token policy
 
-Set `options.subagentModels` to an ordered list of configured model keys.
-The first is the default. The coordinator may request another listed key
-with `model`. An empty or omitted list pins children to the coordinator.
-Changing models clears the inherited reasoning setting. Watch
-`subagent_model` for the selected key.
+For reusable profiles, `options.subagentModels`, when nonempty, further
+restricts the eligible model IDs; it cannot override the profile. An inherited
+model follows the coordinator only if it is eligible. Without that list, a
+configured fixed model remains eligible. Legacy SDK-only roles still use the
+first allowed model by default, or the coordinator if the list is omitted.
+Changing child models clears inherited reasoning settings from the parent.
+Watch `subagent_model` for the selected key.
 
 A positive `options.sharedTokenBudget` covers one run, including child
 streams and model summaries. Each continuation or goal attempt starts a
@@ -462,8 +519,8 @@ session data automatically. Changes take effect for new sessions.
 ### Delegation policy
 
 Set `subagentDepth` from 1 (direct children only) to 4. Descendants
-share the root's delegation count and token budget. Only direct workers
-are eligible for writes. `subagentTimeoutSeconds` optionally limits an
+share the root's delegation count and token budget. Only direct delegates
+with a write-eligible profile and current write permission are eligible for writes. `subagentTimeoutSeconds` optionally limits an
 assignment, including its queue time, to 1–3600 seconds. Cancellation
 is cooperative. `subagentRoles` maps up to 16 additional read-only role
 names to instructions. For example, use
@@ -471,8 +528,8 @@ names to instructions. For example, use
 
 Pass `resume` with a completed direct child's ID and a new task to
 `subagent` or `subagent_start`. The child gets a fresh ID and a copy of
-its prior conversation, tasks and script state. The role and model stay
-fixed. Each resumption consumes a delegation slot. Snapshots expire when
+its prior conversation, tasks and script state. A saved profile's revision
+and model must still match the current authorized definition. Each resumption consumes a delegation slot. Snapshots expire when
 the coordinator run ends. A nested agent can send to the root via
 `parent` and address other members by ID.
 

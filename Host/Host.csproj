@@ -5,6 +5,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <None Include="../Core/SubagentProfiles/*.md" Link="SubagentProfiles/%(Filename)%(Extension)"
+        CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <ProjectReference Include="../Providers/Providers.csproj" />
     <ProjectReference Include="../Runtime/Runtime.csproj" />
   </ItemGroup>
