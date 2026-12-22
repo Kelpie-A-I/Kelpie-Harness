@@ -34,7 +34,7 @@ return new { note, previous = Load<int>("matchCount") };
 | `Image(dataUrl)` | Validate a base64 PNG, JPEG, GIF or WebP and emit an image URL as JSON |
 | `Exit()` | End successfully |
 | `Store(key, value)`, `Load<T>(key)`, `Delete(key)` | Session-scoped JSON state committed only on success |
-| `AllTools`, `SearchTools(query, limit)`, `DescribeTool(name)`, `DescribeNamespace(name)` | Inspect the permitted catalog |
+| `AllTools`, `Namespaces`, `ListTools(ns?)`, `SearchTools(query, limit?, ns?)`, `DescribeTool(name)`, `DescribeNamespace(name)` | Inspect the permitted catalog and deferred MCP namespaces |
 | `Tools.Read(keyOrPath)`, `Tools.Find(pattern, path)`, `Tools.Grep(pattern, path)`, `Tools.Ls(path)` | Read or discover resources |
 | `Tools.Write(path, content)`, `Tools.Edit(path, oldText, newText)`, `Tools.Shell(command, timeout)`, `Tools.Bash(command, timeout)`, `Tools.PowerShell(command, timeout)` | Request workspace operations subject to approval and scope |
 | `Tools.Todo(new { action = "list" })`, `Tools.AskUser(question)` | Access session tasks or wait for clarification |
@@ -42,10 +42,21 @@ return new { note, previous = Load<int>("matchCount") };
 | `Models.All`, `Models.Classify(model, context)`, `Models.GenerateImages(model, context)` | Use explicitly registered SDK model callbacks with at most four concurrent calls |
 
 For example, `await Tools.Call("mcp__read_guide")` invokes the fixed
-`mcp/read-guide` binding in the example configuration. Unavailable or denied
-operations throw inside the script. Await every task whose result matters.
-Only script output and errors enter the next model request. Tool events remain
-visible to the trusted client. Calls completed before a failure are not undone.
+`mcp/read-guide` binding in the example configuration. When Code Mode is
+enabled (`CodeExposure.On` or `CodeExposure.Only`), `mcp__*` tool schemas are
+deferred out of the top-level model prompt and replaced with compact namespace
+summaries (`mcp__<server>` with tool counts and bounded descriptions) to keep
+the prompt prefix stable for caching. In `CodeExposure.Only`, the inline tool
+list is also bounded with an explicit `+N more tools omitted` hint pointing to
+`SearchTools`, `DescribeTool`, and `ListTools`. Inside Code Mode, the worker
+catalog carries real `description`, `namespace`, `inputSchema`, and
+`outputSchema` metadata so scripts can discover and invoke tools cleanly. MCP
+results drop `_meta` recursively and prefer `structuredContent` when present;
+dynamic MCP calls validate arguments against `inputSchema` and return schema
+hints on error. Unavailable or denied operations throw inside the script. Await
+every task whose result matters. Only script output and errors enter the next
+model request. Tool events remain visible to the trusted client. Calls
+completed before a failure are not undone.
 
 ## Execution boundary
 

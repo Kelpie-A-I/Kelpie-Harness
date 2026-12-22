@@ -79,14 +79,132 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
         foreach (var key in Catalog(readOnly))
         {
             var name = Alias(key);
-            if (name != null) tools[name] = "Call the bound operation " + key + " with {}.";
+            if (name == null) continue;
+            var grant = resources[key];
+            tools[name] = !string.IsNullOrWhiteSpace(grant.Metadata?.Description)
+                ? grant.Metadata.Description!
+                : "Call the bound operation " + key + (grant.ExecuteWithArguments == null ? " with {}." : ".");
         }
         return tools;
     }
 
+    private static readonly JsonElement EmptyObjectSchema =
+        JsonDocument.Parse("""{"type":"object","properties":{},"additionalProperties":false}""").RootElement.Clone();
+    private static readonly JsonElement EmptyObject = JsonDocument.Parse("{}").RootElement.Clone();
+
     private static string? Alias(string key) => key.StartsWith("mcp/", StringComparison.Ordinal)
-        ? "mcp__" + System.Text.RegularExpressions.Regex.Replace(key[4..], "[^A-Za-z0-9_]", "_")
+        ? "mcp__" + CatalogFormatter.SanitizeIdentifier(key[4..])
         : null;
+
+    internal static string? NamespaceOf(string key, ReadGrant grant)
+    {
+        if (!key.StartsWith("mcp/", StringComparison.Ordinal)) return null;
+        if (!string.IsNullOrWhiteSpace(grant.Metadata?.Namespace))
+        {
+            var ns = grant.Metadata.Namespace.Trim();
+            if (ns.StartsWith("mcp__", StringComparison.Ordinal)) ns = ns[5..];
+            return "mcp__" + CatalogFormatter.SanitizeIdentifier(ns);
+        }
+        var rest = key[4..];
+        int slash = rest.IndexOf('/');
+        return slash > 0 ? "mcp__" + CatalogFormatter.SanitizeIdentifier(rest[..slash]) : "mcp";
+    }
+
+    internal Dictionary<string, ScriptToolInfo> ScriptCatalog(bool readOnly,
+        IReadOnlyDictionary<string, string>? extraTools = null)
+    {
+        readOnly |= Isolation.Scope == SandboxScope.ReadOnly;
+        var result = new Dictionary<string, ScriptToolInfo>(StringComparer.Ordinal);
+        foreach (var pair in Tools(readOnly))
+            if (!pair.Key.StartsWith("mcp__", StringComparison.Ordinal))
+                result[pair.Key] = new(pair.Key, pair.Value);
+        foreach (var pair in extraTools ?? new Dictionary<string, string>())
+            result.TryAdd(pair.Key, new(pair.Key, pair.Value));
+        foreach (var key in Catalog(readOnly))
+        {
+            var name = Alias(key);
+            if (name == null) continue;
+            var grant = resources[key];
+            var description = !string.IsNullOrWhiteSpace(grant.Metadata?.Description)
+                ? grant.Metadata.Description!
+                : "Call the bound operation " + key + (grant.ExecuteWithArguments == null ? " with {}." : ".");
+            result[name] = new(name, description, NamespaceOf(key, grant), grant.Metadata?.NamespaceDescription,
+                grant.Metadata?.InputSchema ?? (grant.ExecuteWithArguments == null ? EmptyObjectSchema : null),
+                grant.Metadata?.OutputSchema);
+        }
+        return result;
+    }
+
+    internal string FormatMcpNamespaces(bool readOnly,
+        int charBudget = CatalogFormatter.DefaultNamespaceCharBudget)
+    {
+        var mcpTools = ScriptCatalog(readOnly).Values
+            .Where(t => t.Name.StartsWith("mcp__", StringComparison.Ordinal))
+            .ToArray();
+        return CatalogFormatter.FormatMcpNamespaces(mcpTools, charBudget);
+    }
+
+    private static string FormatSchemaError(string toolName, ToolMetadata? metadata, string reason)
+    {
+        var msg = $"Invalid arguments for {toolName}: {reason}";
+        if (metadata?.InputSchema is JsonElement schema)
+            msg += " Expected inputSchema: " + CatalogFormatter.CollapseAndTruncate(schema.GetRawText(), 1000);
+        return msg;
+    }
+
+    private static string? ValidateMcpArguments(JsonElement args, JsonElement? inputSchema)
+    {
+        if (args.ValueKind != JsonValueKind.Object)
+            return "Expected a JSON object of arguments.";
+        if (inputSchema is not JsonElement schema || schema.ValueKind != JsonValueKind.Object)
+            return null;
+        if (schema.TryGetProperty("required", out var required) && required.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in required.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String &&
+                    !args.TryGetProperty(item.GetString()!, out _))
+                    return $"Missing required argument '{item.GetString()}'.";
+            }
+        }
+        bool hasProperties = schema.TryGetProperty("properties", out var properties) &&
+            properties.ValueKind == JsonValueKind.Object;
+        bool disallowExtra = schema.TryGetProperty("additionalProperties", out var additional) &&
+            additional.ValueKind == JsonValueKind.False;
+        foreach (var property in args.EnumerateObject())
+        {
+            if (hasProperties && properties.TryGetProperty(property.Name, out var propSchema) &&
+                propSchema.ValueKind == JsonValueKind.Object)
+            {
+                if (propSchema.TryGetProperty("type", out var typeElement) &&
+                    !MatchesJsonType(property.Value, typeElement))
+                    return $"Argument '{property.Name}' must have type {typeElement.GetRawText()}.";
+            }
+            else if (disallowExtra)
+                return $"Unexpected argument '{property.Name}'.";
+        }
+        return null;
+    }
+
+    private static bool MatchesJsonType(JsonElement value, JsonElement typeSpec)
+    {
+        static bool MatchesSingle(JsonElement val, string? type) => type switch
+        {
+            "string" => val.ValueKind == JsonValueKind.String,
+            "integer" => val.ValueKind == JsonValueKind.Number && val.TryGetInt64(out _),
+            "number" => val.ValueKind == JsonValueKind.Number,
+            "boolean" => val.ValueKind is JsonValueKind.True or JsonValueKind.False,
+            "array" => val.ValueKind == JsonValueKind.Array,
+            "object" => val.ValueKind == JsonValueKind.Object,
+            "null" => val.ValueKind == JsonValueKind.Null,
+            _ => true
+        };
+        if (typeSpec.ValueKind == JsonValueKind.String)
+            return MatchesSingle(value, typeSpec.GetString());
+        if (typeSpec.ValueKind == JsonValueKind.Array)
+            return typeSpec.EnumerateArray().Any(t => t.ValueKind == JsonValueKind.String && MatchesSingle(value, t.GetString()));
+        return true;
+    }
 
     private readonly FrozenDictionary<string, ReadGrant> resources =
         grants.ToFrozenDictionary(StringComparer.Ordinal);
@@ -127,9 +245,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
 
         if (call.Name == "codemode")
         {
-            var tools = Tools(readOnly);
-            foreach (var pair in extraTools ?? new Dictionary<string, string>()) tools.TryAdd(pair.Key, pair.Value);
-            return await Scripts.Run(call, tools, readOnly ? [] : scriptModels,
+            return await Scripts.Run(call, ScriptCatalog(readOnly, extraTools), readOnly ? [] : scriptModels,
                 nestedDispatch ?? ((nested, ct) => ExecuteAsync(nested, ct, readOnly, advisor, report)), token,
                 ScriptDecisionEngine(readOnly, decisions),
                 AuthorizeScriptDecision, DecisionCacheVersion, ObserveScripts);
@@ -140,9 +256,15 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             if (call.Name == "tool_search")
             {
                 var query = Field(call.Resource, "query");
-                var matches = Tools(readOnly).Select(x => new { name = x.Key, description = x.Value })
-                    .Concat(Catalog(readOnly).Select(key => new { name = "read", description = key }))
-                    .Where(x => (x.name + " " + x.description).Contains(query, StringComparison.OrdinalIgnoreCase));
+                var matches = ScriptCatalog(readOnly).Values
+                    .OrderBy(x => x.Name, StringComparer.Ordinal)
+                    .Where(x => (x.Name + " " + x.Description + " " + x.Namespace + " " + x.NamespaceDescription)
+                        .Contains(query, StringComparison.OrdinalIgnoreCase))
+                    .Select(x => new { name = x.Name, description = x.Description, @namespace = x.Namespace })
+                    .Concat(Catalog(readOnly)
+                        .Where(key => !key.StartsWith("mcp/", StringComparison.Ordinal) &&
+                            ("read " + key).Contains(query, StringComparison.OrdinalIgnoreCase))
+                        .Select(key => new { name = "read", description = key, @namespace = (string?)null }));
                 return new(call.Id, true, JsonSerializer.Serialize(matches.Take(50)));
             }
             if (call.Name is "ask" or "ask_user" && clarify != null)
@@ -150,11 +272,36 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
         }
         catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
         { return Denied(); }
+        ReadGrant? resolvedGrant = null;
+        JsonElement? mcpArgs = null;
         if (call.Name.StartsWith("mcp__", StringComparison.Ordinal))
         {
             var keys = Catalog(readOnly).Where(k => Alias(k) == call.Name).Take(2).ToArray();
-            if (keys.Length != 1 || call.Resource != "{}") return Denied();
-            call = call with { Name = "read", Resource = keys[0] };
+            if (keys.Length != 1) return Denied();
+            var boundGrant = resources[keys[0]];
+            if (boundGrant.ExecuteWithArguments == null)
+            {
+                if (call.Resource != "{}")
+                    return new(call.Id, false, $"Invalid arguments for {call.Name}. Expected {{}} (fixed bound arguments).");
+                call = call with { Name = "read", Resource = keys[0] };
+            }
+            else
+            {
+                JsonElement parsed;
+                try
+                {
+                    using var doc = JsonDocument.Parse(call.Resource);
+                    parsed = doc.RootElement.Clone();
+                }
+                catch (JsonException)
+                {
+                    return new(call.Id, false, FormatSchemaError(call.Name, boundGrant.Metadata, "Expected a JSON object of arguments."));
+                }
+                if (ValidateMcpArguments(parsed, boundGrant.Metadata?.InputSchema) is string reason)
+                    return new(call.Id, false, FormatSchemaError(call.Name, boundGrant.Metadata, reason));
+                resolvedGrant = boundGrant;
+                mcpArgs = parsed;
+            }
         }
         if (call.Name == "read" && Scripts.Output(call.Resource) is string stored)
             return new(call.Id, true, stored);
@@ -181,9 +328,15 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             return new(call.Id, true, JsonSerializer.Serialize(indices.Select(i => results[i])));
         }
 
-        var grant = call.Name == "read" && resources.TryGetValue(call.Resource, out var bound)
-            ? bound : Isolation.Bind(call, readOnly);
+        var grant = resolvedGrant ?? (call.Name == "read" && resources.TryGetValue(call.Resource, out var bound)
+            ? bound : Isolation.Bind(call, readOnly));
         if (grant == null || readOnly && grant.Mutates) return Denied();
+        if (mcpArgs == null && grant.ExecuteWithArguments != null)
+        {
+            if (ValidateMcpArguments(EmptyObject, grant.Metadata?.InputSchema) is string reason)
+                return new(call.Id, false, FormatSchemaError(call.Resource, grant.Metadata, reason));
+            mcpArgs = EmptyObject;
+        }
 
         var replay = grant.Mutates && goalAttempt > 0 ? goalReplay : null;
         async Task<Result> VerifyEarlier(GoalReplayJournal.Receipt receipt)
@@ -251,9 +404,11 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
         report?.Invoke(new("execute", call.Resource));
         try
         {
-            var text = grant.ReadWithProgress == null
-                ? await grant.Read(token)
-                : await grant.ReadWithProgress(UpdateAsync, token);
+            var text = mcpArgs is JsonElement args && grant.ExecuteWithArguments != null
+                ? await grant.ExecuteWithArguments(args, token)
+                : grant.ReadWithProgress == null
+                    ? await grant.Read(token)
+                    : await grant.ReadWithProgress(UpdateAsync, token);
             if (started != null)
             {
                 if (call.Name is "write" or "edit") replay!.Changed(ResourceScope);

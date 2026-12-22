@@ -7,6 +7,7 @@ namespace Kelpie.Providers;
 public sealed class Mcp(HttpClient client, Uri endpoint)
 {
     private const string Version = "2025-06-18";
+    private static readonly JsonElement EmptyObject = JsonDocument.Parse("{}").RootElement.Clone();
     private readonly SemaphoreSlim gate = new(1);
     private string? session;
     private bool ready;
@@ -98,7 +99,7 @@ public sealed class Mcp(HttpClient client, Uri endpoint)
         }
     }
 
-    public sealed record Tool(string Name, string? Description, JsonElement InputSchema);
+    public sealed record Tool(string Name, string? Description, JsonElement InputSchema, JsonElement? OutputSchema = null);
 
     public async Task<IReadOnlyList<Tool>> DiscoverAsync(CancellationToken token = default)
     {
@@ -143,7 +144,10 @@ public sealed class Mcp(HttpClient client, Uri endpoint)
                 if (string.IsNullOrWhiteSpace(name) || !names.Add(name) || tools.Count >= 4096 ||
                     schema.ValueKind != JsonValueKind.Object)
                     throw new IOException("Invalid or excessive MCP tool catalog.");
-                tools.Add(new(name, entry.TryGetProperty("description", out var text) ? text.GetString() : null, schema));
+                JsonElement? outputSchema = entry.TryGetProperty("outputSchema", out var outSchema) &&
+                    outSchema.ValueKind == JsonValueKind.Object ? outSchema.Clone() : null;
+                tools.Add(new(name, entry.TryGetProperty("description", out var text) ? text.GetString() : null,
+                    schema.Clone(), outputSchema));
             }
             cursor = page.TryGetProperty("nextCursor", out var next) ? next.GetString() : null;
             if (cursor != null && (cursors.Count >= 63 || !cursors.Add(cursor)))
@@ -152,29 +156,96 @@ public sealed class Mcp(HttpClient client, Uri endpoint)
         return tools;
     }
 
-    public ReadGrant Bind(string tool, object arguments, bool readOnly = false, bool verifyDiscovery = false)
+    internal static string FormatCallResult(JsonElement result)
+    {
+        var payload = result.TryGetProperty("structuredContent", out var structured) &&
+            structured.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)
+            ? structured
+            : result.GetProperty("content");
+        using var buffer = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(buffer))
+            WriteWithoutMeta(writer, payload);
+        return Encoding.UTF8.GetString(buffer.ToArray());
+    }
+
+    private static void WriteWithoutMeta(Utf8JsonWriter writer, JsonElement element)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                writer.WriteStartObject();
+                foreach (var property in element.EnumerateObject())
+                {
+                    if (property.Name == "_meta") continue;
+                    writer.WritePropertyName(property.Name);
+                    WriteWithoutMeta(writer, property.Value);
+                }
+                writer.WriteEndObject();
+                break;
+            case JsonValueKind.Array:
+                writer.WriteStartArray();
+                foreach (var item in element.EnumerateArray())
+                    WriteWithoutMeta(writer, item);
+                writer.WriteEndArray();
+                break;
+            default:
+                element.WriteTo(writer);
+                break;
+        }
+    }
+
+    private async Task<string> CallToolAsync(string tool, JsonElement arguments, bool verifyDiscovery, CancellationToken token)
+    {
+        await gate.WaitAsync(token);
+        try
+        {
+            if (!verifyDiscovery) await InitializeAsync(token);
+            if (verifyDiscovery && !(await RefreshAsync(token)).Any(item => item.Name == tool))
+                throw new IOException("Configured MCP tool is unavailable.");
+            var result = await Send("tools/call", new { name = tool, arguments }, token);
+            if (result.TryGetProperty("isError", out var error) && error.GetBoolean())
+                throw new IOException("MCP tool failed.");
+            return FormatCallResult(result);
+        }
+        catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
+        {
+            session = null;
+            ready = false;
+            throw;
+        }
+        finally { gate.Release(); }
+    }
+
+    public ReadGrant Bind(string tool, object arguments, bool readOnly = false, bool verifyDiscovery = false,
+        ToolMetadata? metadata = null)
     {
         var fixedArgs = JsonSerializer.SerializeToElement(arguments);
-        return new(async token =>
+        return new(token => CallToolAsync(tool, fixedArgs, verifyDiscovery, token), Mutates: !readOnly)
         {
-            await gate.WaitAsync(token);
-            try
-            {
-                if (!verifyDiscovery) await InitializeAsync(token);
-                if (verifyDiscovery && !(await RefreshAsync(token)).Any(item => item.Name == tool))
-                    throw new IOException("Configured MCP tool is unavailable.");
-                var result = await Send("tools/call", new { name = tool, arguments = fixedArgs }, token);
-                if (result.TryGetProperty("isError", out var error) && error.GetBoolean())
-                    throw new IOException("MCP tool failed.");
-                return result.GetProperty("content").GetRawText();
-            }
-            catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
-            {
-                session = null;
-                ready = false;
-                throw;
-            }
-            finally { gate.Release(); }
-        }, Mutates: !readOnly);
+            Metadata = metadata
+        };
+    }
+
+    public ReadGrant Bind(Tool tool, bool readOnly = false, bool verifyDiscovery = false,
+        string? ns = null, string? nsDescription = null)
+    {
+        var metadata = new ToolMetadata(tool.Description, tool.InputSchema.Clone(), tool.OutputSchema?.Clone(),
+            ns, nsDescription);
+        return new(token => CallToolAsync(tool.Name, EmptyObject, verifyDiscovery, token), Mutates: !readOnly)
+        {
+            Metadata = metadata,
+            ExecuteWithArguments = (args, token) => CallToolAsync(tool.Name, args, verifyDiscovery, token)
+        };
+    }
+
+    public async Task<Dictionary<string, ReadGrant>> BindAllAsync(string ns, bool readOnly = false,
+        string? nsDescription = null, CancellationToken token = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(ns);
+        var discovered = await DiscoverAsync(token);
+        var grants = new Dictionary<string, ReadGrant>(StringComparer.Ordinal);
+        foreach (var tool in discovered)
+            grants[$"mcp/{ns}/{tool.Name}"] = Bind(tool, readOnly, verifyDiscovery: false, ns, nsDescription);
+        return grants;
     }
 }

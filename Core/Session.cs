@@ -154,13 +154,18 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         Result result;
         try
         {
+            var deferredMcp = !nested && options.CodeMode == CodeExposure.On &&
+                call.Name.StartsWith("mcp__", StringComparison.Ordinal);
             var blocked = !nested && options.CodeMode switch
             {
                 CodeExposure.Only => call.Name != "codemode",
                 CodeExposure.Off => call.Name is "codemode" or "code",
+                CodeExposure.On => deferredMcp,
                 _ => false
             };
-            if (options.EvaluationOnly || blocked || hooks?.BeforeTool != null && !await hooks.BeforeTool(call, token))
+            if (deferredMcp)
+                result = new(call.Id, false, "MCP tools are deferred to codemode. Call them inside codemode via Tools.Call (use DescribeNamespace, SearchTools, or DescribeTool).");
+            else if (options.EvaluationOnly || blocked || hooks?.BeforeTool != null && !await hooks.BeforeTool(call, token))
                 result = new(call.Id, false, "Tool disabled by session policy.");
             else if (call.Name is "subagent_send" or "subagent_inbox")
                 result = team?.Exchange(identity, call) ?? new(call.Id, false, "Messaging disabled.");

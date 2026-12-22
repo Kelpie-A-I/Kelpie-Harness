@@ -222,12 +222,58 @@ public static class ScriptApi
         lock (Bridge.Values) return Bridge.Values.TryGetValue(key, out var item) ? item.Deserialize<T>() : default;
     }
     public static JsonElement[] AllTools => Bridge.Input.GetProperty("catalog").EnumerateArray().ToArray();
-    public static IEnumerable<JsonElement> SearchTools(string query, int limit = 8) =>
-        AllTools.Where(item => item.ToString().Contains(query, StringComparison.OrdinalIgnoreCase)).Take(limit);
+    private static bool MatchesNamespace(JsonElement tool, string ns)
+    {
+        if (string.IsNullOrWhiteSpace(ns)) return false;
+        if (tool.TryGetProperty("namespace", out var prop) && prop.ValueKind == JsonValueKind.String)
+        {
+            var value = prop.GetString();
+            if (string.Equals(value, ns, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(value, "mcp__" + ns, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return tool.GetProperty("name").GetString()!.StartsWith(ns + "__", StringComparison.Ordinal);
+    }
+    public static string[] Namespaces => AllTools
+        .Select(t => t.TryGetProperty("namespace", out var prop) && prop.ValueKind == JsonValueKind.String
+            ? prop.GetString() : null)
+        .Where(ns => !string.IsNullOrWhiteSpace(ns))
+        .Select(ns => ns!)
+        .Distinct(StringComparer.Ordinal)
+        .OrderBy(ns => ns, StringComparer.Ordinal)
+        .ToArray();
+    public static JsonElement[] ListTools(string? ns = null) =>
+        ns == null ? AllTools : AllTools.Where(t => MatchesNamespace(t, ns)).ToArray();
+    public static IEnumerable<JsonElement> SearchTools(string query, int limit = 8, string? ns = null)
+    {
+        int capped = Math.Max(0, limit);
+        var source = ns == null ? AllTools : AllTools.Where(t => MatchesNamespace(t, ns));
+        if (string.IsNullOrWhiteSpace(query)) return source.Take(capped);
+        var terms = query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        return source
+            .Select(item =>
+            {
+                var name = item.GetProperty("name").GetString() ?? "";
+                var nsVal = item.TryGetProperty("namespace", out var prop) && prop.ValueKind == JsonValueKind.String
+                    ? prop.GetString() ?? "" : "";
+                var full = item.ToString();
+                bool exactSubstring = full.Contains(query, StringComparison.OrdinalIgnoreCase);
+                bool allTerms = terms.Length > 1 && terms.All(term => full.Contains(term, StringComparison.OrdinalIgnoreCase));
+                if (!exactSubstring && !allTerms) return (Match: false, Rank: 9, Item: item);
+                bool headerMatch = name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                    nsVal.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                    (terms.Length > 1 && terms.All(term => (name + " " + nsVal).Contains(term, StringComparison.OrdinalIgnoreCase)));
+                return (Match: true, Rank: headerMatch ? 0 : 1, Item: item);
+            })
+            .Where(x => x.Match)
+            .OrderBy(x => x.Rank)
+            .Select(x => x.Item)
+            .Take(capped);
+    }
     public static JsonElement? DescribeTool(string name) =>
         AllTools.Where(t => t.GetProperty("name").GetString() == name).Cast<JsonElement?>().FirstOrDefault();
     public static IEnumerable<JsonElement> DescribeNamespace(string name) =>
-        AllTools.Where(t => t.GetProperty("name").GetString()!.StartsWith(name + "__"));
+        AllTools.Where(t => MatchesNamespace(t, name));
 }
 
 public static class Tools

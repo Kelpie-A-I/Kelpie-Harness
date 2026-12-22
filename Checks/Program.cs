@@ -139,6 +139,7 @@ await CacheChecks.Run(Check);
 await CachePolicyChecks.Run(Check);
 await PlanChecks.Run(Check);
 await Reconnection.Run(Check);
+await McpCodeModeChecks.Run(Check, default);
 await Endurance.Run(Check, 48);
 Check(WslRunner.DrivePath(@"C:\test path\example") == "/mnt/c/test path/example", "WSL preserves drive path boundaries");
 foreach (string path in new[] { @"\\server\root", @"D:\..\other", @"C:\folder:stream" })
@@ -168,6 +169,7 @@ var recovered = await new Ollama(retryClient, "fixture").StreamAsync([new User("
 Check(transient.Attempts == 3 && recovered.OfType<Delta>().Single().Text == "ok", "Rate limits retry the same payload before streaming");
 if (args is ["--portable"]) return;
 await DecisionChecks.Run(Check, true);
+await McpCodeModeChecks.RunNative(Check, default);
 await Modes.Run(Check);
 await Workflows.Run(Check);
 

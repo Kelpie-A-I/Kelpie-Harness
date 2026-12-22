@@ -5,7 +5,9 @@ using Kelpie.Providers;
 using Kelpie.Runtime;
 
 internal sealed record Binding(Uri Endpoint, string Tool, JsonElement Arguments, bool ReadOnly = false,
-    Surface? Surface = null, string? Target = null, bool VerifyDiscovery = false);
+    Surface? Surface = null, string? Target = null, bool VerifyDiscovery = false,
+    string? Description = null, string? Namespace = null, string? NamespaceDescription = null,
+    JsonElement? InputSchema = null, JsonElement? OutputSchema = null, bool DynamicArguments = false);
 internal sealed record SkillFile(string Description, string Path);
 internal sealed record Bindings(Dictionary<string, Binding>? Tools, Dictionary<string, SkillFile>? Skills)
 {
@@ -19,12 +21,20 @@ internal sealed record Bindings(Dictionary<string, Binding>? Tools, Dictionary<s
         }) ?? throw new InvalidDataException("Invalid bindings.");
     }
 
+    private static readonly JsonElement DefaultObjectSchema =
+        JsonDocument.Parse("""{"type":"object"}""").RootElement.Clone();
+
     private static Uri Validate(Binding binding)
     {
         var endpoint = binding.Endpoint;
+        bool validArgs = binding.DynamicArguments
+            ? binding.Arguments.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.Object
+            : binding.Arguments.ValueKind == JsonValueKind.Object;
         if (!endpoint.IsAbsoluteUri || (endpoint.Scheme != "https" &&
             !(endpoint.IsLoopback && endpoint.Scheme == "http")) ||
-            !string.IsNullOrEmpty(endpoint.UserInfo) || binding.Arguments.ValueKind != JsonValueKind.Object)
+            !string.IsNullOrEmpty(endpoint.UserInfo) || !validArgs ||
+            binding.InputSchema is { ValueKind: not JsonValueKind.Object } ||
+            binding.OutputSchema is { ValueKind: not JsonValueKind.Object })
             throw new InvalidDataException("Invalid tool binding.");
         return endpoint;
     }
@@ -41,7 +51,7 @@ internal sealed record Bindings(Dictionary<string, Binding>? Tools, Dictionary<s
             {
                 index.TryGetValue(binding.Tool, out var tool);
                 tools.Add(new { binding = "mcp/" + key, available = tool != null, binding.ReadOnly,
-                    description = tool?.Description, inputSchema = tool?.InputSchema });
+                    description = tool?.Description, inputSchema = tool?.InputSchema, outputSchema = tool?.OutputSchema });
             }
         }
         return tools;
@@ -61,7 +71,23 @@ internal sealed record Bindings(Dictionary<string, Binding>? Tools, Dictionary<s
                 var executor = new ControlBridge(mcp, binding.Arguments, binding.VerifyDiscovery);
                 grants.Add($"{surface}/{binding.Target}/{key}", Control.Bind(executor, action, binding.ReadOnly));
             }
-            else grants.Add("mcp/" + key, mcp.Bind(binding.Tool, binding.Arguments, binding.ReadOnly, binding.VerifyDiscovery));
+            else if (binding.DynamicArguments)
+            {
+                var schema = binding.InputSchema?.Clone() ?? DefaultObjectSchema;
+                var tool = new Mcp.Tool(binding.Tool, binding.Description, schema, binding.OutputSchema?.Clone());
+                grants.Add("mcp/" + key, mcp.Bind(tool, binding.ReadOnly, binding.VerifyDiscovery,
+                    binding.Namespace, binding.NamespaceDescription));
+            }
+            else
+            {
+                var metadata = binding.Description != null || binding.Namespace != null ||
+                    binding.NamespaceDescription != null || binding.InputSchema != null || binding.OutputSchema != null
+                    ? new ToolMetadata(binding.Description, binding.InputSchema?.Clone(), binding.OutputSchema?.Clone(),
+                        binding.Namespace, binding.NamespaceDescription)
+                    : null;
+                grants.Add("mcp/" + key, mcp.Bind(binding.Tool, binding.Arguments, binding.ReadOnly,
+                    binding.VerifyDiscovery, metadata));
+            }
         }
         foreach (var (name, skill) in settings.Skills ?? [])
             skills.Add(name, new(skill.Description, token => File.ReadAllTextAsync(skill.Path, token)));

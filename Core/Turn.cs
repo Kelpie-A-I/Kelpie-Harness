@@ -10,9 +10,17 @@ internal static class Turn
     {
         if (options.EvaluationOnly)
             return new("Review the supplied evidence. Reply with complete or pending.", Tools: new Dictionary<string, string>());
-        var tools = workspace.Catalog(options.ReadOnly).Order(StringComparer.Ordinal).ToArray();
+        bool deferMcp = options.CodeMode != CodeExposure.Off;
+        var allKeys = workspace.Catalog(options.ReadOnly).Order(StringComparer.Ordinal).ToArray();
+        var tools = deferMcp
+            ? allKeys.Where(k => !k.StartsWith("mcp/", StringComparison.Ordinal)).ToArray()
+            : allKeys;
         var catalog = workspace.Tools(options.ReadOnly);
         Session.AddTeamTools(catalog, options);
+        if (deferMcp)
+            foreach (var key in catalog.Keys.Where(k => k.StartsWith("mcp__", StringComparison.Ordinal)).ToArray())
+                catalog.Remove(key);
+        string mcpSummary = deferMcp ? workspace.FormatMcpNamespaces(options.ReadOnly) : "";
         var supported = profile.Efforts ?? ["low", "medium", "high"];
         if (profile.SupportsReasoning && options.Reasoning != null && !supported.Contains(options.Reasoning))
             throw new ArgumentException("Unsupported reasoning effort.");
@@ -67,7 +75,10 @@ internal static class Turn
               "Return ambiguous inputs alongside partial results so you can resolve them without another read."
             : "\nWhen asked to read a resource, call read with its exact resource key before answering. Use the returned text as evidence.";
         if (options.CodeMode == CodeExposure.On)
+        {
             text += "\nUse native tools for simple or few-item reads; use codemode for bulk processing or local transformations.";
+            if (!string.IsNullOrEmpty(mcpSummary)) text += "\n" + mcpSummary;
+        }
         text += options.Mode switch
         {
             ActionMode.Ask => "\nAnswer the user's question using read-only investigation. Ask for clarification when needed.",
@@ -89,7 +100,8 @@ internal static class Turn
         }
         if (options.CodeMode == CodeExposure.Only)
         {
-            text += "\nUse tools inside codemode only. Available tools: " + JsonSerializer.Serialize(catalog);
+            text += "\nUse tools inside codemode only. Available tools:\n" + CatalogFormatter.FormatBoundedTools(catalog);
+            if (!string.IsNullOrEmpty(mcpSummary)) text += "\n" + mcpSummary;
             catalog.Clear();
         }
         if (options.CodeMode != CodeExposure.Off)

@@ -57,7 +57,8 @@ internal static class Functions
             => JsonSerializer.Deserialize<JsonElement>(call.Resource),
         "read" when call.Resource.StartsWith('{') && IsFileRequest(call.Resource)
             => JsonSerializer.Deserialize<JsonElement>(call.Resource),
-        _ when call.Name.StartsWith("mcp__") => new { },
+        _ when call.Name.StartsWith("mcp__") => call.Resource.StartsWith('{')
+            ? JsonSerializer.Deserialize<JsonElement>(call.Resource) : new { },
         _ => new { resource = call.Resource }
     };
 

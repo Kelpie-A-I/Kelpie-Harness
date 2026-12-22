@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace Kelpie;
 
 [System.Text.Json.Serialization.JsonDerivedType(typeof(User), "user")]
@@ -70,6 +72,9 @@ public interface ILanguageModel
 
 public enum ApprovalMode { Ask, ApproveForMe, FullAccess }
 public delegate Task<bool> Confirm(ReadCall call, CancellationToken token);
+public sealed record ToolMetadata(string? Description = null, JsonElement? InputSchema = null,
+    JsonElement? OutputSchema = null, string? Namespace = null, string? NamespaceDescription = null);
+
 public sealed record ReadGrant(Func<CancellationToken, Task<string>> Read,
     bool RequiresApproval = true, bool EligibleForAutomaticApproval = false,
     bool Mutates = false, bool MandatoryConfirmation = false,
@@ -80,4 +85,6 @@ public sealed record ReadGrant(Func<CancellationToken, Task<string>> Read,
     // True verifies current state; false means the effect is absent; null means it is unknown.
     // Never provide a verifier for an irreversible or otherwise ambiguous operation.
     public Func<CancellationToken, Task<bool?>>? VerifyGoalEffect { get; init; }
+    public ToolMetadata? Metadata { get; init; }
+    public Func<JsonElement, CancellationToken, Task<string>>? ExecuteWithArguments { get; init; }
 }

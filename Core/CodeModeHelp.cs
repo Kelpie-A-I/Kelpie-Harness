@@ -32,7 +32,7 @@ internal static class CodeModeHelp
     {
         const string tools = "Run a C# async method body without Markdown fences. Keep scripts short and direct without redundant commentary. " +
             "Task<string> Tools.Read(string path); Task<JsonElement> Tools.Call(string name, object? args = null); " +
-            "AllTools, SearchTools, Text(value), Store(key, value), Load<T>(key) and return. " +
+            "AllTools, Namespaces, ListTools(ns?), SearchTools(query, limit?, ns?), DescribeTool(name), DescribeNamespace(name), Text(value), Store(key, value), Load<T>(key) and return. " +
             "For a collection, read each input once in a single loop. Never sample a key in a separate script when reads are limited. Process all items and return the requested final format in the same script. " +
             "If a result is uncertain, include the relevant source text in the script output instead of a placeholder. " +
             "No direct host filesystem or network. Example for lengths (replace keys and transformation): " + ReadExample;

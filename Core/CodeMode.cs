@@ -1,8 +1,17 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Kelpie;
+
+internal sealed record ScriptToolInfo(
+    string Name,
+    string Description,
+    string? Namespace = null,
+    string? NamespaceDescription = null,
+    JsonElement? InputSchema = null,
+    JsonElement? OutputSchema = null);
 
 public sealed record ScriptModel(string Type, string Provider, string Id,
     Func<JsonElement, CancellationToken, Task<JsonElement>>? Run = null);
@@ -40,7 +49,31 @@ internal sealed class CodeMode
         }
     }
 
-    public async Task<Result> Run(ReadCall call, Dictionary<string, string> catalog,
+    private sealed record CatalogEntryDto(
+        [property: JsonPropertyName("name")] string Name,
+        [property: JsonPropertyName("description")] string Description,
+        [property: JsonPropertyName("namespace"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Namespace,
+        [property: JsonPropertyName("namespaceDescription"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? NamespaceDescription,
+        [property: JsonPropertyName("inputSchema"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] JsonElement? InputSchema,
+        [property: JsonPropertyName("outputSchema"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] JsonElement? OutputSchema);
+
+    private static bool TryParseJson(string text, out JsonElement element)
+    {
+        if (string.IsNullOrWhiteSpace(text)) { element = default; return false; }
+        try
+        {
+            using var doc = JsonDocument.Parse(text);
+            element = doc.RootElement.Clone();
+            return true;
+        }
+        catch (JsonException)
+        {
+            element = default;
+            return false;
+        }
+    }
+
+    public async Task<Result> Run(ReadCall call, IReadOnlyDictionary<string, ScriptToolInfo> catalog,
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
         CancellationToken token, DecisionEngine? engine = null,
         Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision = null,
@@ -76,7 +109,7 @@ internal sealed class CodeMode
         }
     }
 
-    private async Task<Result> Execute(ReadCall call, Dictionary<string, string> catalog,
+    private async Task<Result> Execute(ReadCall call, IReadOnlyDictionary<string, ScriptToolInfo> catalog,
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
         CancellationToken token, DecisionEngine? engine,
         Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision, Func<string?>? cacheVersion, ScriptAttemptTrace? trace)
@@ -199,17 +232,29 @@ internal sealed class CodeMode
                         finally { modelSlots.Release(); }
                     }
                 }
-                else if (catalog.ContainsKey(name))
+                else if (catalog.TryGetValue(name, out var info))
                 {
-                    string resource = args.ValueKind == JsonValueKind.String ? args.GetString()! :
-                        args.ValueKind == JsonValueKind.Object && args.TryGetProperty("resource", out var key)
-                            ? key.GetString()! : args.GetRawText();
+                    bool isMcp = name.StartsWith("mcp__", StringComparison.Ordinal);
+                    string resource = isMcp
+                        ? (args.ValueKind == JsonValueKind.String ? args.GetString()! : args.GetRawText())
+                        : (args.ValueKind == JsonValueKind.String ? args.GetString()! :
+                            args.ValueKind == JsonValueKind.Object && args.TryGetProperty("resource", out var key)
+                                ? key.GetString()! : args.GetRawText());
                     var result = await invoke(new($"{call.Id}.{id}", name, resource), ct);
                     ok = result.Success;
                     value = result.Text;
                     if (ok && name == "read") trace?.ReadSucceeded(resource);
-                    if (ok && name is "bash" or "shell" or "powershell" or "tool_search" or "todo" or "verify_text" || ok && name.StartsWith("mcp__"))
+                    if (ok && name is "bash" or "shell" or "powershell" or "tool_search" or "todo" or "verify_text")
                         value = JsonSerializer.Deserialize<JsonElement>(result.Text);
+                    else if (ok && isMcp && TryParseJson(result.Text, out var parsed))
+                        value = parsed;
+                    else if (!ok && isMcp && info.InputSchema is JsonElement schema &&
+                        !result.Text.Contains("inputSchema", StringComparison.Ordinal))
+                        value = result.Text + " Expected inputSchema: " + CatalogFormatter.CollapseAndTruncate(schema.GetRawText(), 1000);
+                }
+                else
+                {
+                    value = $"Unknown tool '{name}'. Use SearchTools(query), DescribeNamespace(name), or ListTools() to discover available tools.";
                 }
             }
             catch (Exception) when (!ct.IsCancellationRequested) { ok = false; value = "Tool failed."; }
@@ -223,7 +268,9 @@ internal sealed class CodeMode
             var input = new
             {
                 source, store, decisions = engine != null, decisionCapabilities = engine?.ScriptCapabilities ?? [],
-                catalog = catalog.Select(x => new { name = x.Key, description = x.Value }),
+                catalog = catalog.Values
+                    .OrderBy(x => x.Name, StringComparer.Ordinal)
+                    .Select(x => new CatalogEntryDto(x.Name, x.Description, x.Namespace, x.NamespaceDescription, x.InputSchema, x.OutputSchema)),
                 models = models.Select(x => new { type = x.Type, provider = x.Provider, id = x.Id, name = x.Id })
             };
             await stdin.WriteLineAsync(JsonSerializer.Serialize(input).AsMemory(), ct);

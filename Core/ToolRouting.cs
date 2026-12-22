@@ -70,6 +70,7 @@ public sealed partial class Session
                     choices.Count < Math.Min(256, Math.Max(2, maxChoices - catalog.Count)))
                     choices.Add(($"{name} {resource}", name, resource));
             }
+            bool deferMcp = catalog.ContainsKey("codemode");
             bool hasDirectTarget = false;
             if (policy.AllowDirectReads && policy.MaxConsecutiveDirectCalls > 0 && canReplay)
             {
@@ -78,13 +79,15 @@ public sealed partial class Session
                 if (requested.StartsWith("read ", StringComparison.OrdinalIgnoreCase))
                 {
                     var key = requested[5..];
-                    if (key.Length is > 0 and <= 512 && workspace.Catalog(true).Contains(key) &&
+                    if (key.Length is > 0 and <= 512 && !(deferMcp && key.StartsWith("mcp/", StringComparison.Ordinal)) &&
+                        workspace.Catalog(true).Contains(key) &&
                         catalog.ContainsKey("read") && !tried.Contains(("read", key)))
                         return await Propose(Direct("read", key));
                 }
                 int before = choices.Count;
                 foreach (var key in workspace.Catalog(true).Order(StringComparer.Ordinal))
-                    Add("read", key);
+                    if (!(deferMcp && key.StartsWith("mcp/", StringComparison.Ordinal)))
+                        Add("read", key);
                 int afterGrants = choices.Count;
                 Add("subagent_status", "{}");
                 Add("todo", """{"action":"list"}""");
