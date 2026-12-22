@@ -2,8 +2,7 @@
 
 ## Agent loop
 
-Core owns session history and policy. The C# implementation follows the
-outer follow-up loop and inner model/tool/steering loop in Pi. A session
+Core owns session history and policy. A session
 accepts one active run. Each run resolves a provider once, prepares the
 context and then streams model events. Complete responses can contain a
 batch of calls. Invalid IDs, truncated streams and duplicate IDs interrupt

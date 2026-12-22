@@ -108,9 +108,3 @@ A single run cannot establish relative performance.
 - [Session API](docs/api.md)
 - [Verification notes](docs/verification.md)
 - [Example host bindings](bindings.example.json)
-- [Pi license](PI-LICENSE)
-
-This implementation follows the [Pi agent loop](https://github.com/badlogic/pi-mono/blob/main/packages/agent/src/agent-loop.ts)
-in C#. It implements a subset of Pi behavior. The current runtime uses
-optional disk checkpoints, parallel reads, an isolated C# worker and trusted
-host bindings. It is intended for local development.
