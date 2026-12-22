@@ -69,7 +69,11 @@ does not perform capture with the CLI. To opt into exact-window capture,
 set both `allowScreenshot: true` and `desktop.captureLibrary` to the
 absolute path of a trusted Vercel agent-desktop ABI 7 library that exposes
 the generation-pinned capture entry point. No full-display fallback is
-used. See the
+used. On macOS, Windows and Linux X11, approved desktop actions draw an
+owner-specific virtual cursor by default. Set `showCursor: false` when
+opening the lease to hide it. The cursor is visual only: it never moves
+the OS pointer and does not confer control access. Wayland and unavailable
+renderers keep semantic actions without a cursor. See the
 [desktop adapter notes](../Runtime/Autonomous/Desktop.md).
 
 A desktop Host running in a VM works without Sky. A client can use the
@@ -86,7 +90,7 @@ not the execution model. A requested lease owner must match the target.
 | Method | Path | Input or behavior |
 | --- | --- | --- |
 | GET | `/targets?owner=project-one` | Capabilities for that owner, without endpoints |
-| POST | `/` | `{target,owner,consent:true,allowActions?,allowScreenshot?,sky?,minutes?}` opens a lease (default 15 minutes, max 60) |
+| POST | `/` | `{target,owner,consent:true,allowActions?,allowScreenshot?,sky?,minutes?,showCursor?}` opens a lease (default 15 minutes, max 60) |
 | GET | `/{id}` | Current control status and expiration |
 | POST | `/{id}/observe` | Current view ID and accessible elements |
 | POST | `/{id}/propose` | `{view,elementId,verb,text?}` submits an action for approval |

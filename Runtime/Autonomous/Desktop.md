@@ -65,3 +65,17 @@ only for an X11 environment; explicit Wayland environments are omitted.
 See upstream [CLI window scope](https://github.com/vercel-labs/agent-desktop/blob/433a9ca3624e44ebdd56827e9b5017fb19803a32/src/cli_args/mod.rs#L104)
 and the
 [reference ownership and resolution contract](https://github.com/vercel-labs/agent-desktop/blob/433a9ca3624e44ebdd56827e9b5017fb19803a32/apps/docs/content/docs/snapshots-and-refs.mdx).
+
+## Virtual cursors
+
+On Windows, macOS and local X11, an action-enabled lease defaults to a visible
+cursor; its trusted client may opt out with `showCursor: false`. The adapter
+starts a separate trace-free, multi-agent CLI session lazily on the first
+approved action. Its cursor identity, label and color come from the configured
+owner, not model output. The adapter rechecks the exact target and obtains the
+action reference in that session; it still calls only headless semantic
+commands. A pause, takeover, stop, expiry or Host shutdown retires the cursor
+session; resume uses a fresh one. Separate authorized owners can see different
+cursors, but visual profiles do not grant an additional lease or change
+ownership. A missing overlay keeps the original semantic path, without a
+physical-input fallback or replaying a dispatched action.

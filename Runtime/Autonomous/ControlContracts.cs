@@ -31,6 +31,6 @@ public sealed record ControlReview(Guid Id, ControlRequest Command, string Eleme
 public sealed record ControlStatus(Guid Id, ControlTargetInfo Target, ControlPhase Phase,
     bool SkyAttached, bool AllowsActions, bool AllowsScreenshot, DateTimeOffset ExpiresAt);
 public sealed record ControlOpen(string Target, string Owner, bool Consent, bool AllowActions = false,
-    bool AllowScreenshot = false, bool Sky = false, int Minutes = 15);
+    bool AllowScreenshot = false, bool Sky = false, int Minutes = 15, bool ShowCursor = true);
 
 public sealed class ControlUnavailableException(string message) : InvalidOperationException(message);

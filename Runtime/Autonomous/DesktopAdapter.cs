@@ -20,13 +20,14 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
     private readonly IDesktopWindowCapture? capture;
     private readonly string session = $"kelpie-{Guid.NewGuid():N}";
     private readonly string context;
+    private readonly HashSet<DesktopCursorSession> cursorSessions = [];
     private readonly SemaphoreSlim gate = new(1);
     private readonly CancellationTokenSource lifetime = new();
     private View? latest;
     private int disposed;
 
     private sealed record Entry(string QualifiedRef, string ReferenceFingerprint, ControlElement Control);
-    private sealed record View(string Revision, Dictionary<string, Entry> Entries, string Title);
+    private sealed record View(string Session, string Revision, Dictionary<string, Entry> Entries, string Title);
 
     public DesktopAdapter(string executable, DesktopWindowBinding binding, string? captureLibrary = null)
     {
@@ -57,7 +58,7 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
         try
         {
             latest = null;
-            var view = await RefreshAsync(stop.Token);
+            var view = await RefreshAsync(session, stop.Token);
             latest = view;
             var copied = view.Entries.Values.Select(entry =>
                 entry.Control with { Actions = entry.Control.Actions.ToArray() }).ToArray();
@@ -69,7 +70,22 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
         }
     }
 
-    public async Task ActAsync(SurfaceAction action, CancellationToken token)
+    public Task ActAsync(SurfaceAction action, CancellationToken token) => ActAsync(action, null, token);
+
+    internal DesktopCursorSession? CreateCursor(string owner) =>
+        transport.SupportsCursor ? new DesktopCursorSession(transport, owner) : null;
+
+    internal async Task EndCursorAsync(DesktopCursorSession cursor)
+    {
+        await gate.WaitAsync();
+        try
+        {
+            if (cursorSessions.Remove(cursor)) await cursor.EndAsync();
+        }
+        finally { gate.Release(); }
+    }
+
+    internal async Task ActAsync(SurfaceAction action, DesktopCursorSession? cursor, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(action);
         using var stop = Link(token);
@@ -91,7 +107,13 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
             latest = null;
             await VerifyWindowAsync(stop.Token);
             await MatchReferenceAsync(view, entry, stop.Token);
-            var current = await RefreshAsync(stop.Token);
+            string? cursorScope = null;
+            if (cursor is { IsRetired: false })
+            {
+                cursorSessions.Add(cursor);
+                cursorScope = await cursor.StartAsync(stop.Token);
+            }
+            var current = await RefreshAsync(cursorScope ?? session, stop.Token);
             if (!current.Entries.TryGetValue(action.ElementId, out var fresh) ||
                 !SameControl(entry.Control, fresh.Control))
                 throw new InvalidOperationException("The selected desktop control or its live state changed.");
@@ -108,7 +130,9 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
             string[] arguments = action.Verb == ControlVerb.Fill
                 ? [fresh.QualifiedRef, "--stdin", "--timeout-ms=0"]
                 : [fresh.QualifiedRef, "--timeout-ms=0"];
-            using var outcome = await RunAsync(command, arguments, action.Text, stop.Token);
+            if (cursor is { IsRetired: true }) throw new OperationCanceledException(stop.Token);
+            using var outcome = await RunAsync(command, arguments, action.Text, stop.Token,
+                current.Session, cursorScope != null ? cursor!.AgentId : null);
             stop.Token.ThrowIfCancellationRequested();
         }
         finally
@@ -144,6 +168,8 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
         try
         {
             latest = null;
+            await Task.WhenAll(cursorSessions.Select(cursor => cursor.EndAsync()));
+            cursorSessions.Clear();
             await transport.DisposeAsync();
         }
         finally
@@ -158,12 +184,12 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
         return CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, token);
     }
 
-    private async Task<View> RefreshAsync(CancellationToken token)
+    private async Task<View> RefreshAsync(string scope, CancellationToken token)
     {
         await VerifyWindowAsync(token);
         using var observation = await RunAsync("snapshot",
             ["--surface=window", $"--app={binding.Application}", $"--window-id={binding.WindowId}",
-                "--max-depth=16", "--interactive-only", "--timeout-ms=3000"], null, token);
+                "--max-depth=16", "--interactive-only", "--timeout-ms=3000"], null, token, scope);
         var data = observation.RootElement.GetProperty("data");
         var window = Get(data, "window");
         var revision = ReadString(data, "snapshot_id");
@@ -172,19 +198,19 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
             Get(data, "complete").ValueKind != JsonValueKind.True ||
             Get(data, "identity_unproven").ValueKind is not (JsonValueKind.Undefined or JsonValueKind.False))
             throw new InvalidDataException("The desktop observation did not prove a complete pinned window.");
-        using var map = JsonDocument.Parse(await transport.ReadRefMapAsync(session, revision, token));
+        using var map = JsonDocument.Parse(await transport.ReadRefMapAsync(scope, revision, token));
         var entries = Get(map.RootElement, "inner");
         if (entries.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException("The desktop reference map is unavailable.");
         var controls = ParseTree(Get(data, "tree"), entries, revision, token);
         await VerifyWindowAsync(token);
         token.ThrowIfCancellationRequested();
-        return new View(revision, controls, Display(ReadString(window, "title"), 180));
+        return new View(scope, revision, controls, Display(ReadString(window, "title"), 180));
     }
 
     private async Task MatchReferenceAsync(View view, Entry entry, CancellationToken token)
     {
-        using var map = JsonDocument.Parse(await transport.ReadRefMapAsync(session, view.Revision, token));
+        using var map = JsonDocument.Parse(await transport.ReadRefMapAsync(view.Session, view.Revision, token));
         var saved = Get(Get(map.RootElement, "inner"), LocalRef(entry.QualifiedRef, view.Revision));
         VerifyReference(saved);
         if (Digest(saved.GetRawText()) != entry.ReferenceFingerprint)
@@ -211,10 +237,12 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
         return Display(ReadString(owners[0], "title"), 256);
     }
 
-    private async Task<JsonDocument> RunAsync(string command, string[] parameters, string? input, CancellationToken token)
+    private async Task<JsonDocument> RunAsync(string command, string[] parameters, string? input, CancellationToken token,
+        string? scope = null, string? actor = null)
     {
         token.ThrowIfCancellationRequested();
-        var output = await transport.RunAsync([$"--session={session}", command, .. parameters], input, token);
+        string[] global = actor == null ? [$"--session={scope ?? session}"] : [$"--session={scope}", $"--agent-id={actor}"];
+        var output = await transport.RunAsync([.. global, command, .. parameters], input, token);
         var result = JsonDocument.Parse(output);
         if (ReadString(result.RootElement, "version") != "2.7" ||
             ReadString(result.RootElement, "command") != command ||

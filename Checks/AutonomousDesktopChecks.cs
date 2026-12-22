@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using Kelpie.Runtime.Autonomous;
 
@@ -87,6 +88,101 @@ internal static class AutonomousDesktopChecks
             capture.Calls.SequenceEqual(new[] { observedTarget }) &&
             await Refused(() => capturing.CaptureAsync(default)) && capture.Calls.Count == 1,
             "Desktop enables point-in-time capture only through the explicit exact-window capability and rejects a changed generation");
+
+        await Cursors(check);
+    }
+
+    private static async Task Cursors(Action<bool, string> check)
+    {
+        var fixture = new DesktopFixture { SupportsCursor = true };
+        var adapter = new DesktopAdapter(new(Application, Window, 47, Instance), fixture);
+        var clock = new CursorClock();
+        await using var registry = new ControlRegistry(
+            [new("desktop", "owner-alpha", ControlTargetKind.PersonalDesktop, "cursor-fixture", adapter, AllowActions: true)], clock);
+        var lease = registry.Open(new("desktop", "owner-alpha", true, AllowActions: true, Minutes: 1));
+        var first = await Proposal(lease);
+        await lease.ConfirmAsync(first.Id, false, default);
+        check(fixture.CursorCommands.IsEmpty && fixture.Actions.Count == 0,
+            "Desktop cursor presentation does not initialize for observation or a declined action");
+
+        await Click(lease);
+        await Click(lease);
+        var setup = fixture.CursorCommands.ToArray();
+        check(setup.Length == 2 && setup[0].SequenceEqual(new[] { "session", "start", "--no-trace", "--cursor", "--multi-agent" }) &&
+            setup[1][4] == "--label=owner-alpha" && setup[1][5].StartsWith("--fill=#", StringComparison.Ordinal) &&
+            fixture.ActionScopes.All(scope => scope.Session == "run-1-47-1" && scope.Agent == setup[1][1]) &&
+            fixture.Actions.Count == 2 && fixture.Actions.All(x => !x.Arguments.Contains("--headed")),
+            "Desktop defaults to one trusted virtual actor and reuses its trace-free semantic session without physical input");
+
+        lease.Signal(ControlSignal.Pause);
+        await Ended(fixture, "run-1-47-1");
+        lease.Signal(ControlSignal.Resume);
+        await Click(lease);
+        lease.Signal(ControlSignal.Takeover);
+        await Ended(fixture, "run-1-47-2");
+        lease.Signal(ControlSignal.Resume);
+        await Click(lease);
+        clock.Now += TimeSpan.FromMinutes(2);
+        check(lease.Status.Phase == ControlPhase.Stopped, "Desktop cursor lease expires without altering control policy");
+        await Ended(fixture, "run-1-47-3");
+        check(fixture.ActionScopes.Select(x => x.Agent).Distinct().Count() == 1 &&
+            fixture.ActionScopes.Select(x => x.Session).Distinct().Count() == 3,
+            "Desktop retires each cursor on pause, takeover and expiry, then resumes under a fresh session and the same actor identity");
+
+        var hidden = registry.Open(new("desktop", "owner-alpha", true, AllowActions: true, ShowCursor: false));
+        var before = fixture.CursorCommands.Count;
+        await Click(hidden);
+        hidden.Signal(ControlSignal.Stop);
+        check(fixture.CursorCommands.Count == before && fixture.ActionScopes[^1].Agent == null,
+            "Desktop allows explicit cursor opt-out without weakening or disabling the semantic action");
+
+        fixture.FailCursorProfile = true;
+        var fallback = registry.Open(new("desktop", "owner-alpha", true, AllowActions: true));
+        var actions = fixture.Actions.Count;
+        await Click(fallback);
+        await Ended(fixture, "run-1-47-4");
+        fallback.Signal(ControlSignal.Stop);
+        check(fixture.Actions.Count == actions + 1 && fixture.ActionScopes[^1].Agent == null,
+            "A cursor setup failure tears down its session and dispatches the authorized semantic action only once");
+
+        fixture.FailCursorProfile = false;
+        var normal = registry.Open(new("desktop", "owner-alpha", true, AllowActions: true));
+        await Click(normal);
+        await registry.DisposeAsync();
+        await Ended(fixture, "run-1-47-5");
+        check(fixture.Disposed, "Desktop disposes an active cursor before disposing its transport");
+
+        var a = new DesktopCursorSession(fixture, "owner-alpha");
+        var b = new DesktopCursorSession(fixture, "owner-beta");
+        check(a.AgentId != b.AgentId && a.AgentId == new DesktopCursorSession(fixture, "owner-alpha").AgentId,
+            "Desktop cursor identity is stable and separated by the trusted target owner");
+    }
+
+    private static async Task<ControlReview> Proposal(ControlLease lease)
+    {
+        var view = await lease.ObserveAsync(default);
+        var button = view.Elements.Single(e => e.Name == "Save draft");
+        return lease.Propose(new(view.Id, button.Id, ControlVerb.Activate));
+    }
+
+    private static async Task Click(ControlLease lease)
+    {
+        var review = await Proposal(lease);
+        if (!await lease.ConfirmAsync(review.Id, true, default))
+            throw new InvalidOperationException("The fixture action was not dispatched.");
+    }
+
+    private static async Task Ended(DesktopFixture fixture, string session)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        while (!fixture.CursorCommands.Any(x => x.SequenceEqual(new[] { "session", "end", session })))
+            await Task.Delay(10, deadline.Token);
+    }
+
+    private sealed class CursorClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
     }
 
     private sealed class CaptureFixture : IDesktopWindowCapture
@@ -111,6 +207,12 @@ internal static class AutonomousDesktopChecks
     {
         private int snapshots;
         private string? session;
+        private int overlayCount;
+        private string? lastSnapshotScope;
+        public bool SupportsCursor { get; init; }
+        internal bool FailCursorProfile { get; set; }
+        internal ConcurrentQueue<string[]> CursorCommands { get; } = new();
+        internal List<(string Session, string? Agent)> ActionScopes { get; } = [];
         internal string Instance { get; set; } = AutonomousDesktopChecks.Instance;
         internal string ReferenceWindow { get; set; } = Window;
         internal bool RewriteSameWindowReference { get; set; }
@@ -125,12 +227,27 @@ internal static class AutonomousDesktopChecks
         public async Task<ReadOnlyMemory<byte>> RunAsync(string[] arguments, string? input, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            if (!arguments[0].StartsWith("--session=kelpie-", StringComparison.Ordinal))
+            if (SupportsCursor && arguments[0] == "session")
+            {
+                CursorCommands.Enqueue(arguments);
+                return arguments[1] == "start"
+                    ? Replied("session", new { session_id = $"run-1-47-{++overlayCount}", trace = "off" })
+                    : Replied("session", new { session_id = arguments[2], ended_at = 1 });
+            }
+            if (!arguments[0].StartsWith("--session=", StringComparison.Ordinal))
                 throw new InvalidDataException("Unscoped fixture transport.");
-            session ??= arguments[0]["--session=".Length..];
-            if (arguments[0] != "--session=" + session)
+            var scope = arguments[0]["--session=".Length..];
+            if (scope.StartsWith("kelpie-", StringComparison.Ordinal)) session ??= scope;
+            if (scope != session && (!SupportsCursor || scope != $"run-1-47-{overlayCount}"))
                 throw new InvalidDataException("Unexpected fixture session.");
-            var command = arguments[1];
+            int position = arguments[1].StartsWith("--agent-id=", StringComparison.Ordinal) ? 2 : 1;
+            var command = arguments[position];
+            if (command == "cursor-overlay")
+            {
+                CursorCommands.Enqueue(arguments);
+                if (FailCursorProfile) throw new InvalidOperationException("Presentation unavailable.");
+                return Replied(command, new { session_id = scope, agent_id = arguments[1]["--agent-id=".Length..] });
+            }
             switch (command)
             {
                 case "list-windows":
@@ -145,6 +262,7 @@ internal static class AutonomousDesktopChecks
                         blocked.TrySetResult();
                         await Task.Delay(Timeout.Infinite, token);
                     }
+                    lastSnapshotScope = scope;
                     var revision = $"sfixture{++snapshots}";
                     return Replied(command, new
                     {
@@ -166,7 +284,8 @@ internal static class AutonomousDesktopChecks
                 case "click":
                 case "set-value":
                 case "focus":
-                    Actions.Add((arguments[1..], input));
+                    ActionScopes.Add((scope, position == 2 ? arguments[1] : null));
+                    Actions.Add((arguments[position..], input));
                     return Replied(command, new { delivered = true });
                 default:
                     throw new InvalidDataException("Unanticipated agent-desktop command.");
@@ -176,7 +295,7 @@ internal static class AutonomousDesktopChecks
         public Task<ReadOnlyMemory<byte>> ReadRefMapAsync(string currentSession, string revision, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            if (currentSession != session || revision != $"sfixture{snapshots}")
+            if (currentSession != lastSnapshotScope || revision != $"sfixture{snapshots}")
                 throw new InvalidDataException("Unanticipated reference map.");
             var entries = new Dictionary<string, object>
             {

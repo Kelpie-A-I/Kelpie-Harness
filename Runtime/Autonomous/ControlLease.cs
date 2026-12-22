@@ -12,6 +12,8 @@ public sealed class ControlLease
     private readonly SemaphoreSlim surface;
     private readonly TimeProvider clock;
     private readonly ITimer expiryTimer;
+    private readonly DesktopAdapter? desktop;
+    private DesktopCursorSession? cursor;
     private CancellationTokenSource current = new();
     private CancellationTokenSource sky = new();
     private ControlPhase phase = ControlPhase.Active;
@@ -33,6 +35,8 @@ public sealed class ControlLease
         this.clock = clock;
         AllowsActions = options.AllowActions;
         AllowsScreenshot = options.AllowScreenshot;
+        desktop = options.AllowActions && options.ShowCursor ? target.Adapter as DesktopAdapter : null;
+        cursor = desktop?.CreateCursor(info.Owner);
         skyAttached = options.Sky;
         var lifetime = TimeSpan.FromMinutes(options.Minutes);
         ExpiresAt = clock.GetUtcNow() + lifetime;
@@ -73,6 +77,7 @@ public sealed class ControlLease
             _ => throw new ArgumentException("Invalid control signal.")
         };
         CancellationTokenSource? previous = null;
+        DesktopCursorSession? retired = null;
         ControlStatus status;
         lock (sync)
         {
@@ -84,11 +89,15 @@ public sealed class ControlLease
                     phase = requested;
                     if (phase == ControlPhase.Stopped) skyAttached = false;
                     previous = BeginEpoch();
+                    retired = cursor;
+                    retired?.Retire();
+                    cursor = phase == ControlPhase.Active ? desktop?.CreateCursor(info.Owner) : null;
                 }
             }
             status = new(Id, ControlRegistry.Copy(info), phase, skyAttached, AllowsActions, AllowsScreenshot, ExpiresAt);
         }
         if (previous != null) Cancel(previous);
+        if (retired != null) _ = desktop!.EndCursorAsync(retired);
         if (status.Phase == ControlPhase.Stopped) expiryTimer.Dispose();
         return status;
     }
@@ -302,19 +311,22 @@ public sealed class ControlLease
         SurfaceCall(epoch, async ct =>
         {
             SurfaceAction action;
+            DesktopCursorSession? presentation;
             lock (sync)
             {
                 Verify(epoch);
                 if (pending != null) throw new ControlUnavailableException("Resolve the pending control action first.");
                 var approved = Validate(request);
                 action = new(approved.Scene.Revision, request.ElementId, request.Verb, request.Text);
+                presentation = cursor;
                 actionInProgress = true;
                 scene = null;
             }
             try
             {
                 ct.ThrowIfCancellationRequested();
-                await target.Adapter.ActAsync(action, ct);
+                if (presentation != null) await desktop!.ActAsync(action, presentation, ct);
+                else await target.Adapter.ActAsync(action, ct);
                 ct.ThrowIfCancellationRequested();
                 lock (sync) Verify(epoch);
                 return true;

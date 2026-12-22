@@ -192,17 +192,48 @@ def desktop_fixture(directory):
         return None
     cli = directory / "fixture-desktop"
     audit = directory / "desktop-clicks"
-    cli.write_text(f"#!{Path(sys.executable).resolve()}\n" + f"audit = {str(audit)!r}\n" + """
+    cursor_audit = directory / "desktop-cursors"
+    cli.write_text(f"#!{Path(sys.executable).resolve()}\n" + f"audit = {str(audit)!r}\n" +
+                   f"cursor_audit = {str(cursor_audit)!r}\n" + """
 import json
 import os
 from pathlib import Path
 import sys
 
-session, command, *args = sys.argv[1:]
-assert session.startswith("--session=kelpie-")
-session = session.split("=", 1)[1]
-assert len(session) == 39 and all(c in "0123456789abcdef" for c in session[7:])
-if command == "list-windows":
+def cursor_event(event):
+    with open(cursor_audit, "a") as out:
+        print(event, file=out)
+
+arguments = sys.argv[1:]
+cursor_id = "run-1-47-1"
+if arguments[0] == "session":
+    if arguments == ["session", "start", "--no-trace", "--cursor", "--multi-agent"]:
+        cursor_event("start")
+        data = {"session_id": cursor_id, "trace": "off"}
+    else:
+        assert arguments == ["session", "end", cursor_id], arguments
+        cursor_event("end")
+        data = {"session_id": cursor_id, "ended_at": 2}
+    print(json.dumps({"ok": True, "version": "2.7", "command": "session", "data": data}))
+    sys.exit(0)
+
+scope, *arguments = arguments
+assert scope.startswith("--session="), scope
+session = scope.split("=", 1)[1]
+overlay = session == cursor_id
+agent = None
+if arguments[0].startswith("--agent-id="):
+    agent = arguments.pop(0).split("=", 1)[1]
+    assert overlay and len(agent) == 31 and agent.startswith("kelpie-")
+if not overlay:
+    assert len(session) == 39 and all(c in "0123456789abcdef" for c in session[7:])
+command, *args = arguments
+if command == "cursor-overlay":
+    assert overlay and agent and args[0:2] == ["enable", "--label=alpha"]
+    assert args[2].startswith("--fill=#") and args[3] == "--accent=" + args[2].split("=", 1)[1]
+    cursor_event("profile")
+    data = {"session_id": cursor_id, "agent_id": agent}
+elif command == "list-windows":
     assert args == ["--app=Synthetic Notes", "--timeout-ms=1500"]
     data = [{"id": "window-21", "app_name": "Synthetic Notes", "pid": 47,
              "process_instance": "generation-a", "accessible": True}]
@@ -222,6 +253,9 @@ elif command == "snapshot":
                        "ref_id": "@sfixture1:e1", "available_actions": ["Click"]}]}}
 elif command == "click":
     assert args == ["@sfixture1:e1", "--timeout-ms=0"]
+    if overlay:
+        assert agent is not None
+        cursor_event("click")
     with open(audit, "a") as out:
         print("saved synthetic draft", file=out)
     data = {"delivered": True}
@@ -230,7 +264,7 @@ else:
 print(json.dumps({"ok": True, "version": "2.7", "command": command, "data": data}))
 """, encoding="utf-8")
     cli.chmod(0o700)
-    return cli, audit
+    return cli, audit, cursor_audit
 
 
 class HostSmoke:
@@ -260,6 +294,8 @@ class HostSmoke:
         keep = ("HOME", "PATH", "USERPROFILE", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR", "SystemRoot", "WINDIR",
                 "DOTNET_ROOT", "DOTNET_CLI_HOME", "LANG", "LC_ALL")
         self.env = {name: os.environ[name] for name in keep if name in os.environ}
+        if sys.platform.startswith("linux"):
+            self.env.update(DISPLAY=":97", XDG_SESSION_TYPE="x11")
         self.env.update(KELPIE_SESSION_TOKEN=self.secret, KELPIE_CONTROL_TARGETS=str(config),
                         KELPIE_PROFILES=str(models), KELPIE_SUBAGENT_PROFILES=str(directory / "profiles"))
 
@@ -433,9 +469,11 @@ class HostSmoke:
         draft = self.observe(path)
         assert [item["name"] for item in draft["elements"]] == [name]
         review = self.propose(path, draft, name)
+        _, audit, cursor_audit = self.desktop
+        assert not cursor_audit.exists()
         self.confirm(path, review, True)
-        audit = self.desktop[1]
         assert audit.read_text().splitlines() == ["saved synthetic draft"]
+        assert cursor_audit.read_text().splitlines() == ["start", "profile", "click"]
         self.call("POST", path + "/screenshot", 409, {"consent": True})
         self.call("POST", path + "/sky", 400, {"attached": True, "consent": False})
         assert self.call("POST", path + "/sky", 200, {"attached": True, "consent": True})["skyAttached"]
@@ -469,6 +507,16 @@ class HostSmoke:
         assert audit.read_text().splitlines() == ["saved synthetic draft"]
         assert self.peer.model_calls == ["Use the draft-saving control", "Block the fixture interpreter"]
         assert duration is not None
+        deadline = monotonic() + 4
+        while monotonic() < deadline and "end" not in cursor_audit.read_text().splitlines():
+            sleep(.02)
+        assert cursor_audit.read_text().splitlines() == ["start", "profile", "click", "end"]
+        hidden = ROOT + "/" + self.start("virtual", "alpha", allowActions=True, showCursor=False)["id"]
+        hidden_review = self.propose(hidden, self.observe(hidden), name)
+        self.confirm(hidden, hidden_review, True)
+        self.phase(hidden, "Stop", "stopped")
+        assert audit.read_text().splitlines() == ["saved synthetic draft"] * 2
+        assert cursor_audit.read_text().splitlines() == ["start", "profile", "click", "end"]
 
 
 def main():
