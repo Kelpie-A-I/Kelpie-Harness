@@ -73,8 +73,9 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
 
     public Task ActAsync(SurfaceAction action, CancellationToken token) => ActAsync(action, null, token);
 
-    internal DesktopCursorSession? CreateCursor(string owner) =>
-        transport.SupportsCursor ? new DesktopCursorSession(transport, owner) : null;
+    internal DesktopCursorSession? CreateCursor(string owner, bool forSky = false) =>
+        transport.SupportsCursor ? new DesktopCursorSession(transport,
+            forSky ? owner + ":sky" : owner, forSky ? "Kelpie Sky" : null) : null;
 
     internal async Task EndCursorAsync(DesktopCursorSession cursor)
     {

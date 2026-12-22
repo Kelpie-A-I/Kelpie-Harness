@@ -82,8 +82,10 @@ screenshots remain unavailable on Linux Wayland. See the
 
 A desktop Host running in a VM works without Sky. A client can use the
 same API through an already authorized paired connection to that VM.
-The Host remains loopback-only. VM provisioning, network pairing, audio
-capture/transcription, and the visible desktop/extension UI are separate.
+The Host remains loopback-only. VM provisioning, network pairing, and the
+visible desktop/extension UI are separate. [Sky live voice](sky-voice.md)
+documents the streaming Host API; the client owns mic capture, local VAD,
+echo cancellation, and speaker playback.
 
 ## Authenticated API
 
@@ -103,6 +105,7 @@ not the execution model. A requested lease owner must match the target.
 | POST | `/{id}/screenshot` | `{consent:true}` requests one PNG when both the lease and adapter allow it |
 | POST | `/{id}/sky` | `{attached,consent}` joins or leaves an existing desktop/VM lease |
 | GET | `/{id}/sky/maps` | Active Sky accessibility updates as NDJSON; ends on pause, takeover, detach, or stop |
+| GET | `/{id}/sky/voice` | Authenticated WebSocket for explicitly opted-in [full-duplex voice and spoken approvals](sky-voice.md) |
 | POST | `/{id}/action-intent` | `{text,model?,decisionModel?,shareScreenshotWithModel?}` proposes one semantic action for Browser or Desktop; no Sky attachment required |
 | POST | `/{id}/intent` | `{text,model?,decisionModel?,shareScreenshotWithModel?}` proposes one semantic action or handles an immediate Sky control command; requires a Sky attachment |
 

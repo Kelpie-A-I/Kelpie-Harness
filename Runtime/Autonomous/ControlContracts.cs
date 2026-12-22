@@ -22,10 +22,11 @@ public interface IControlAdapter
 
 public sealed record ControlTarget(string Id, string Owner, ControlTargetKind Kind, string SurfaceKey,
     IControlAdapter Adapter, bool AllowActions = false, bool AllowScreenshot = false, string? DecisionProvider = null,
-    ControlVerb[]? ActionScope = null, bool ScreenObservations = false, string? ObservationDecisionProvider = null);
+    ControlVerb[]? ActionScope = null, bool ScreenObservations = false, string? ObservationDecisionProvider = null,
+    bool AllowVoice = false);
 
 public sealed record ControlTargetInfo(string Id, string Owner, ControlTargetKind Kind,
-    ControlVerb[] Actions, bool CanCapture);
+    ControlVerb[] Actions, bool CanCapture, bool CanUseVoice = false);
 public sealed record ControlView(Guid Id, string? Title, ControlElement[] Elements);
 public sealed record ControlRequest(Guid View, string ElementId, ControlVerb Verb, string? Text = null);
 public sealed record ControlReview(Guid Id, ControlRequest Command, string ElementName);

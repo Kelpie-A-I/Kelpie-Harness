@@ -78,6 +78,7 @@ internal static class ControlApi
                     catch (Exception e) when (e is OperationCanceledException or IOException or ControlUnavailableException) { }
                 }, "application/x-ndjson"));
             }));
+        api.MapGet("/{id:guid}/sky/voice", SkyVoiceApi.Accept);
         api.MapPost("/{id:guid}/intent", (Guid id, Intent intent, ControlRegistry registry, Configuration config, CancellationToken token) =>
             With(registry, id, lease => Interpret(lease, intent, config, true, token)));
         api.MapPost("/{id:guid}/action-intent", (Guid id, Intent intent, ControlRegistry registry, Configuration config, CancellationToken token) =>
@@ -89,14 +90,7 @@ internal static class ControlApi
         if (string.IsNullOrWhiteSpace(intent.Text) || intent.Text.Length > ControlIntent.MaxInput)
             throw new ArgumentException("Expected a bounded text or transcribed instruction.");
         if (forSky && !lease.Status.SkyAttached) throw new ControlUnavailableException("Sky is not attached to this session.");
-        var command = !forSky ? null : intent.Text.Trim().TrimEnd('.', '!', '?').ToLowerInvariant() switch
-        {
-            "stop" or "para" or "pare" or "parar" => ControlSignal.Stop,
-            "pause" or "pausa" or "pausar" => ControlSignal.Pause,
-            "take over" or "takeover" or "assumir" => ControlSignal.Takeover,
-            "resume" or "continuar" or "retomar" => ControlSignal.Resume,
-            _ => (ControlSignal?)null
-        };
+        var command = forSky ? SignalForText(intent.Text) : null;
         if (command.HasValue) return Results.Ok(new { status = "control", control = lease.Signal(command.Value) });
         var profiles = config.Models();
         var key = intent.Model ?? profiles.FirstOrDefault(entry => entry.Value.Automatic).Key;
@@ -138,6 +132,15 @@ internal static class ControlApi
         return Results.Ok(new { resolved.Answer.Status, resolved.Answer.Source, proposal = resolved.Proposal,
             usage = new { input, output, decisions = decisionUsage } });
     }
+
+    internal static ControlSignal? SignalForText(string text) => text.Trim().TrimEnd('.', '!', '?').ToLowerInvariant() switch
+    {
+        "stop" or "para" or "pare" or "parar" => ControlSignal.Stop,
+        "pause" or "pausa" or "pausar" => ControlSignal.Pause,
+        "take over" or "takeover" or "assumir" => ControlSignal.Takeover,
+        "resume" or "continuar" or "retomar" => ControlSignal.Resume,
+        _ => null
+    };
 
     private static Task<IResult> With(ControlRegistry registry, Guid id, Func<ControlLease, Task<IResult>> action) =>
         registry.Find(id) is { } lease ? Execute(() => action(lease)) : Task.FromResult(Results.NotFound());

@@ -30,10 +30,11 @@ public sealed class ControlRegistry : IAsyncDisposable
                 throw new ArgumentException("Invalid control target.");
             var actions = (target.ActionScope ?? target.Adapter.SupportedActions.ToArray()).Distinct().Order().ToArray();
             if (actions.Any(verb => !Enum.IsDefined(verb) || !target.Adapter.SupportedActions.Contains(verb)) || target.AllowActions && actions.Length == 0 ||
-                target.AllowScreenshot && !target.Adapter.CanCapture)
+                target.AllowScreenshot && !target.Adapter.CanCapture || target.AllowVoice &&
+                (!target.AllowActions || target.Kind is not (ControlTargetKind.PersonalDesktop or ControlTargetKind.DedicatedVm)))
                 throw new ArgumentException("Configured control permissions exceed adapter capabilities.");
             if (!targets.TryAdd(target.Id, new(target, new(target.Id, target.Owner, target.Kind,
-                target.AllowActions ? actions : [], target.AllowScreenshot))) || !surfaceKeys.Add(target.SurfaceKey))
+                target.AllowActions ? actions : [], target.AllowScreenshot, target.AllowVoice))) || !surfaceKeys.Add(target.SurfaceKey))
                 throw new ArgumentException("Duplicate control target or underlying surface.");
         }
         if (targets.Count > 32) throw new ArgumentException("Too many control targets.");

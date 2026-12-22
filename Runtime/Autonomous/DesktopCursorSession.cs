@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace Kelpie.Runtime.Autonomous;
 
-internal sealed class DesktopCursorSession(IDesktopAgentTransport transport, string owner)
+internal sealed class DesktopCursorSession(IDesktopAgentTransport transport, string owner, string? display = null)
 {
     private readonly byte[] identity = SHA256.HashData(Encoding.UTF8.GetBytes(owner));
     private static readonly string[] Palette = ["#A78BFA", "#38BDF8", "#34D399", "#FBBF24", "#F472B6", "#FB923C", "#818CF8", "#2DD4BF"];
@@ -33,7 +33,7 @@ internal sealed class DesktopCursorSession(IDesktopAgentTransport transport, str
             session = id;
             if (Field(manifest, "trace") != "off" || IsRetired) return null;
 
-            var label = owner[..Math.Min(owner.Length, 36)];
+            var label = display ?? owner[..Math.Min(owner.Length, 36)];
             var color = Palette[identity[0] % Palette.Length];
             using var profile = await CallAsync("cursor-overlay",
                 [$"--session={id}", $"--agent-id={AgentId}", "cursor-overlay", "enable", $"--label={label}",
@@ -71,7 +71,7 @@ internal sealed class DesktopCursorSession(IDesktopAgentTransport transport, str
             var manifest = start.RootElement.GetProperty("data");
             probe = ReadSessionId(manifest);
             if (probe == null || Field(manifest, "trace") != "off" || IsRetired) return false;
-            var label = owner[..Math.Min(owner.Length, 36)];
+            var label = display ?? owner[..Math.Min(owner.Length, 36)];
             using var response = await CallAsync("cursor-overlay",
                 [$"--session={probe}", "cursor-overlay", "enable", $"--label={label}"], stop);
             var confirmation = response.RootElement.GetProperty("data");

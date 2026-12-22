@@ -255,8 +255,9 @@ def desktop_fixture(directory):
     audit = directory / "desktop-clicks"
     cursor_audit = directory / "desktop-cursors"
     twins = directory / "desktop-twins"
+    sequence = directory / "desktop-sequence"
     cli.write_text(f"#!{Path(sys.executable).resolve()}\n" + f"audit = {str(audit)!r}\n" +
-                   f"cursor_audit = {str(cursor_audit)!r}\ntwins = {str(twins)!r}\n" + """
+                   f"cursor_audit = {str(cursor_audit)!r}\ntwins = {str(twins)!r}\nsequence = {str(sequence)!r}\n" + """
 import json
 import os
 from pathlib import Path
@@ -279,7 +280,7 @@ if arguments == ["status"]:
                       "data": {"platform": "linux", "session": {"shell_extension": "connected"}}}))
     sys.exit(0)
 if arguments[:2] == [f"--session={probe_id}", "cursor-overlay"]:
-    assert wayland and arguments[2:] == ["enable", "--label=alpha"]
+    assert wayland and arguments[2:] in (["enable", "--label=alpha"], ["enable", "--label=Kelpie Sky"])
     cursor_event("probe")
     print(json.dumps({"ok": True, "version": "2.7", "command": "cursor-overlay",
                       "data": {"session_id": probe_id, "rendered": True}}))
@@ -311,9 +312,9 @@ if not overlay:
     assert len(session) == 39 and all(c in "0123456789abcdef" for c in session[7:])
 command, *args = arguments
 if command == "cursor-overlay":
-    assert overlay and agent and args[0:2] == ["enable", "--label=alpha"]
+    assert overlay and agent and args[0:2] in (["enable", "--label=alpha"], ["enable", "--label=Kelpie Sky"])
     assert args[2].startswith("--fill=#") and args[3] == "--accent=" + args[2].split("=", 1)[1]
-    cursor_event("profile")
+    cursor_event("profile-sky" if args[1] == "--label=Kelpie Sky" else "profile")
     data = {"session_id": cursor_id, "agent_id": agent}
 elif command == "list-windows":
     assert args == ["--app=Synthetic Notes", "--timeout-ms=1500"]
@@ -329,19 +330,20 @@ elif command == "snapshot":
              "available_actions": ["Click"]}
     refs = {"@e1": first}
     children = [{"role": "button", "name": "Save draft", "ref_id": "@sfixture1:e1", "available_actions": ["Click"]}]
-    if Path(twins).exists():
+    if Path(twins).exists() or Path(sequence).exists():
         refs["@e2"] = dict(first, native_id={"kind": "fixture", "value": "save-focused"})
-        children.append(dict(children[0], ref_id="@sfixture1:e2", states=["focused"]))
+        children.append(dict(children[0], ref_id="@sfixture1:e2", states=["focused"],
+                             name="Check status" if Path(sequence).exists() else "Save draft"))
     (maps / "refmap.json").write_text(json.dumps({"inner": refs}))
     data = {"app": "Synthetic Notes", "snapshot_id": "sfixture1", "complete": True,
             "window": {"id": "window-21", "title": "Drafts"}, "tree": {"role": "window", "children": children}}
 elif command == "click":
-    assert args == ["@sfixture1:e1", "--timeout-ms=0"]
+    assert args[-1] == "--timeout-ms=0" and args[0] in ("@sfixture1:e1", "@sfixture1:e2")
     if overlay:
         assert agent is not None
         cursor_event("click")
     with open(audit, "a") as out:
-        print("saved synthetic draft", file=out)
+        print("saved synthetic draft" if args[0].endswith(":e1") else "checked synthetic status", file=out)
     data = {"delivered": True}
 else:
     raise AssertionError(command)
@@ -640,7 +642,7 @@ class HostSmoke:
         while monotonic() < deadline and "end" not in cursor_audit.read_text().splitlines():
             sleep(.02)
         assert cursor_audit.read_text().splitlines() == [
-            "status", "probe-start", "probe", "probe-end", "start", "profile", "click", "end"
+            "status", "probe-start", "probe", "probe-end", "start", "profile-sky", "click", "end"
         ]
         assert audit.read_text().splitlines() == ["saved synthetic draft"]
 

@@ -13,7 +13,7 @@ public sealed class ControlLease
     private readonly TimeProvider clock;
     private readonly ITimer expiryTimer;
     private readonly DesktopAdapter? desktop;
-    private DesktopCursorSession? cursor;
+    private DesktopCursorSession? cursor, skyCursor;
     private CancellationTokenSource current = new();
     private CancellationTokenSource sky = new();
     private ControlPhase phase = ControlPhase.Active;
@@ -26,6 +26,7 @@ public sealed class ControlLease
     private bool actionInProgress;
     private int observingSky;
     private int interpreting;
+    private bool voiceAttached;
 
     internal ControlLease(ControlTarget target, ControlTargetInfo info, SemaphoreSlim surface, ControlOpen options,
         TimeProvider clock)
@@ -39,6 +40,7 @@ public sealed class ControlLease
         desktop = options.AllowActions && options.ShowCursor ? target.Adapter as DesktopAdapter : null;
         cursor = desktop?.CreateCursor(info.Owner);
         skyAttached = options.Sky;
+        if (skyAttached) skyCursor = desktop?.CreateCursor(info.Owner, forSky: true);
         var lifetime = TimeSpan.FromMinutes(options.Minutes);
         ExpiresAt = clock.GetUtcNow() + lifetime;
         expiryTimer = clock.CreateTimer(_ => Signal(ControlSignal.Stop), null, lifetime, Timeout.InfiniteTimeSpan);
@@ -79,8 +81,8 @@ public sealed class ControlLease
             ControlSignal.Stop => ControlPhase.Stopped,
             _ => throw new ArgumentException("Invalid control signal.")
         };
-        CancellationTokenSource? previous = null;
-        DesktopCursorSession? retired = null;
+        CancellationTokenSource? previous = null, previousSky = null;
+        DesktopCursorSession? retired = null, retiredSky = null;
         ControlStatus status;
         lock (sync)
         {
@@ -90,17 +92,29 @@ public sealed class ControlLease
                 if (phase != requested && !(phase == ControlPhase.Manual && requested == ControlPhase.Paused))
                 {
                     phase = requested;
-                    if (phase == ControlPhase.Stopped) skyAttached = false;
+                    if (phase == ControlPhase.Stopped && skyAttached)
+                    {
+                        skyAttached = false;
+                        previousSky = sky;
+                        sky = new();
+                        skyVersion++;
+                    }
                     previous = BeginEpoch();
                     retired = cursor;
+                    retiredSky = skyCursor;
                     retired?.Retire();
+                    retiredSky?.Retire();
                     cursor = phase == ControlPhase.Active ? desktop?.CreateCursor(info.Owner) : null;
+                    skyCursor = phase == ControlPhase.Active && skyAttached
+                        ? desktop?.CreateCursor(info.Owner, forSky: true) : null;
                 }
             }
             status = new(Id, ControlRegistry.Copy(info), phase, skyAttached, AllowsActions, AllowsScreenshot, ExpiresAt);
         }
         if (previous != null) Cancel(previous);
+        if (previousSky != null) Cancel(previousSky);
         if (retired != null) _ = desktop!.EndCursorAsync(retired);
+        if (retiredSky != null) _ = desktop!.EndCursorAsync(retiredSky);
         if (status.Phase == ControlPhase.Stopped) expiryTimer.Dispose();
         return status;
     }
@@ -109,6 +123,7 @@ public sealed class ControlLease
     {
         CheckExpiry();
         CancellationTokenSource? previous = null;
+        DesktopCursorSession? retired = null;
         lock (sync)
         {
             if (!IsDesktop || phase == ControlPhase.Stopped)
@@ -120,10 +135,41 @@ public sealed class ControlLease
                 sky = new();
                 skyVersion++;
                 if (pendingSky) pending = null;
+                retired = skyCursor;
+                retired?.Retire();
+                skyCursor = attached && phase == ControlPhase.Active
+                    ? desktop?.CreateCursor(info.Owner, forSky: true) : null;
             }
         }
         if (previous != null) Cancel(previous);
+        if (retired != null) _ = desktop!.EndCursorAsync(retired);
         return Status;
+    }
+
+    public SkyVoiceAttachment AttachVoice()
+    {
+        CheckExpiry();
+        lock (sync)
+        {
+            Active(sky: true);
+            if (!info.CanUseVoice || !AllowsActions || voiceAttached)
+                throw new ControlUnavailableException("Voice needs an authorized active Sky session and a free audio channel.");
+            voiceAttached = true;
+            return new SkyVoiceAttachment(sky.Token, () =>
+            {
+                lock (sync) voiceAttached = false;
+            });
+        }
+    }
+
+    public CancellationToken ActiveSkyToken() => Enter(sky: true).Token;
+
+    public void DiscardSkyProposal(Guid proposal)
+    {
+        lock (sync)
+        {
+            if (pendingSky && pending?.Id == proposal) pending = null;
+        }
     }
 
     private CancellationTokenSource BeginEpoch()
@@ -323,7 +369,7 @@ public sealed class ControlLease
                 if (pending != null) throw new ControlUnavailableException("Resolve the pending control action first.");
                 var approved = Validate(request);
                 action = new(approved.Scene.Revision, request.ElementId, request.Verb, request.Text);
-                presentation = cursor;
+                presentation = epoch.SkyId.HasValue ? skyCursor : cursor;
                 actionInProgress = true;
                 scene = null;
             }
@@ -438,4 +484,15 @@ public sealed class ControlLease
             return settle(result);
         }
     }
+}
+
+
+public sealed class SkyVoiceAttachment : IDisposable
+{
+    private Action? detach;
+    public CancellationToken Ended { get; }
+
+    internal SkyVoiceAttachment(CancellationToken ended, Action close) => (Ended, detach) = (ended, close);
+
+    public void Dispose() => Interlocked.Exchange(ref detach, null)?.Invoke();
 }

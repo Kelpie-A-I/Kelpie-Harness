@@ -4,7 +4,9 @@ using System.Text.Json;
 namespace Kelpie.Runtime.Autonomous;
 
 public sealed record ControlIntentResolution(string Status, string? ElementId = null, ControlVerb? Verb = null,
-    string? Text = null, string Source = "none");
+    string? Text = null, string Source = "none", bool More = false);
+
+public sealed record ControlGoalStep(string Name, ControlVerb Verb, string? Text);
 
 public static class ControlIntent
 {
@@ -34,7 +36,7 @@ public static class ControlIntent
         ILanguageModel? model, IBatchDecisionModel? advisor = null, string? allowedProvider = null,
         CancellationToken token = default, DecisionPolicy? policy = null, Func<Usage, Task>? usage = null,
         Action<DecisionUsage>? decisionUsage = null,
-        Func<CancellationToken, Task<ControlScreenshot>>? capture = null)
+        Func<CancellationToken, Task<ControlScreenshot>>? capture = null, IReadOnlyList<ControlGoalStep>? completed = null)
     {
         token.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(input) || input.Length > MaxInput ||
@@ -58,7 +60,7 @@ public static class ControlIntent
         if (candidates.Count == 0) return Abstain();
 
         input = input.Trim();
-        var command = Literal(input);
+        var command = completed is not { Count: > 0 } ? Literal(input) : null;
         Candidate[] exact = command == null ? [] : candidates.Where(item => item.Verbs.Contains(command.Verb) &&
             string.Equals(item.ExactName, command.Label, StringComparison.OrdinalIgnoreCase)).ToArray();
         if (capture == null && command != null && exact.Length == 1)
@@ -86,7 +88,7 @@ public static class ControlIntent
         if (preview.Length > MaxPreview) return Clarify("bounded_map");
 
         ControlScreenshot? context = capture == null ? null : await capture(token);
-        return await InterpretAsync(input, preview, model, usage, context, token);
+        return await InterpretAsync(input, preview, model, usage, context, completed, token);
     }
 
     private static HashSet<string> Words(string value)
@@ -144,11 +146,12 @@ public static class ControlIntent
     }
 
     private static async Task<ControlIntentResolution> InterpretAsync(string input, Candidate[] candidates,
-        ILanguageModel model, Func<Usage, Task>? usage, ControlScreenshot? image, CancellationToken token)
+        ILanguageModel model, Func<Usage, Task>? usage, ControlScreenshot? image, IReadOnlyList<ControlGoalStep>? completed, CancellationToken token)
     {
         string state = JsonSerializer.Serialize(new
         {
             transcript = input,
+            completed,
             controls = candidates.Select(c => new
             {
                 id = c.Alias, name = c.Name, role = c.Role, focused = c.Focused, operations = c.Verbs.Select(ToWire)
@@ -162,6 +165,9 @@ public static class ControlIntent
                 "Never use pixel coordinates. Do not call tools, perform actions, or grant consent. Only propose a single visible control by its exact listed id " +
                 "and one listed operation. Use {\"status\":\"selection\",\"id\":\"target-1\",\"verb\":\"activate\"} for an unambiguous action. " +
                 "For fill, also provide text copied verbatim from the transcript. Do not include text for any other action. " +
+                (completed == null ? "" : "The transcript is the original goal and completed contains already dispatched steps. " +
+                    "Use only this fresh map. Never repeat a completed step. Add \"more\":true to an action when another action is necessary " +
+                    "after it; if the completed steps leave nothing else to do, return {\"status\":\"done\"}. Do not claim success based only on a click. ") +
                 "Use {\"status\":\"clarification\"} if the target, operation, or needed text is ambiguous and " +
                 "{\"status\":\"abstain\"} for unsupported tasks. Return only one JSON object with no extra fields.",
                 Tools: new Dictionary<string, string>()),
@@ -174,7 +180,7 @@ public static class ControlIntent
             var answer = await StreamTextAsync(model, messages, usage, deadline.Token).WaitAsync(deadline.Token);
             token.ThrowIfCancellationRequested();
             if (answer == null) return Abstain("session_model");
-            return ParseAnswer(answer, input, candidates);
+            return ParseAnswer(answer, input, candidates, completed != null);
         }
         catch (Exception e) when (!token.IsCancellationRequested &&
             e is IOException or HttpRequestException or JsonException or OperationCanceledException or InvalidOperationException)
@@ -202,20 +208,26 @@ public static class ControlIntent
         return output.ToString();
     }
 
-    private static ControlIntentResolution ParseAnswer(string body, string input, Candidate[] candidates)
+    private static ControlIntentResolution ParseAnswer(string body, string input, Candidate[] candidates, bool goal)
     {
         using var json = JsonDocument.Parse(body, new() { MaxDepth = 4 });
         var root = json.RootElement;
         if (root.ValueKind != JsonValueKind.Object) return Abstain("session_model");
         var keys = new HashSet<string>(StringComparer.Ordinal);
+        bool more = false;
         foreach (var property in root.EnumerateObject())
-            if (property.Name is not ("status" or "id" or "verb" or "text") ||
-                property.Value.ValueKind != JsonValueKind.String || !keys.Add(property.Name))
+        {
+            if (!keys.Add(property.Name)) return Abstain("session_model");
+            if (goal && property.Name == "more" && property.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                more = property.Value.GetBoolean();
+            else if (property.Name is not ("status" or "id" or "verb" or "text") || property.Value.ValueKind != JsonValueKind.String)
                 return Abstain("session_model");
+        }
 
         string? status = Value("status");
+        if (goal && status == "done" && keys.Count == 1) return new("done", Source: "session_model");
         if (status == "clarification" && keys.Count == 1) return Clarify("session_model");
-        if (status != "selection" || Value("id") is not string id || Value("verb") is not string operation ||
+        if (status != "selection" || goal && !keys.Contains("more") || Value("id") is not string id || Value("verb") is not string operation ||
             candidates.FirstOrDefault(c => c.Alias == id) is not { } candidate) return Abstain("session_model");
         ControlVerb? verb = operation switch
         {
@@ -229,7 +241,7 @@ public static class ControlIntent
                 !input.Contains(text, StringComparison.Ordinal)) return Clarify("session_model");
         }
         else if (text != null) return Abstain("session_model");
-        return Proposal(candidate, action, "session_model", text);
+        return Proposal(candidate, action, "session_model", text) with { More = more };
 
         string? Value(string name) => root.TryGetProperty(name, out var property) ? property.GetString() : null;
     }
