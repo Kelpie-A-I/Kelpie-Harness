@@ -192,7 +192,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 if (skills.Count > 0 && options.Skills == null) extras["skill"] = "Load an enabled skill by name.";
                 result = await workspace.ExecuteCoreAsync(call, token, options.ReadOnly, options.Metered, report,
                     (child, ct) => Dispatch(child, options, ct, true), extras, EmitAsync, options.Engine,
-                    options.GoalReplay, options.GoalAttempt);
+                    options.GoalReplay, options.GoalAttempt, options.AuxiliaryJudge);
             }
             if (hooks?.AfterTool != null && result.Success)
                 result = await hooks.AfterTool(call, result, token);
@@ -421,6 +421,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             var ids = new HashSet<string>();
             var judge = new SemanticJudge(engine, profile.Provider, requestLimit, u =>
                 EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(u), ModelKey: name, Measured: u)));
+            options = options with { AuxiliaryJudge = judge };
             int screens = 0;
 
             while (true)

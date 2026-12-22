@@ -14,6 +14,7 @@ public sealed class Sandbox
     public IReadOnlySet<(string Tool, string Command)>? RepeatableGoalChecks { get; init; }
     public WorkerTrees? Trees { get; init; }
     public SandboxScope Scope { get; }
+    public string? RetrievalDecisionProvider { get; init; }
     public string? Root { get; }
     public Sandbox(SandboxScope scope = SandboxScope.Workspace, string? root = null,
         bool allowHostAccess = false)

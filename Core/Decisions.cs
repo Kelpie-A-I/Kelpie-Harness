@@ -67,6 +67,7 @@ public sealed record TurnOptions(string? Model = null, string[]? Skills = null,
     public bool ScreenToolOutputs { get; init; }
     internal IDecisionModel? Metered { get; init; }
     internal DecisionEngine? Engine { get; init; }
+    internal SemanticJudge? AuxiliaryJudge { get; init; }
     internal DecisionLedger? Ledger { get; init; }
     internal bool IsDelegate { get; init; }
     internal bool SharedBatchAllowedByHost { get; init; }
