@@ -4,6 +4,12 @@ namespace Kelpie;
 
 internal static class SemanticFileSearch
 {
+    private const int MaxPathLength = 512;
+    private static readonly HashSet<string> ProtectedParts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".git", ".env", ".ssh", ".kelpie"
+    };
+
     internal static async Task<Result> RunAsync(ReadCall call, Sandbox sandbox, SemanticJudge? judge,
         Func<ReadCall, CancellationToken, Task<Result>> dispatch, CancellationToken token)
     {
@@ -31,25 +37,26 @@ internal static class SemanticFileSearch
             return Error("Expected semantic search arguments.");
         }
 
+        bool windows = WindowsFiles.Enabled;
+        string? directoryPath = NormalizePath(path, windows, allowRoot: true);
         if (string.IsNullOrWhiteSpace(query) || query.Length > 2000 || limit is < 1 or > 8 ||
-            string.IsNullOrWhiteSpace(pattern) || pattern.Length > 120 || !SafePath(path, allowRoot: true))
+            string.IsNullOrWhiteSpace(pattern) || pattern.Length > 120 || directoryPath == null)
             return Error("Invalid semantic search query, workspace path, pattern, or result limit.");
 
-        var find = new ReadCall(call.Id + ".find", "find", JsonSerializer.Serialize(new { path, pattern }));
+        var find = new ReadCall(call.Id + ".find", "find", JsonSerializer.Serialize(new { path = directoryPath, pattern }));
         if (sandbox.Bind(find, true) == null) return Error("Workspace search path is unavailable.");
         var files = await dispatch(find, token);
         if (!files.Success || files.OutputOrigin != "workspace") return Error("Workspace search unavailable.");
 
         var candidates = new List<RetrievalCandidate>();
         var paths = new Dictionary<string, string>(StringComparer.Ordinal);
+        var seen = new HashSet<string>(windows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         foreach (string entry in files.Text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
         {
             token.ThrowIfCancellationRequested();
             if (paths.Count >= SemanticRetrieval.MaxCandidates) break;
-            string relative = entry.StartsWith("./", StringComparison.Ordinal) ? entry[2..] : entry;
-            if (OperatingSystem.IsWindows() && path != "." && path != "./")
-                relative = path.TrimEnd('/') + "/" + relative;
-            if (!SafePath(relative) || paths.Values.Contains(relative, StringComparer.Ordinal)) continue;
+            string? relative = CandidatePath(entry, directoryPath, windows);
+            if (relative == null || !seen.Add(relative)) continue;
             string id = (paths.Count + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
             paths.Add(id, relative);
             var read = new ReadCall($"{call.Id}.candidate-{id}", "read", JsonSerializer.Serialize(new { path = relative, limit = 40 }));
@@ -72,9 +79,26 @@ internal static class SemanticFileSearch
         return new(call.Id, true, JsonSerializer.Serialize(output)) { OutputOrigin = "workspace_search" };
     }
 
-    private static bool SafePath(string path, bool allowRoot = false) =>
-        allowRoot && path is "." or "./" || path.Length is > 0 and <= 512 && !Path.IsPathRooted(path) &&
-        !path.Contains(':') && !path.Contains('\\') && !path.Any(char.IsControl) &&
-        path.Split('/').All(part => part.Length > 0 && part is not ("." or "..") &&
-            !new[] { ".git", ".env", ".ssh", ".kelpie" }.Contains(part, StringComparer.OrdinalIgnoreCase));
+    internal static string? CandidatePath(string entry, string directory, bool windows)
+    {
+        string? path = NormalizePath(entry, windows);
+        if (path == null || directory == ".") return path;
+        if (!windows)
+            return path.StartsWith(directory + "/", StringComparison.Ordinal) ? path : null;
+        return directory.Length + path.Length + 1 <= MaxPathLength ? directory + "/" + path : null;
+    }
+
+    internal static string? NormalizePath(string path, bool windows, bool allowRoot = false)
+    {
+        if (path.Length is 0 or > MaxPathLength || path.Contains(':') || path.Any(char.IsControl))
+            return null;
+        if (windows) path = path.Replace('\\', '/');
+        if (path[0] == '/' || path.Contains('\\') ||
+            !allowRoot && (path.EndsWith('/') || path.EndsWith("/.", StringComparison.Ordinal)))
+            return null;
+        var parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries).Where(part => part != ".").ToArray();
+        if (parts.Any(part => part == ".." || ProtectedParts.Contains(part) ||
+            windows && (part.EndsWith('.') || part.EndsWith(' ')))) return null;
+        return parts.Length != 0 ? string.Join('/', parts) : allowRoot ? "." : null;
+    }
 }

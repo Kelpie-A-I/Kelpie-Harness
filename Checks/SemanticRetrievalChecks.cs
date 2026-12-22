@@ -4,7 +4,7 @@ using Kelpie;
 
 internal static class SemanticRetrievalChecks
 {
-    private sealed class Model(string behavior = "answer") : ILanguageModel
+    private sealed class Model(string behavior = "answer", string? expected = null) : ILanguageModel
     {
         internal int Calls;
         public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> messages,
@@ -22,7 +22,8 @@ internal static class SemanticRetrievalChecks
             using var input = JsonDocument.Parse(messages.OfType<User>().Single().Text);
             var state = input.RootElement.GetProperty("state").GetString()!;
             if (state.Contains("protected-secret", StringComparison.Ordinal) ||
-                state.Contains("foreign-mcp-data", StringComparison.Ordinal)) throw new InvalidDataException();
+                state.Contains("foreign-mcp-data", StringComparison.Ordinal) ||
+                expected != null && !state.Contains(expected, StringComparison.Ordinal)) throw new InvalidDataException();
             var answers = input.RootElement.GetProperty("questions").EnumerateArray().Select(question =>
             {
                 string id = question.GetProperty("id").GetString()!;
@@ -34,22 +35,24 @@ internal static class SemanticRetrievalChecks
         }
     }
 
-    private sealed class Advisor(string provider) : IBatchDecisionModel
+    private sealed class Advisor(string provider, string? expected = null) : IBatchDecisionModel
     {
         public string DecisionModelId => provider;
         internal int Calls;
         public Task<string?> ChooseAsync(Choice choice, CancellationToken token) => Task.FromResult<string?>(null);
         public Task<DecisionBatch> BatchAsync(string state, IReadOnlyList<DecisionQuestion> questions, CancellationToken token)
         {
+            if (state.Contains("protected-secret", StringComparison.Ordinal) ||
+                state.Contains("foreign-mcp-data", StringComparison.Ordinal) ||
+                expected != null && !state.Contains(expected, StringComparison.Ordinal)) throw new InvalidDataException();
             Calls++;
             return Task.FromResult(new DecisionBatch(questions.Reverse().Select(q =>
                 new DecisionAnswer(q.Id, q.Id is "exists" or "candidate-1" ? 1 : 0, .95)).ToArray()));
         }
     }
 
-    private sealed class SessionModel(Model auxiliary) : ILanguageModel
+    private sealed class SessionModel(Model auxiliary, string directory) : ILanguageModel
     {
-        internal Result? Search;
         public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> messages,
             [EnumeratorCancellation] CancellationToken token)
         {
@@ -58,13 +61,20 @@ internal static class SemanticRetrievalChecks
                 await foreach (var item in auxiliary.StreamAsync(messages, token)) yield return item;
                 yield break;
             }
-            if (messages.OfType<Result>().LastOrDefault() is Result result)
+            switch (messages.OfType<Result>().LastOrDefault()?.Tool)
             {
-                Search = result;
-                yield return new Delta("done");
-                yield break;
+                case "find":
+                    yield return new Request(new("search", "semantic_find",
+                        JsonSerializer.Serialize(new { query = "account recovery", path = directory, pattern = "*.md", limit = 2 })));
+                    break;
+                case "semantic_find":
+                    yield return new Delta("done");
+                    break;
+                default:
+                    yield return new Request(new("find", "find",
+                        JsonSerializer.Serialize(new { path = directory, pattern = "*.md" })));
+                    break;
             }
-            yield return new Request(new("search", "semantic_find", """{"query":"account recovery","pattern":"*.md","limit":2}"""));
         }
     }
 
@@ -80,55 +90,128 @@ internal static class SemanticRetrievalChecks
             malformed is { Status: "inconclusive", Matches.Count: 0 },
             "Retrieval ranks independent relevance and refuses a forced winner on absence or malformed judgment");
 
+        check(SemanticFileSearch.NormalizePath(".\\./docs\\.\\guides\\", true, allowRoot: true) == "docs/guides" &&
+            SemanticFileSearch.CandidatePath(".\\./topic\\.\\guide.md", "docs/guides", true) == "docs/guides/topic/guide.md" &&
+            SemanticFileSearch.CandidatePath("././docs//guides/./guide.md", "docs/guides", false) == "docs/guides/guide.md" &&
+            SemanticFileSearch.CandidatePath("././guide.md", ".", false) == "guide.md",
+            "Native listing paths normalize dot segments, separators, and platform-specific search roots");
+        string[] invalid = ["./../guide.md", "./docs/../guide.md", "/guide.md", "C:/guide.md", "./.GiT/guide.md",
+            "./docs/.ENV", "./docs/.ssh/guide.md", "./docs/.kelpie/guide.md", "bad\tguide.md", "./guide.md/.",
+            "./guide.md/", new string('a', 513)];
+        check(invalid.All(path => SemanticFileSearch.CandidatePath(path, ".", true) == null &&
+            SemanticFileSearch.CandidatePath(path, ".", false) == null) &&
+            SemanticFileSearch.CandidatePath(@"\\workspace\guide.md", ".", true) == null &&
+            SemanticFileSearch.CandidatePath(@"\guide.md", ".", true) == null &&
+            SemanticFileSearch.CandidatePath(@".\docs\..\guide.md", ".", true) == null &&
+            SemanticFileSearch.CandidatePath("./.env /guide.md", ".", true) == null &&
+            SemanticFileSearch.CandidatePath(@".\guide.md", ".", false) == null &&
+            SemanticFileSearch.CandidatePath("./docs-backup/guide.md", "docs", false) == null &&
+            SemanticFileSearch.CandidatePath("./guide.md", "docs", false) == null,
+            "Candidate normalization rejects traversal, rooted paths, protected parts, and entries outside the search directory");
+
         string root = Directory.CreateTempSubdirectory("kelpie-semantic-files-").FullName;
         if (OperatingSystem.IsMacOS() && root.StartsWith("/var/", StringComparison.Ordinal)) root = "/private" + root;
         try
         {
             foreach (bool allow in new[] { false, true })
-            {
-                var advisor = new Advisor("allowed-provider");
-                var model = new Model();
-                var judge = new SemanticJudge(new DecisionEngine(advisor, new(), new(), _ => Task.CompletedTask),
-                    model, 8000, _ => Task.CompletedTask);
-                var sandbox = new Sandbox(SandboxScope.ReadOnly, root)
-                    { RetrievalDecisionProvider = allow ? "allowed-provider" : "other-provider" };
-                List<ReadCall> calls = [];
-                Task<Result> Dispatch(ReadCall call, CancellationToken _)
-                {
-                    calls.Add(call);
-                    return Task.FromResult(call.Name == "find"
-                        ? new Result(call.Id, true, "./guide.md\n./foreign.md\n../protected-secret\n./.env\n./notes.md")
-                            { OutputOrigin = "workspace" }
-                        : call.Resource.Contains("foreign.md", StringComparison.Ordinal)
-                            ? new Result(call.Id, true, "foreign-mcp-data") { OutputOrigin = "mcp" }
-                            : new Result(call.Id, true, "Synthetic candidate excerpt.") { OutputOrigin = "workspace" });
-                }
-                var workspace = new Workspace(new Dictionary<string, ReadGrant>(), sandbox: sandbox);
-                var result = await workspace.ExecuteCoreAsync(new("file-search", "semantic_find",
-                    """{"query":"account access","pattern":"*.md","limit":1}"""), token, true, null, null, Dispatch,
-                    null, null, null, null, 0, judge);
-                using var json = JsonDocument.Parse(result.Text);
-                check(result.Success && workspace.Tools(true).ContainsKey("semantic_find") &&
-                    json.RootElement.GetProperty("matches")[0].GetProperty("path").GetString() == "guide.md" &&
-                    json.RootElement.GetProperty("considered").GetInt32() == 2 &&
-                    calls.Count == 4 && calls.All(c => !c.Resource.Contains("protected-secret") && !c.Resource.Contains(".env")) &&
-                    advisor.Calls == (allow ? 1 : 0) && model.Calls == (allow ? 0 : 1),
-                    "Native retrieval broker uses only authorized workspace candidates and explicitly approved decision provider: " + allow);
-            }
-            if (!native) return;
-
-            await File.WriteAllTextAsync(Path.Combine(root, "guide.md"), "Account recovery instructions.", token);
-            var sessionModel = new SessionModel(new Model());
-            var session = new Session(sessionModel, new Workspace(new Dictionary<string, ReadGrant>(),
-                sandbox: new Sandbox(SandboxScope.ReadOnly, root)));
-            await session.RunAsync("Locate the account recovery guide.", new(ReadOnly: true, CodeMode: CodeExposure.Off), token)
-                .ToArrayAsync(token);
-            var resultInHistory = session.History.OfType<Result>().Single();
-            check(resultInHistory is { Success: true, Tool: "semantic_find" } &&
-                resultInHistory.Text.Contains("guide.md", StringComparison.Ordinal) &&
-                sessionModel.Search?.Text.Contains("untrusted data", StringComparison.Ordinal) == true,
-                "Read-only session semantic search executes the native file broker and returns the verified candidate");
+                await Broker(check, root, allow, token);
+            if (native)
+                await NativeSessions(check, root, token);
         }
         finally { Directory.Delete(root, true); }
+    }
+
+    private static async Task Broker(Action<bool, string> check, string root, bool allow, CancellationToken token)
+    {
+        var advisor = new Advisor("allowed-provider");
+        var model = new Model();
+        var judge = new SemanticJudge(new DecisionEngine(advisor, new(), new(), _ => Task.CompletedTask),
+            model, 8000, _ => Task.CompletedTask);
+        var sandbox = new Sandbox(SandboxScope.ReadOnly, root)
+            { RetrievalDecisionProvider = allow ? "allowed-provider" : "other-provider" };
+        List<(string Tool, string Path)> calls = [];
+        bool windows = OperatingSystem.IsWindows();
+        string directory = allow ? "docs" : ".";
+        string guide = allow ? "docs/guide.md" : "guide.md";
+        string prefix = allow ? "docs/" : "";
+        string entryPrefix = allow && !windows ? "././docs/" : "././";
+        string alias = windows ? @".\GUIDE.md" : entryPrefix + "./guide.md";
+        string listing = string.Join('\n', entryPrefix + "guide.md", alias, entryPrefix + "foreign.md",
+            "../protected-secret", "/outside.md", entryPrefix + ".env", entryPrefix + "link.md",
+            entryPrefix + "notes.md");
+        Task<Result> Dispatch(ReadCall call, CancellationToken _)
+        {
+            using var args = JsonDocument.Parse(call.Resource);
+            string path = args.RootElement.GetProperty("path").GetString()!;
+            calls.Add((call.Name, path));
+            return Task.FromResult(call.Name == "find"
+                ? new Result(call.Id, true, listing) { OutputOrigin = "workspace" }
+                : path == prefix + "foreign.md"
+                    ? new Result(call.Id, true, "foreign-mcp-data") { OutputOrigin = "mcp" }
+                    : path == prefix + "link.md"
+                        ? new Result(call.Id, false, "protected-secret") { OutputOrigin = "workspace" }
+                        : new Result(call.Id, true, "Synthetic candidate excerpt.") { OutputOrigin = "workspace" });
+        }
+        var workspace = new Workspace(new Dictionary<string, ReadGrant>(), sandbox: sandbox);
+        string request = JsonSerializer.Serialize(new
+        {
+            query = "account access", path = allow ? "././docs/./" : "././.", pattern = "*.md", limit = 1
+        });
+        var result = await workspace.ExecuteCoreAsync(new("file-search", "semantic_find", request),
+            token, true, null, null, Dispatch, null, null, null, null, 0, judge);
+        check(result.Success && workspace.Tools(true).ContainsKey("semantic_find") &&
+            Matches(result.Text, guide, 2, allow) &&
+            calls.SequenceEqual(new[] { ("find", directory), ("read", guide), ("read", prefix + "foreign.md"),
+                ("read", prefix + "link.md"), ("read", prefix + "notes.md") }) &&
+            advisor.Calls == (allow ? 1 : 0) && model.Calls == (allow ? 0 : 1),
+            "Semantic search reads a canonical candidate once and respects broker failures, provenance, and provider authorization: " + allow);
+    }
+
+    private static async Task NativeSessions(Action<bool, string> check, string root, CancellationToken token)
+    {
+        string outside = Path.Combine(Path.GetDirectoryName(root)!, Path.GetFileName(root) + "-outside.md");
+        await File.WriteAllTextAsync(outside, "protected-secret", token);
+        try
+        {
+            foreach (bool allow in new[] { false, true })
+            {
+                string directory = allow ? "docs" : ".";
+                string fullDirectory = Directory.CreateDirectory(Path.Combine(root, directory)).FullName;
+                string guide = allow ? "docs/guide.md" : "guide.md";
+                string excerpt = allow ? "Nested account recovery instructions." : "Root account recovery instructions.";
+                await File.WriteAllTextAsync(Path.Combine(fullDirectory, "guide.md"), excerpt, token);
+                if (!OperatingSystem.IsWindows())
+                    File.CreateSymbolicLink(Path.Combine(fullDirectory, "outside.md"), outside);
+                var model = new Model(expected: excerpt);
+                var advisor = allow ? new Advisor("allowed-provider", excerpt) : null;
+                var models = new ModelCatalog("fixture", new Dictionary<string, ModelProfile>
+                    { ["fixture"] = new(new SessionModel(model, directory), true) });
+                var workspace = new Workspace(new Dictionary<string, ReadGrant>(),
+                    sandbox: new Sandbox(SandboxScope.ReadOnly, root) { RetrievalDecisionProvider = advisor?.DecisionModelId });
+                var session = new Session(models, workspace, advisor);
+                await session.RunAsync("Locate the account recovery guide.", new(ReadOnly: true, CodeMode: CodeExposure.Off), token)
+                    .ToArrayAsync(token);
+                var find = session.History.OfType<Result>().SingleOrDefault(r => r.Tool == "find");
+                var search = session.History.OfType<Result>().SingleOrDefault(r => r.Tool == "semantic_find");
+                string[] expectedEntries = OperatingSystem.IsWindows() ? ["guide.md"] :
+                    OperatingSystem.IsLinux() ? ["./" + directory + "/guide.md"] : ["./" + directory + "/guide.md", "./" + guide];
+                check(find is { Success: true } && find.Text.Split(['\r', '\n']).Any(expectedEntries.Contains) &&
+                    search is { Success: true } && Matches(search.Text, guide, 1, allow) &&
+                    (allow ? advisor?.Calls == 1 && model.Calls == 0 : model.Calls == 1),
+                    "Read-only session finds a native path and resolves it via the authorized semantic route: " + allow);
+            }
+        }
+        finally { File.Delete(outside); }
+    }
+
+    private static bool Matches(string text, string path, int considered, bool advisor)
+    {
+        using var json = JsonDocument.Parse(text);
+        var root = json.RootElement;
+        var matches = root.GetProperty("matches");
+        return root.GetProperty("status").GetString() == "answered" &&
+            root.GetProperty("considered").GetInt32() == considered &&
+            root.GetProperty("source").GetString() == (advisor ? "decision_model" : "session_model") &&
+            matches.GetArrayLength() == 1 && matches[0].GetProperty("path").GetString() == path;
     }
 }
