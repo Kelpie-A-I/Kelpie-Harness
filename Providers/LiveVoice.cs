@@ -157,6 +157,10 @@ public sealed class OpenAiLiveVoice(HttpClient http, Uri realtime, Uri speech, s
         if (key != null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stop);
         response.EnsureSuccessStatusCode();
+        var format = response.Content.Headers.ContentType?.MediaType;
+        if (!string.Equals(format, "audio/pcm", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(format, "application/octet-stream", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("The speech provider did not return raw PCM audio.");
         await using var content = await response.Content.ReadAsStreamAsync(stop);
         var buffer = new byte[FrameBytes];
         var total = 0;

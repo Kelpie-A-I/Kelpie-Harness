@@ -197,7 +197,8 @@ public sealed class CdpBrowserAdapter : IControlAdapter
     private static async Task<Document> ReadDocumentAsync(Channel channel, CancellationToken token)
     {
         var response = await channel.SendAsync("Page.getFrameTree", null, TreeLimit, token);
-        if (!response.TryGetProperty("frameTree", out var tree) || !tree.TryGetProperty("frame", out var root) ||
+        if (!response.TryGetProperty("frameTree", out var tree) || tree.ValueKind != JsonValueKind.Object ||
+            !tree.TryGetProperty("frame", out var root) || root.ValueKind != JsonValueKind.Object ||
             root.TryGetProperty("parentId", out _) || String(root, "id") is not { Length: > 0 and <= 128 } frame ||
             String(root, "loaderId") is not { Length: > 0 and <= 128 } loader ||
             String(root, "url") is not { Length: <= 8192 } url || !IsWebUrl(url))

@@ -134,5 +134,5 @@ internal sealed class DesktopCursorSession(IDesktopAgentTransport transport, str
         element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value) &&
         value.ValueKind == JsonValueKind.String ? value.GetString() : null;
     private static bool Recoverable(Exception error) =>
-        error is IOException or InvalidOperationException or TimeoutException or JsonException or OperationCanceledException;
+        error is IOException or InvalidDataException or InvalidOperationException or TimeoutException or JsonException or OperationCanceledException;
 }

@@ -12,7 +12,8 @@ internal static class SkyVoiceApi
         [property: JsonRequired] string Model, [property: JsonRequired] bool ShareAudioWithProvider,
         string? DecisionModel = null);
 
-    internal static readonly JsonSerializerOptions Wire = new(JsonSerializerDefaults.Web);
+    internal static readonly JsonSerializerOptions Wire = new(JsonSerializerDefaults.Web)
+        { AllowDuplicateProperties = false, PropertyNameCaseInsensitive = false };
 
     internal static async Task Accept(Guid id, HttpContext context, ControlRegistry registry, Configuration config, HttpClient http)
     {

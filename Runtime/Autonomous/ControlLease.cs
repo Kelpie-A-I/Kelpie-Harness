@@ -238,12 +238,16 @@ public sealed class ControlLease
     private Task<ControlView> ObserveAsync(Epoch epoch, CancellationToken token) =>
         SurfaceCall(epoch, ct => ObserveCoreAsync(epoch, ct), token);
 
-    private async Task<ControlView> ObserveCoreAsync(Epoch epoch, CancellationToken token)
+    private async Task<ControlView> ObserveCoreAsync(Epoch epoch, CancellationToken token, bool requireLive = false)
     {
         lock (sync)
         {
             Verify(epoch);
-            if (pending != null && scene != null) return Copy(scene.View);
+            if (pending != null && scene != null)
+            {
+                if (requireLive) throw new ControlUnavailableException("An action review freezes the current view.");
+                return Copy(scene.View);
+            }
         }
         var observation = await target.Adapter.ObserveAsync(token);
         token.ThrowIfCancellationRequested();
@@ -252,7 +256,11 @@ public sealed class ControlLease
         lock (sync)
         {
             Verify(epoch);
-            if (pending != null && scene != null) return Copy(scene.View);
+            if (pending != null && scene != null)
+            {
+                if (requireLive) throw new ControlUnavailableException("An action review freezes the current view.");
+                return Copy(scene.View);
+            }
             if (scene != null && Equivalent(scene, observation, title, elements))
             {
                 scene = scene with { Revision = observation.Revision };
@@ -393,11 +401,11 @@ public sealed class ControlLease
         var epoch = Enter(sky);
         return SurfaceCall(epoch, async ct =>
         {
-            if (expectedView is Guid before && (await ObserveCoreAsync(epoch, ct)).Id != before)
+            if (expectedView is Guid before && (await ObserveCoreAsync(epoch, ct, requireLive: true)).Id != before)
                 throw new ControlUnavailableException("The observed surface changed before capturing visual context.");
             var screenshot = await target.Adapter.CaptureAsync(ct);
             ct.ThrowIfCancellationRequested();
-            if (expectedView is Guid after && (await ObserveCoreAsync(epoch, ct)).Id != after)
+            if (expectedView is Guid after && (await ObserveCoreAsync(epoch, ct, requireLive: true)).Id != after)
                 throw new ControlUnavailableException("The observed surface changed while capturing visual context.");
             if (screenshot.MediaType != "image/png" || screenshot.Bytes is not { Length: > 8 and <= 4194304 } data ||
                 !data.AsSpan(0, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }))

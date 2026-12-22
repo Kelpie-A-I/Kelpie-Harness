@@ -75,6 +75,8 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
                 continue;
             }
             using var doc = JsonDocument.Parse(packet.Bytes, new() { MaxDepth = 4 });
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("Voice control messages must be JSON objects.");
             var fields = doc.RootElement.EnumerateObject().ToArray();
             string? type = fields.FirstOrDefault(p => p.NameEquals("type")).Value is { ValueKind: JsonValueKind.String } t
                 ? t.GetString() : null;
@@ -93,7 +95,7 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
                 }
             }
             else if (type == "played" && fields.Length == 2 &&
-                doc.RootElement.TryGetProperty("turn", out var played) && played.TryGetInt32(out int id))
+                doc.RootElement.TryGetProperty("turn", out var played) && played.ValueKind == JsonValueKind.Number && played.TryGetInt32(out int id))
             {
                 lock (sync)
                     if (ticket is { AudioEnqueued: true } current && current.Speech == id && Current(current.Speech))
