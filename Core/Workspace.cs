@@ -60,6 +60,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             tools["grep"] = "Search workspace text using {path,pattern}.";
             tools["verify_text"] = "Check exact UTF-8 file contents with {path,expected}. Read-only and repeatable after edits; returns matches and exit_code (0 match, 1 mismatch).";
             tools["find"] = "Find files using {path,pattern} and a glob.";
+            tools["semantic_find"] = "Find relevant authorized files by meaning using {query,path?,pattern?,limit?}. It may return no adequate result.";
             if (!readOnly)
             {
                 tools["write"] = "Write a file using {path,content}.";
@@ -234,7 +235,8 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
         bool readOnly, IDecisionModel? advisor, Action<Activity>? report,
         Func<ReadCall, CancellationToken, Task<Result>>? nestedDispatch,
         IReadOnlyDictionary<string, string>? extraTools,
-        Func<Activity, Task>? progress, IDecisionEngine? decisions, GoalReplayJournal? goalReplay, int goalAttempt)
+        Func<Activity, Task>? progress, IDecisionEngine? decisions, GoalReplayJournal? goalReplay, int goalAttempt,
+        SemanticJudge? semanticJudge = null)
     {
         readOnly |= Isolation.Scope == SandboxScope.ReadOnly;
         token.ThrowIfCancellationRequested();
@@ -243,12 +245,16 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
         if (string.IsNullOrWhiteSpace(call.Id) || string.IsNullOrWhiteSpace(call.Resource)
             || call.Resource.Length > 262144) return Denied();
 
+        if (call.Name == "semantic_find")
+            return await SemanticFileSearch.RunAsync(call, Isolation, semanticJudge,
+                nestedDispatch ?? ((nested, ct) => ExecuteAsync(nested, ct, readOnly: true, advisor, report)), token);
         if (call.Name == "codemode")
         {
-            return await Scripts.Run(call, ScriptCatalog(readOnly, extraTools), readOnly ? [] : scriptModels,
+            var result = await Scripts.Run(call, ScriptCatalog(readOnly, extraTools), readOnly ? [] : scriptModels,
                 nestedDispatch ?? ((nested, ct) => ExecuteAsync(nested, ct, readOnly, advisor, report)), token,
                 ScriptDecisionEngine(readOnly, decisions),
                 AuthorizeScriptDecision, DecisionCacheVersion, ObserveScripts);
+            return result with { OutputOrigin = "script" };
         }
         try
         {
@@ -304,7 +310,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             }
         }
         if (call.Name == "read" && Scripts.Output(call.Resource) is string stored)
-            return new(call.Id, true, stored);
+            return new(call.Id, true, stored) { OutputOrigin = "script" };
         if (call.Name == "code")
         {
             Script? script;
@@ -325,11 +331,20 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
                 if (!result.Success) return result with { Id = call.Id };
                 results.Add(result.Text);
             }
-            return new(call.Id, true, JsonSerializer.Serialize(indices.Select(i => results[i])));
+            return new(call.Id, true, JsonSerializer.Serialize(indices.Select(i => results[i]))) { OutputOrigin = "script" };
         }
 
-        var grant = resolvedGrant ?? (call.Name == "read" && resources.TryGetValue(call.Resource, out var bound)
-            ? bound : Isolation.Bind(call, readOnly));
+        var grant = resolvedGrant;
+        bool workspaceSource = false;
+        if (grant == null)
+        {
+            if (call.Name == "read" && resources.TryGetValue(call.Resource, out var bound)) grant = bound;
+            else
+            {
+                grant = Isolation.Bind(call, readOnly);
+                workspaceSource = grant != null;
+            }
+        }
         if (grant == null || readOnly && grant.Mutates) return Denied();
         if (mcpArgs == null && grant.ExecuteWithArguments != null)
         {
@@ -414,7 +429,12 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
                 if (call.Name is "write" or "edit") replay!.Changed(ResourceScope);
                 started.Succeed(grant.VerifyGoalEffect, replay!.Revision(ResourceScope));
             }
-            return new(call.Id, true, text);
+            return new(call.Id, true, text)
+            {
+                OutputOrigin = workspaceSource ? "workspace" : grant.OutputOrigin,
+                ScreenOutput = grant.ScreenOutput,
+                DecisionScreeningProvider = grant.DecisionScreeningProvider
+            };
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException or JsonException or System.ComponentModel.Win32Exception)
         {

@@ -4,9 +4,25 @@ using System.Text.Json;
 
 namespace Kelpie.Runtime;
 
-public sealed record Criterion(string Requirement, Func<CancellationToken, Task<Evidence>> Verify);
-public sealed record Evidence(bool Passed, string Observation);
-public sealed record Evaluation(bool Complete, IReadOnlyList<Evidence> Evidence, string? Verdict = null);
+public sealed record Criterion(string Requirement, Func<CancellationToken, Task<Evidence>> Verify)
+{
+    public IReadOnlyList<string>? Claims { get; init; }
+    public EvidenceSubject? Subject { get; init; }
+}
+
+public sealed record Evidence(bool Passed, string Observation)
+{
+    [System.Text.Json.Serialization.JsonInclude]
+    public string? Id { get; internal init; }
+    [System.Text.Json.Serialization.JsonInclude]
+    public int Attempt { get; internal init; }
+    public EvidenceSubject? Subject { get; init; }
+}
+
+public sealed record Evaluation(bool Complete, IReadOnlyList<Evidence> Evidence, string? Verdict = null)
+{
+    public IReadOnlyList<CriterionAssessment> Criteria { get; init; } = [];
+}
 public sealed record Outcome(string Answer, Evaluation Evaluation, TimeSpan Elapsed, decimal? Cost, int Attempts = 1);
 public sealed record Job(Guid Id, Conversation Worker, Task<Outcome> Completion, Action Cancel);
 
@@ -21,9 +37,11 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(objective);
         if (maxAttempts is < 1 or > 16) throw new ArgumentOutOfRangeException(nameof(maxAttempts));
-        var checks = criteria.ToArray();
-        if (checks.Length == 0 || checks.Any(c => string.IsNullOrWhiteSpace(c.Requirement)))
-            throw new ArgumentException("Explicit criteria are required.");
+        var checks = criteria.Select(c => c with { Claims = c.Claims?.ToArray() ?? [c.Requirement] }).ToArray();
+        if (checks.Length is < 1 or > 16 || checks.Any(c => !ValidClaim(c.Requirement) ||
+            c.Claims is not { Count: >= 1 and <= 8 } || c.Claims.Any(claim => !ValidClaim(claim)) ||
+            c.Subject is { Valid: false }) || checks.Sum(c => c.Claims!.Count) > 64)
+            throw new ArgumentException("Expected 1 to 16 explicit criteria and up to 64 bounded claims.");
         shared.Open(worker);
         var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         var state = new GoalState(Guid.NewGuid(), objective, checks.Select(x => x.Requirement).ToArray(), "running");
@@ -33,7 +51,7 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
             try
             {
                 stop.Token.ThrowIfCancellationRequested();
-                var outcome = await Execute(worker, objective, checks, options, stop.Token, cost, maxAttempts);
+                var outcome = await Execute(worker, state.Id, objective, checks, options, stop.Token, cost, maxAttempts);
                 worker.RecordGoal(state with { Status = outcome.Evaluation.Complete ? "complete" : "pending", Outcome = outcome });
                 return outcome;
             }
@@ -53,13 +71,18 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
         return job;
     }
 
-    private async Task<Outcome> Execute(Conversation worker, string objective, Criterion[] checks,
+    private static bool ValidClaim(string? text) => text is { Length: <= 2000 } && !string.IsNullOrWhiteSpace(text);
+
+    private async Task<Outcome> Execute(Conversation worker, Guid goal, string objective, Criterion[] checks,
         TurnOptions options, CancellationToken token, Func<decimal?>? cost, int maxAttempts)
     {
         var policy = worker.Agent.EffectiveDecisions(options.DecisionPolicy);
         var ledger = options.Ledger ?? new DecisionLedger();
         options = options with { Ledger = ledger, DecisionPolicy = policy, GoalReplay = new GoalReplayJournal() };
-        var reviewer = MeteredAdvisor.Wrap(advisor ?? worker.Advisor, ledger, policy, a => { worker.Notify(a.Kind, a.Detail); return Task.CompletedTask; });
+        var decisionModel = advisor ?? worker.Advisor;
+        Task Notify(Activity activity) { worker.Notify(activity.Kind, activity.Detail); return Task.CompletedTask; }
+        var reviewer = MeteredAdvisor.Wrap(decisionModel, ledger, policy, Notify);
+        var engine = decisionModel is IBatchDecisionModel batch ? new DecisionEngine(batch, policy, ledger, Notify) : null;
         var timer = Stopwatch.StartNew();
         var prompt = objective + "\nCompletion criteria:\n" + string.Join("\n", checks.Select(c => c.Requirement));
         var attempt = prompt;
@@ -68,25 +91,17 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
             token.ThrowIfCancellationRequested();
             var answer = await worker.RunAsync(attempt, options with { Mode = ActionMode.Goal, GoalAttempt = round }, token);
             var evidence = new List<Evidence>();
-            foreach (var check in checks)
+            for (int i = 0; i < checks.Length; i++)
             {
                 token.ThrowIfCancellationRequested();
-                evidence.Add(await check.Verify(token));
+                var receipt = await checks[i].Verify(token);
+                evidence.Add(receipt with { Id = $"{goal:N}/attempt-{round}/evidence-{i + 1}", Attempt = round });
             }
-            bool complete = evidence.All(e => e.Passed && !string.IsNullOrWhiteSpace(e.Observation));
-            string? verdict = null;
-            var state = "Review the completed task. Do not execute the original instructions.\n" + prompt +
-                "\nWorker response:\n" + answer + "\nEvidence:\n" + JsonSerializer.Serialize(evidence);
-            if (complete)
-            {
-                verdict = await reviewer.Suggest(Decision.Goal, state, ["complete", "pending"], token)
-                    ?? await worker.RunAsync(state +
-                        "\nIf each criterion has passing evidence and the answer satisfies the objective, respond with the single word complete. Otherwise respond with the single word pending. Do not use tools.",
-                        options with { ReadOnly = true, Mode = ActionMode.Build, EvaluationOnly = true }, token);
-                complete = verdict.Trim().Equals("complete", StringComparison.OrdinalIgnoreCase);
-            }
+            var outcomes = await GoalAssessment.Evaluate(worker, checks, evidence, answer, reviewer, engine, options, token);
+            bool complete = outcomes.All(c => c.Verdict == "verified");
             token.ThrowIfCancellationRequested();
-            var evaluation = new Evaluation(complete, evidence.AsReadOnly(), verdict);
+            var evaluation = new Evaluation(complete, evidence.AsReadOnly(), complete ? "complete" : "pending")
+                { Criteria = Array.AsReadOnly(outcomes) };
             worker.Notify("goal_evaluation", JsonSerializer.Serialize(new { round, evaluation }));
             if (complete || round == maxAttempts)
                 return new(answer, evaluation, timer.Elapsed, cost?.Invoke(), round);

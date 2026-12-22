@@ -244,7 +244,7 @@ internal sealed class CodeMode
                     ok = result.Success;
                     value = result.Text;
                     if (ok && name == "read") trace?.ReadSucceeded(resource);
-                    if (ok && name is "bash" or "shell" or "powershell" or "tool_search" or "todo" or "verify_text")
+                    if (ok && name is "bash" or "shell" or "powershell" or "tool_search" or "todo" or "verify_text" or "semantic_find")
                         value = JsonSerializer.Deserialize<JsonElement>(result.Text);
                     else if (ok && isMcp && TryParseJson(result.Text, out var parsed))
                         value = parsed;

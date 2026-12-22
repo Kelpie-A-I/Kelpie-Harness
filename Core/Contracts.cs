@@ -47,6 +47,14 @@ public sealed record Result(string Id, bool Success, string Text, string Tool = 
 {
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string? ArtifactKey { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? OutputOrigin { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public ToolOutputAssessment? OutputAssessment { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal string? DecisionScreeningProvider { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal bool ScreenOutput { get; init; }
 }
 
 public sealed record ReadCall(string Id, string Name, string Resource)
@@ -87,4 +95,7 @@ public sealed record ReadGrant(Func<CancellationToken, Task<string>> Read,
     public Func<CancellationToken, Task<bool?>>? VerifyGoalEffect { get; init; }
     public ToolMetadata? Metadata { get; init; }
     public Func<JsonElement, CancellationToken, Task<string>>? ExecuteWithArguments { get; init; }
+    public string? OutputOrigin { get; init; }
+    public bool ScreenOutput { get; init; }
+    public string? DecisionScreeningProvider { get; init; }
 }

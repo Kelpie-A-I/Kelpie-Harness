@@ -7,7 +7,8 @@ using Kelpie.Runtime;
 internal sealed record Binding(Uri Endpoint, string Tool, JsonElement Arguments, bool ReadOnly = false,
     Surface? Surface = null, string? Target = null, bool VerifyDiscovery = false,
     string? Description = null, string? Namespace = null, string? NamespaceDescription = null,
-    JsonElement? InputSchema = null, JsonElement? OutputSchema = null, bool DynamicArguments = false);
+    JsonElement? InputSchema = null, JsonElement? OutputSchema = null, bool DynamicArguments = false,
+    bool ScreenOutput = false, string? DecisionScreeningProvider = null);
 internal sealed record SkillFile(string Description, string Path);
 internal sealed record Bindings(Dictionary<string, Binding>? Tools, Dictionary<string, SkillFile>? Skills)
 {
@@ -57,6 +58,14 @@ internal sealed record Bindings(Dictionary<string, Binding>? Tools, Dictionary<s
         return tools;
     }
 
+    private static ReadGrant ApplyOutputPolicy(ReadGrant grant, Binding binding)
+    {
+        if (binding.DecisionScreeningProvider is string provider && (!binding.ScreenOutput ||
+            string.IsNullOrWhiteSpace(provider) || provider.Length > 128 || provider.Any(char.IsControl)))
+            throw new InvalidDataException("Decision screening requires an explicit, valid provider for an enabled binding.");
+        return grant with { ScreenOutput = binding.ScreenOutput, DecisionScreeningProvider = binding.DecisionScreeningProvider };
+    }
+
     public static Dictionary<string, Skill> Load(Dictionary<string, ReadGrant> grants, HttpClient client)
     {
         Dictionary<string, Skill> skills = new();
@@ -69,14 +78,15 @@ internal sealed record Bindings(Dictionary<string, Binding>? Tools, Dictionary<s
                 ArgumentException.ThrowIfNullOrWhiteSpace(binding.Target);
                 var action = new ControlAction(surface, binding.Target, binding.Tool);
                 var executor = new ControlBridge(mcp, binding.Arguments, binding.VerifyDiscovery);
-                grants.Add($"{surface}/{binding.Target}/{key}", Control.Bind(executor, action, binding.ReadOnly));
+                grants.Add($"{surface}/{binding.Target}/{key}",
+                    ApplyOutputPolicy(Control.Bind(executor, action, binding.ReadOnly), binding));
             }
             else if (binding.DynamicArguments)
             {
                 var schema = binding.InputSchema?.Clone() ?? DefaultObjectSchema;
                 var tool = new Mcp.Tool(binding.Tool, binding.Description, schema, binding.OutputSchema?.Clone());
-                grants.Add("mcp/" + key, mcp.Bind(tool, binding.ReadOnly, binding.VerifyDiscovery,
-                    binding.Namespace, binding.NamespaceDescription));
+                grants.Add("mcp/" + key, ApplyOutputPolicy(mcp.Bind(tool, binding.ReadOnly, binding.VerifyDiscovery,
+                    binding.Namespace, binding.NamespaceDescription), binding));
             }
             else
             {
@@ -85,8 +95,8 @@ internal sealed record Bindings(Dictionary<string, Binding>? Tools, Dictionary<s
                     ? new ToolMetadata(binding.Description, binding.InputSchema?.Clone(), binding.OutputSchema?.Clone(),
                         binding.Namespace, binding.NamespaceDescription)
                     : null;
-                grants.Add("mcp/" + key, mcp.Bind(binding.Tool, binding.Arguments, binding.ReadOnly,
-                    binding.VerifyDiscovery, metadata));
+                grants.Add("mcp/" + key, ApplyOutputPolicy(mcp.Bind(binding.Tool, binding.Arguments, binding.ReadOnly,
+                    binding.VerifyDiscovery, metadata), binding));
             }
         }
         foreach (var (name, skill) in settings.Skills ?? [])

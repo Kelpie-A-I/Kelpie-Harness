@@ -7,7 +7,7 @@ using Kelpie.Runtime;
 
 internal static class SessionApi
 {
-    public sealed record Probe(string Requirement, string Resource, string Expected);
+    public sealed record Probe(string Requirement, string Resource, string Expected, string[]? Claims = null);
     public sealed record Goal(string Project, string Objective, Probe[] Checks, TurnOptions? Options = null,
         ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace, int MaxAttempts = 1, string? DecisionModel = null, DecisionPolicy? DecisionPolicy = null);
     public sealed record Start(string Project, ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace, string? DecisionModel = null, DecisionPolicy? DecisionPolicy = null);
@@ -104,7 +104,11 @@ internal static class SessionApi
             if (goal.MaxAttempts is < 1 or > 16 || string.IsNullOrWhiteSpace(goal.Project) || string.IsNullOrWhiteSpace(goal.Objective)
                 || goal.Checks is not { Length: > 0 and <= 16 } || !Enum.IsDefined(goal.Approval) || !config.Allows(goal.Sandbox)
                 || goal.Checks.Any(x => string.IsNullOrWhiteSpace(x.Requirement) ||
-                    string.IsNullOrWhiteSpace(x.Resource) || string.IsNullOrWhiteSpace(x.Expected)))
+                    string.IsNullOrWhiteSpace(x.Resource) || x.Resource.Length > 256 || x.Resource.Any(char.IsControl) ||
+                    string.IsNullOrWhiteSpace(x.Expected) || x.Requirement.Length > 2000 ||
+                    x.Claims is { Length: < 1 or > 8 } ||
+                    x.Claims?.Any(claim => string.IsNullOrWhiteSpace(claim) || claim.Length > 2000) == true) ||
+                goal.Checks.Sum(x => x.Claims?.Length ?? 1) > 64)
                 return Results.BadRequest();
             if (!config.Supports(goal.Snap, goal.DecisionModel)) return Results.Conflict();
             var options = goal.Options ?? new();
@@ -137,8 +141,8 @@ internal static class SessionApi
                 var probe = new ReadCall(Guid.NewGuid().ToString(), "read", check.Resource);
                 var result = await worker.Permissions.ExecuteAsync(probe, token, readOnly: true);
                 var passed = result.Success && result.Text.Equals(check.Expected, StringComparison.Ordinal);
-                return new Evidence(passed, result.Text);
-            })).ToArray();
+                return new Evidence(passed, result.Text) { Subject = new(Resource: check.Resource) };
+            }) { Subject = new(Resource: check.Resource), Claims = check.Claims }).ToArray();
             var job = master.Delegate(worker, goal.Objective, criteria, options, app.Lifetime.ApplicationStopping, maxAttempts: goal.MaxAttempts);
             return Results.Accepted($"/sessions/goals/{job.Id}", new { job.Id, Session = worker.Id });
         });

@@ -124,12 +124,18 @@ public sealed class Configuration(HttpClient client)
         var tariff = target == null ? null : Prices.GetValueOrDefault(target);
         IDecisionModel? advisor = target == null ? null : DecisionModels()[target].Create(tariff?.Input, tariff?.Output);
         if (!Allows(scope)) throw new ArgumentException("Sandbox scope not enabled by host.");
+        string? retrievalProvider = Environment.GetEnvironmentVariable("KELPIE_RETRIEVAL_DECISION_PROVIDER");
+        if (retrievalProvider != null && (string.IsNullOrWhiteSpace(retrievalProvider) ||
+            retrievalProvider.Length > 128 || retrievalProvider.Any(char.IsControl)))
+            throw new ArgumentException("Invalid semantic retrieval decision provider.");
         var sandbox = new Sandbox(scope, Environment.GetEnvironmentVariable("KELPIE_WORKSPACE"),
-            allowHostAccess: scope == SandboxScope.FullAccess) { RepeatableGoalChecks = repeatableChecks };
+            allowHostAccess: scope == SandboxScope.FullAccess)
+            { RepeatableGoalChecks = repeatableChecks, RetrievalDecisionProvider = retrievalProvider };
         if (sandbox.Root != null && scope != SandboxScope.ReadOnly &&
             Environment.GetEnvironmentVariable("KELPIE_WORKTREES") is string directory)
             sandbox = new Sandbox(scope, sandbox.Root, allowHostAccess: scope == SandboxScope.FullAccess)
-                { RepeatableGoalChecks = repeatableChecks, Trees = new WorkerTrees(sandbox.Root, directory) };
+                { RepeatableGoalChecks = repeatableChecks, RetrievalDecisionProvider = retrievalProvider,
+                    Trees = new WorkerTrees(sandbox.Root, directory) };
         var grants = new Dictionary<string, ReadGrant>
         {
             ["note"] = new(_ => Task.FromResult("The lighthouse opens at sunrise."), EligibleForAutomaticApproval: true)

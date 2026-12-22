@@ -238,7 +238,8 @@ internal static class Integration
         await partialSession.RunAsync("uncertain migration", selectiveOptions, token).ToArrayAsync(token);
         check(range.Inputs[0].OfType<User>().Single().Text.Contains("L63: migration blocked by lock ZX-129") &&
             range.Inputs[1].OfType<Assistant>().Any(a => a.Text.Contains("Evidence at [2]")) &&
-            range.Inputs[2].OfType<Result>().Last().Text == "migration blocked by lock ZX-129",
+            range.Inputs[2].OfType<Result>().Last().Text.EndsWith("migration blocked by lock ZX-129", StringComparison.Ordinal) &&
+            partialSession.History.OfType<Result>().Last().Text == "migration blocked by lock ZX-129",
             "Abstention uses the active LLM and preserves exact range recall from canonical evidence");
         check(transport.Batches == batchesBefore + 1, "An uncertain verdict is cached across tool iterations");
 

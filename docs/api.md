@@ -549,3 +549,9 @@ A nonempty effort list enables reasoning configuration and constrains
 advisor and manual choices. The context limit caps the projection budget
 when compaction is enabled. It is an estimate, not a provider tokenizer.
 Explicitly select a compatible model when switching across modalities.
+
+### Native evidence and retrieval
+
+- [Goal evidence](goal-evidence.md): per-requirement and per-claim verification with same-subject evidence.
+- [Tool output screening](tool-output-screening.md): advisory screening with explicitly scoped decision model disclosure.
+- [Semantic retrieval](semantic-retrieval.md): bounded workspace file search and a reusable candidate API.
