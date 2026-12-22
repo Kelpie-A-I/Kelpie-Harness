@@ -12,5 +12,6 @@ public static class Control
     // The trusted host fixes the target, executor and action, including VM selection.
     public static ReadGrant Bind(IControlExecutor executor, ControlAction action, bool observation = false)
         => new(token => executor.ExecuteAsync(action, token), Mutates: !observation,
-            MandatoryConfirmation: !observation);
+            MandatoryConfirmation: !observation)
+        { OutputOrigin = action.Surface == Surface.Browser ? "browser" : "desktop" };
 }

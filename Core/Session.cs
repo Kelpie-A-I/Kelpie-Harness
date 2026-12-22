@@ -183,7 +183,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 skills.TryGetValue(call.Resource, out var skill))
                 result = new(call.Id, true, await skill.Load(token));
             else if (call.Name == "recall")
-                result = OutputDigest.Recall(call, history);
+                result = OutputDigest.Recall(call, history) with { OutputOrigin = "history" };
             else
             {
                 Dictionary<string, string> extras = [];
@@ -419,6 +419,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 guidance = guidance with { Tools = withRecall };
             }
             var ids = new HashSet<string>();
+            var judge = new SemanticJudge(engine, profile.Provider, requestLimit, u =>
+                EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(u), ModelKey: name, Measured: u)));
+            int screens = 0;
 
             while (true)
             {
@@ -467,7 +470,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 }
                 Message[] BuildRequest(Instructions guide, Message[] projected)
                 {
-                    Message[] request = [guide, .. projected, .. pending];
+                    Message[] request = [guide, .. projected.Select(ToolOutputScreening.Project),
+                        .. pending.Select(ToolOutputScreening.Project)];
                     // Transient hints do not enter canonical history or summary input.
                     if (guide.SuggestedRoute == null && todos.Count == 0 && agents is not { Length: > 0 }) return request;
                     Dictionary<string, object> hints = [];
@@ -550,6 +554,11 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 async Task AddResultAsync(Result result)
                 {
                     if (isDirect && result.Success) await EmitAsync(new("direct_tool_executed", result.Tool));
+                    if (result.Success && (result.ScreenOutput || options.ScreenToolOutputs) && screens++ < 8)
+                    {
+                        result = await ToolOutputScreening.AnalyzeAsync(result, prompt, judge, token);
+                        await EmitAsync(new("tool_output_screened", result.OutputAssessment!.Source));
+                    }
                     toolResults.Add(result);
                     await AddAsync(result);
                 }

@@ -128,6 +128,7 @@ catch (OperationCanceledException)
 await DecisionContracts.Run(Check);
 await RoutingProtocols.Run(Check);
 await GoalAssessmentChecks.Run(Check);
+await ToolScreeningChecks.Run(Check);
 await DecisionChecks.Run(Check, false);
 await Integration.Run(Check);
 await WindowChecks.Run(Check);
