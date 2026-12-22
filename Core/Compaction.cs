@@ -42,7 +42,10 @@ internal sealed class Compaction(ToolArchive? archive)
         long size = Estimate(current);
         if (size <= options.ContextTokenBudget && options.ContextTurns == null) return current;
         var boundaries = ContextWindow.Boundaries(history);
-        int turnCut = options.ContextTurns is int turns && boundaries.Length >= turns ? boundaries[^turns] : 0;
+        // Keep the turn window pinned while the newest turn in history is still mid-tool-loop.
+        bool hasActiveTurn = history.Length > 0 && history[^1] is not Assistant { Calls.Count: 0 };
+        int effectiveTurns = options.ContextTurns is int turns ? (hasActiveTurn ? turns + 1 : turns) : 0;
+        int turnCut = effectiveTurns > 0 && boundaries.Length >= effectiveTurns ? boundaries[^effectiveTurns] : 0;
         // An explicit turn window is a soft checkpoint trigger, not permission
         // to discard history when either semantic strategy declines.
         if (size <= options.ContextTokenBudget && turnCut == 0) return current;

@@ -76,6 +76,32 @@ internal static class SemanticContextChecks
         return session;
     }
 
+    private sealed class ToolLoopModel : ILanguageModel
+    {
+        public int Summaries { get; private set; }
+        public int Calls { get; private set; }
+        public List<IReadOnlyList<Message>> Answers { get; } = [];
+        public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
+            [EnumeratorCancellation] CancellationToken token)
+        {
+            await Task.Yield();
+            token.ThrowIfCancellationRequested();
+            if (history[0] is Instructions { Tools.Count: 0 } system &&
+                system.Text.StartsWith("Update a concise handoff", StringComparison.Ordinal))
+            {
+                Summaries++;
+                yield return new Delta("earlier notes");
+                yield break;
+            }
+            Answers.Add(history);
+            Calls++;
+            if (Calls == 1) yield return new Delta(new string('a', 2000));
+            else if (Calls == 2) yield return new Delta("b");
+            else if (Calls == 3) yield return new Request(new("id", "read", "note"));
+            else yield return new Delta("verified");
+        }
+    }
+
     public static async Task Run(Action<bool, string> check, CancellationToken token)
     {
         foreach (var behavior in new string?[] { null, "network", "partial", "keep", "abstain" })
@@ -163,6 +189,21 @@ internal static class SemanticContextChecks
             check(model.Summaries.Count == 2 && model.Summaries[1].OfType<User>().Single().Text.Contains(Checkpoint, StringComparison.Ordinal) &&
                 !model.Summaries[1].OfType<User>().Single().Text.Contains("old1", StringComparison.Ordinal),
                 "Rolling updates carry the prior checkpoint and only newly eligible turns");
+        }
+
+        {
+            var loopModel = new ToolLoopModel();
+            var loopSession = new Session(
+                new ModelCatalog("selected", new Dictionary<string, ModelProfile> { ["selected"] = new(loopModel, true) }),
+                new Workspace(new Dictionary<string, ReadGrant> { ["note"] = new(_ => Task.FromResult("approved"), false) }));
+            var loopOptions = new TurnOptions(Model: "selected", ContextTurns: 1, CodeMode: CodeExposure.Off);
+            await loopSession.RunAsync("first", loopOptions, token).ToArrayAsync(token);
+            await loopSession.RunAsync("second", loopOptions, token).ToArrayAsync(token);
+            var reply = string.Concat(await loopSession.RunAsync("third", loopOptions, token).ToArrayAsync(token));
+            check(reply == "verified" && loopModel.Summaries == 1 && loopModel.Answers.Count == 4 &&
+                loopModel.Answers[2].OfType<Assistant>().Any(a => a.Text.Contains("earlier notes", StringComparison.Ordinal)) &&
+                loopModel.Answers[3].OfType<Assistant>().Any(a => a.Text.Contains("earlier notes", StringComparison.Ordinal)),
+                "ContextTurns does not slide forward mid-turn during tool execution");
         }
     }
 }
