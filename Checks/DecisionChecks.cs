@@ -278,13 +278,17 @@ internal static class DecisionChecks
             "Adaptive routing history separates observations per operation category");
 
         var backoffEngine = new DecisionEngine(advisor, new(), new(), _ => Task.CompletedTask);
-        backoffEngine.ObserveRouting("constrained_read", false, 200);
+        backoffEngine.ObserveRouting("constrained_read", false, 200, routed: true);
+        backoffEngine.ObserveRouting("constrained_read", false, 200, routed: true);
         check(backoffEngine.WorthRouting("constrained_read", null, 0, 100, 20),
-            "constrained_read remains eligible after a single inconclusive attempt");
-        backoffEngine.ObserveRouting("constrained_read", false, 200);
+            "Active non-direct routes (Forced/None/Hint) keep constrained_read routing enabled");
+        backoffEngine.ObserveRouting("constrained_read", false, 200, routed: false);
+        check(backoffEngine.WorthRouting("constrained_read", null, 0, 100, 20),
+            "constrained_read remains eligible after a single Passthrough attempt");
+        backoffEngine.ObserveRouting("constrained_read", false, 200, routed: false);
         check(!backoffEngine.WorthRouting("constrained_read", null, 0, 100, 20) &&
             backoffEngine.WorthRouting("tool_selection", null, 0, 100, 20),
-            "constrained_read backs off after two inconclusive attempts without affecting tool_selection");
+            "constrained_read backs off after two consecutive Passthrough attempts without affecting tool_selection");
 
         var versions = new DecisionEngine(advisor, new(), new(), _ => Task.CompletedTask);
         foreach (var version in new[] { "v1", "v1", "v2", null, null })
@@ -300,12 +304,13 @@ internal static class DecisionChecks
         {
             var scope = new Workspace(new Dictionary<string, ReadGrant>(), sandbox: new Sandbox(root: fixtureRoot));
             var candidates = Session.DiscoveredReads(scope, [
-                new Result("find", true, "./source/session.cs\n/elsewhere/rejected.cs\n../parent/rejected.cs", "find"),
+                new Result("find", true, "././source/session.cs\n././root.cs\n/elsewhere/rejected.cs\n../parent/rejected.cs", "find"),
                 new Result("unverified", false, "./other/unverified.cs", "find")
             ]).ToArray();
             check(candidates.Contains(("read", """{"path":"source/session.cs"}""")) &&
-                candidates.Contains(("ls", """{"path":"source"}""")) && candidates.Length == 2,
-                "Known directory choices derive only from prior authorized discovery");
+                candidates.Contains(("read", """{"path":"root.cs"}""")) &&
+                candidates.Contains(("ls", """{"path":"source"}""")) && candidates.Length == 3,
+                "Known directory choices derive only from prior authorized discovery and normalize repeated ./ prefixes");
 
             var fsAdvisor = new Advisor("Answer without tools");
             List<Activity> fsEvents = [];

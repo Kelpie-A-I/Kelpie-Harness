@@ -9,17 +9,23 @@ internal sealed class DecisionLedger(DecisionCoalescer? coalescer = null) : IDec
     private int requests, questions, hits, unknown;
     internal DecisionCoalescer Coalescer { get; } = coalescer ?? new();
     private readonly Dictionary<string, DecisionRouteHistory> routing = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> passthroughStreak = new(StringComparer.Ordinal);
     internal DecisionRouteHistory History(string category)
     {
         lock (Sync) return routing.GetValueOrDefault(category) ?? new();
     }
-    internal void Observe(string category, bool direct, double ms)
+    internal int PassthroughStreak(string category)
+    {
+        lock (Sync) return passthroughStreak.GetValueOrDefault(category);
+    }
+    internal void Observe(string category, bool direct, double ms, bool routed = false)
     {
         lock (Sync)
         {
             var old = routing.GetValueOrDefault(category) ?? new();
             routing[category] = new(old.Attempts + 1, old.DirectProposals + (direct ? 1 : 0),
                 old.Attempts == 0 ? ms : old.LatencyMs * .75 + ms * .25);
+            passthroughStreak[category] = direct || routed ? 0 : passthroughStreak.GetValueOrDefault(category) + 1;
         }
     }
     private long tokens;
@@ -90,13 +96,14 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
         .. (Capabilities.Supports(DecisionOperation.Binary) ? new[] { "evaluate", "selectMany", "rank" } : []),
         "batch"
     ];
-    internal void ObserveRouting(string category, bool direct, double ms) => ledger.Observe(category, direct, ms);
+    internal void ObserveRouting(string category, bool direct, double ms, bool routed = false)
+        => ledger.Observe(category, direct, ms, routed);
 
     internal bool WorthRouting(string category, CacheRates? rates, double hits, int inputSize, int decisionChars)
     {
         var observed = ledger.History(category);
         if (observed.LatencyMs > 5000) return false;
-        if (category == "constrained_read" && observed.Attempts >= 2 && observed.DirectProposals == 0)
+        if (category == "constrained_read" && ledger.PassthroughStreak(category) >= 2)
             return false;
         if (provider.InputPricePerMillion is not decimal price || rates == null || category == "tool_selection") return true;
         if (price < 0 || rates.Input < 0 || rates.Read < 0) return true;

@@ -13,7 +13,7 @@ public sealed partial class Session
         foreach (var item in result.Text.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Take(128))
         {
             var path = item.Replace('\\', '/');
-            if (path.StartsWith("./", StringComparison.Ordinal)) path = path[2..];
+            while (path.StartsWith("./", StringComparison.Ordinal)) path = path[2..];
             if (path.Length is 0 or > 384 || Path.IsPathRooted(path) || path.Contains(':') ||
                 path.Any(char.IsControl) || path.Split('/').Any(p => p is "" or "." or "..")) continue;
             bool Add(string tool, string candidate)
@@ -132,7 +132,7 @@ public sealed partial class Session
             var selected = (await engine.Query(state, [question], token))[0];
             if (selected.Index is not int index || selected.Confidence < policy.RoutingConfidence || index == 0)
             {
-                engine.ObserveRouting(category, false, watch.Elapsed.TotalMilliseconds);
+                engine.ObserveRouting(category, false, watch.Elapsed.TotalMilliseconds, routed: false);
                 if (selected.Index == null || selected.Confidence < policy.RoutingConfidence)
                     await engine.Event("decision_fallback", "inconclusive route");
                 return pass;
@@ -149,7 +149,8 @@ public sealed partial class Session
             else if (arg != null && selected.Confidence >= policy.DirectConfidence)
                 proposed = Direct(namePicked!, arg);
             else proposed = new(forceSupported && arg == null ? RoutingMode.Forced : RoutingMode.Hint, namePicked);
-            engine.ObserveRouting(category, proposed.Mode == RoutingMode.Direct, watch.Elapsed.TotalMilliseconds);
+            engine.ObserveRouting(category, proposed.Mode == RoutingMode.Direct, watch.Elapsed.TotalMilliseconds,
+                routed: proposed.Mode != RoutingMode.Passthrough);
             return await Propose(proposed);
 
             static RoutingDecision Direct(string name, string resource) => new(RoutingMode.Direct, name,
