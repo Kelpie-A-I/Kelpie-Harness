@@ -29,9 +29,10 @@
         <label>Model
             <select @bind="model" disabled="@busy">
                 <option value="">Automatic</option>
-                @if (Catalog.Installed != null) { <option value="local">Local Qwen3</option> }
-                @if (SubQ.SavantKey != null) { <option value="savant">SubQ Savant</option> }
-                @if (Config.CanUseExternal) { <option value="external">External · @Config.RemoteName</option> }
+                @foreach (var entry in Config.Models().Keys.Order(StringComparer.Ordinal))
+                {
+                    <option value="@entry">@entry</option>
+                }
             </select>
         </label>
         <label>Approval
@@ -42,8 +43,10 @@
         <label>Decision provider
             <select @bind="decision" disabled="@(session != null)">
                 <option value="">None</option>
-                @if (Config.CanUseJev) { <option value="jev">TypeSafe Jev</option> }
-                @if (Config.CanUseSnap) { <option value="snap">SubQ Snap</option> }
+                @foreach (var entry in Config.DecisionModels().OrderBy(x => x.Key, StringComparer.Ordinal))
+                {
+                    <option value="@entry.Key">@entry.Key (@entry.Value.Model)</option>
+                }
             </select>
         </label>
         <label>Context management

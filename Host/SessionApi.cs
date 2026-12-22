@@ -42,16 +42,23 @@ internal static class SessionApi
         api.MapGet("/mcp/tools", async (HttpClient client, CancellationToken token) =>
             Results.Ok(await Bindings.DiscoverAsync(client, token)));
 
-        api.MapGet("/models", (Configuration config, LocalCatalog catalog) =>
-            Results.Ok(new
+        api.MapGet("/models", async (Configuration config, LocalCatalog catalog, bool? discover, CancellationToken token) =>
+        {
+            var decisionModels = config.DecisionModels();
+            var discovered = discover == true ? await config.DiscoverModelsAsync(token) : null;
+            return Results.Ok(new
             {
                 local = new { name = LocalCatalog.Model, installed = catalog.Installed != null },
                 models = config.Models().Select(x => new { id = x.Key, x.Value.Automatic, x.Value.Efforts, x.Value.SupportsReasoning, x.Value.ThinkingBudgets, x.Value.SupportsImages, x.Value.ContextLimit, cacheStrategy = x.Value.Cache.Strategy }),
                 sandboxScopes = Enum.GetValues<SandboxScope>().Where(config.Allows),
                 providers = ProviderCatalog.Names,
-                decisions = new[] { "snap", "jev", "command-code-jev", "opencode-go-jev" }.Where(x => config.Supports(false, x)),
-                snap = config.CanUseSnap, jev = config.CanUseJev
-            }));
+                decisionProviders = ProviderCatalog.DecisionProviders,
+                decisions = decisionModels.Keys,
+                decisionModels = decisionModels.Select(x => new { id = x.Key, provider = x.Value.Provider, model = x.Value.Model }),
+                snap = decisionModels.ContainsKey("snap"), jev = decisionModels.ContainsKey("jev"),
+                discovered
+            });
+        });
 
         api.MapGet("/", (string project, Shared state) =>
             Results.Ok(state.ForProject(project).Select(session => new { session.Id, session.Project })));

@@ -39,8 +39,8 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
     private readonly string? jevKey = Environment.GetEnvironmentVariable("TYPESAFE_API_KEY");
     private readonly string? commandKey = Environment.GetEnvironmentVariable("CMD_API_KEY");
     private readonly string? goKey = Environment.GetEnvironmentVariable("OPENCODE_API_KEY");
-    public bool CanUseJev => !string.IsNullOrWhiteSpace(jevKey);
-    public bool CanUseSnap => !string.IsNullOrWhiteSpace(snapKey);
+    public bool CanUseJev => !string.IsNullOrWhiteSpace(jevKey) && Jev.ConfiguredModel != null;
+    public bool CanUseSnap => !string.IsNullOrWhiteSpace(snapKey) && SubQ.DecisionModel != null;
     public bool CanUseExternal => !string.IsNullOrWhiteSpace(RemoteName) && !string.IsNullOrWhiteSpace(key)
         && Uri.TryCreate(url, UriKind.Absolute, out var endpoint) && endpoint.Scheme == "https";
 
@@ -50,7 +50,7 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
         if (catalog.Installed != null) profiles.Add("local", catalog.Installed);
         if (CanUseExternal)
             profiles.Add("external", new(new Chat(client, new Uri(url!), RemoteName!, key)));
-        if (SubQ.SavantKey is string savantKey)
+        if (SubQ.SavantKey is string savantKey && SubQ.ChatModel != null)
             profiles.Add("savant", SubQ.Profile(client, savantKey,
                 Environment.GetEnvironmentVariable("KELPIE_AUTO_SAVANT") == "1"));
         foreach (var (alias, profile) in profiles.ToArray())
@@ -60,27 +60,70 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
         return profiles;
     }
 
+    public Dictionary<string, DecisionProfile.Registered> DecisionModels()
+    {
+        Dictionary<string, DecisionProfile.Registered> decisions = new(StringComparer.Ordinal);
+        if (CanUseSnap)
+            decisions["snap"] = new("subq", SubQ.SnapModel, (input, output) =>
+                new Snap(client, snapKey!) { InputPricePerMillion = input, OutputPricePerMillion = output });
+        if (CanUseJev)
+            decisions["jev"] = new("typesafe", Jev.ConfiguredModel!, (input, output) =>
+                new Jev(client, jevKey!) { InputPricePerMillion = input, OutputPricePerMillion = output });
+        if (!string.IsNullOrWhiteSpace(commandKey) && CommandCodeDecision.ConfiguredModel != null)
+            decisions["command-code-jev"] = new("command-code", CommandCodeDecision.ConfiguredModel, (input, output) =>
+                new CommandCodeDecision(client, commandKey!) { InputPricePerMillion = input, OutputPricePerMillion = output });
+        if (!string.IsNullOrWhiteSpace(goKey) && OpenCodeDecision.ConfiguredModel != null)
+            decisions["opencode-go-jev"] = new("opencode-go", OpenCodeDecision.ConfiguredModel, (input, output) =>
+                new OpenCodeDecision(client, goKey!) { InputPricePerMillion = input, OutputPricePerMillion = output });
+        if (Environment.GetEnvironmentVariable("KELPIE_DECISION_PROFILES") is string file)
+            DecisionProfile.Register(decisions, client, file, Environment.GetEnvironmentVariable);
+        return decisions;
+    }
+
+    public async Task<ProviderDiscovery[]> DiscoverModelsAsync(CancellationToken token)
+    {
+        var targets = new Dictionary<string, (Uri Endpoint, string? Key)>(StringComparer.Ordinal);
+        if ((SubQ.SavantKey ?? SubQ.SnapKey) is string subqKey)
+            targets["subq"] = (SubQ.ModelsEndpoint, subqKey);
+        if (CanUseExternal && ProviderCatalog.ModelsEndpoint("custom", url) is Uri extEndpoint)
+            targets["external"] = (extEndpoint, key);
+        if (Environment.GetEnvironmentVariable("KELPIE_PROFILES") is string file)
+        {
+            var definitions = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, RemoteProfile>>(File.ReadAllText(file),
+                new System.Text.Json.JsonSerializerOptions { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow }) ?? [];
+            foreach (var definition in definitions.Values)
+            {
+                if (targets.ContainsKey(definition.Provider)) continue;
+                var credential = definition.KeyVariable == null ? null : Environment.GetEnvironmentVariable(definition.KeyVariable);
+                if (definition.KeyVariable != null && string.IsNullOrWhiteSpace(credential)) continue;
+                try
+                {
+                    if (ProviderCatalog.ModelsEndpoint(definition.Provider, definition.Endpoint) is Uri endpoint)
+                        targets[definition.Provider] = (endpoint, credential);
+                }
+                catch (InvalidDataException) { }
+            }
+        }
+        return await Task.WhenAll(targets.OrderBy(x => x.Key, StringComparer.Ordinal)
+            .Select(x => ModelDiscovery.FetchAsync(client, x.Key, x.Value.Endpoint, x.Value.Key, token)));
+    }
+
     public bool Allows(SandboxScope scope) => Enum.IsDefined(scope) &&
         (scope != SandboxScope.FullAccess || Environment.GetEnvironmentVariable("KELPIE_ALLOW_HOST") == "1");
 
-    public bool Supports(bool snap, string? decisionModel) => decisionModel switch
+    public bool Supports(bool snap, string? decisionModel)
     {
-        null => !snap || CanUseSnap,
-        "command-code-jev" => !snap && !string.IsNullOrWhiteSpace(commandKey),
-        "opencode-go-jev" => !snap && !string.IsNullOrWhiteSpace(goKey),
-        "jev" => !snap && CanUseJev,
-        "snap" => CanUseSnap,
-        _ => false
-    };
+        if (snap && decisionModel is not (null or "snap")) return false;
+        string? target = decisionModel ?? (snap ? "snap" : null);
+        return target == null || DecisionModels().ContainsKey(target);
+    }
 
     public Conversation Open(string project, ApprovalMode mode, bool snap, SandboxScope scope = SandboxScope.Workspace, string? decisionModel = null)
     {
         if (!Supports(snap, decisionModel)) throw new ArgumentException("Decision model unavailable or conflicting.");
-        var tariff = Prices.GetValueOrDefault(decisionModel ?? (snap ? "snap" : ""));
-        IDecisionModel? advisor = decisionModel == "command-code-jev" ? new CommandCodeDecision(client, commandKey!) :
-            decisionModel == "opencode-go-jev" ? new OpenCodeDecision(client, goKey!) :
-            decisionModel == "jev" ? new Jev(client, jevKey!) { InputPricePerMillion = tariff?.Input, OutputPricePerMillion = tariff?.Output } :
-            snap || decisionModel == "snap" ? new Snap(client, snapKey!) { InputPricePerMillion = tariff?.Input, OutputPricePerMillion = tariff?.Output } : null;
+        string? target = decisionModel ?? (snap ? "snap" : null);
+        var tariff = target == null ? null : Prices.GetValueOrDefault(target);
+        IDecisionModel? advisor = target == null ? null : DecisionModels()[target].Create(tariff?.Input, tariff?.Output);
         if (!Allows(scope)) throw new ArgumentException("Sandbox scope not enabled by host.");
         var sandbox = new Sandbox(scope, Environment.GetEnvironmentVariable("KELPIE_WORKSPACE"),
             allowHostAccess: scope == SandboxScope.FullAccess) { RepeatableGoalChecks = repeatableChecks };
