@@ -320,6 +320,42 @@ internal static class DecisionChecks
             check(fsAdvisor.Count == 0 && fsEvents.Any(e => e.Kind == "decision_skipped" &&
                 e.Detail.Contains("free-form filesystem task", StringComparison.Ordinal)),
                 "Adaptive routing skips constrained_read for free-form sandboxed filesystem tasks with no direct targets");
+
+            var discoveredAdvisor = new Advisor("unused", 1);
+            List<Activity> discoveredEvents = [];
+            var discoveredSession = new Session(new("test", new Dictionary<string, ModelProfile> { ["test"] = new(new Recorder(), true) }),
+                scope, discoveredAdvisor, report: discoveredEvents.Add);
+            discoveredSession.Restore(discoveredSession.Capture() with
+            {
+                Messages = [
+                    new User("Find and read single.cs"),
+                    new Assistant("", [new("f1", "find", """{"path":".","pattern":"single.cs"}""")]),
+                    new Result("f1", true, "././single.cs", "find")
+                ]
+            });
+            await discoveredSession.RunAsync("Continue reading the discovered file.", new() { DecisionPolicy = new(Routing: "shadow") }, ct).ToArrayAsync(ct);
+            check(discoveredAdvisor.Count == 1 &&
+                discoveredSession.DecisionUsage?.RoutingHistory?.TryGetValue("discovered_read", out var discoveredHist) == true &&
+                discoveredHist is { Attempts: 1, DirectProposals: 1 } &&
+                discoveredEvents.Any(e => e.Kind == "decision_skipped" && e.Detail == "shadow:Direct"),
+                "Single-file find result triggers binary discovered_read direct proposal");
+
+            var multiAdvisor = new Advisor("Answer without tools", 1);
+            var multiSession = new Session(new("test", new Dictionary<string, ModelProfile> { ["test"] = new(new Recorder(), true) }),
+                scope, multiAdvisor);
+            multiSession.Restore(multiSession.Capture() with
+            {
+                Messages = [
+                    new User("Find cs files"),
+                    new Assistant("", [new("f2", "find", """{"path":".","pattern":"*.cs"}""")]),
+                    new Result("f2", true, "././a.cs\n././b.cs", "find")
+                ]
+            });
+            await multiSession.RunAsync("Continue.", new() { DecisionPolicy = new(Routing: "shadow") }, ct).ToArrayAsync(ct);
+            check(multiAdvisor.Count == 1 &&
+                multiSession.DecisionUsage?.RoutingHistory?.ContainsKey("discovered_read") != true &&
+                multiSession.DecisionUsage?.RoutingHistory?.ContainsKey("constrained_read") == true,
+                "Multi-file find result stays on multi-choice constrained_read instead of binary discovered_read");
         }
         finally { Directory.Delete(fixtureRoot, true); }
 

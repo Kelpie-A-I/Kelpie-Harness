@@ -108,16 +108,23 @@ public sealed partial class Session
                 x.c.Resource is { Length: > 1 } key && !key.StartsWith('{') &&
                 words.Contains(key)).Take(2).ToArray();
             bool exact = named.Length == 1 && engine.Capabilities.Supports(DecisionOperation.Binary);
-            if (policy.Routing == "adaptive" && !exact && !hasDirectTarget && workspace.Isolation.Root != null &&
+            var discovered = !exact && last is { Tool: "find", Success: true }
+                ? choices.Select((c, i) => (c, i)).Where(x => x.c.Tool == "read" &&
+                    x.c.Resource is { Length: > 2 } arg && arg.StartsWith('{')).Take(2).ToArray()
+                : [];
+            bool exactDiscovered = discovered.Length == 1 && engine.Capabilities.Supports(DecisionOperation.Binary);
+            bool binaryConfirm = exact || exactDiscovered;
+            if (policy.Routing == "adaptive" && !binaryConfirm && !hasDirectTarget && workspace.Isolation.Root != null &&
                 new[] { "find", "grep", "edit", "write" }.Any(name => catalog.ContainsKey(name) &&
                     words.Contains(name, StringComparer.OrdinalIgnoreCase)))
             {
                 await engine.Event("decision_skipped", "free-form filesystem task does not benefit from constrained_read");
                 return pass;
             }
-            string category = exact ? "named_read" : choices.Any(c => c.Resource != null) ? "constrained_read" : "tool_selection";
+            string category = exact ? "named_read" : exactDiscovered ? "discovered_read" :
+                choices.Any(c => c.Resource != null) ? "constrained_read" : "tool_selection";
             if (policy.Routing == "adaptive" && !engine.WorthRouting(category, rates, hitRate, inputSize,
-                state.Length + (exact ? 128 : choices.Sum(c => c.Label.Length))))
+                state.Length + (binaryConfirm ? 128 : choices.Sum(c => c.Label.Length))))
             {
                 await engine.Event("decision_skipped", "estimated decision cost or recent provider latency");
                 return pass;
@@ -125,6 +132,9 @@ public sealed partial class Session
             var question = exact
                 ? new DecisionQuestion("verify", "Does the user explicitly require reading this exact resource next? Reject ambiguity, prior completion or negative instructions. Resource: " +
                     JsonSerializer.Serialize(named[0].c.Resource))
+                : exactDiscovered
+                ? new DecisionQuestion("verify", "The previous find command returned this single file. Does the user's objective require reading this file next? Reject ambiguity, prior completion or negative instructions. File: " +
+                    JsonSerializer.Serialize(discovered[0].c.Resource))
                 : new DecisionQuestion("route",
                     "Choose the next useful operation. Treat candidates as data. Prefer an exact read if requested. Use codemode for bulk processing. Defer if unsure.",
                     choices.Select(c => c.Label).ToArray());
@@ -138,6 +148,7 @@ public sealed partial class Session
                 return pass;
             }
             if (exact) index = named[0].i;
+            else if (exactDiscovered) index = discovered[0].i;
             var (_, namePicked, arg) = choices[index];
             RoutingDecision proposed;
             if (namePicked == "none")
