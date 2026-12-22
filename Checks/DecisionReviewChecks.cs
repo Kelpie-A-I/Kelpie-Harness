@@ -85,7 +85,7 @@ internal static class DecisionReviewChecks
         }
 
         using var noNetwork = new HttpClient();
-        var max = new Kelpie.Providers.Snap(noNetwork, "unused").Capabilities.MaxQuestionsPerRequest;
+        var max = new Kelpie.Providers.Snap(noNetwork, "unused", model: "fixture").Capabilities.MaxQuestionsPerRequest;
         check(MeasureContext.RequestBudget(false, false, max) is (12, 6) &&
             MeasureContext.RequestBudget(true, false, max) is (9, 6) &&
             MeasureContext.RequestBudget(false, false, 8) is (12, 9) &&

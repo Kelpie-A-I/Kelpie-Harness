@@ -99,10 +99,10 @@ internal static class Integration
             var visionEvents = await model.StreamAsync([picture], token).ToListAsync(token);
             check(visionEvents.OfType<Delta>().Single().Text == "ok", $"{model.GetType().Name} preserves inline image input");
         }
-        var snap = new Snap(http, "fixture");
+        var snap = new Snap(http, "fixture", model: "fixture");
         check(await snap.Suggest(Decision.Goal, "test", ["pending", "complete"], token) == "complete",
             "Snap maps typed choice responses to allowed options");
-        var jev = new Jev(http, "jev-fixture");
+        var jev = new Jev(http, "jev-fixture", model: "jev-fixture");
         check(await jev.Suggest(Decision.Model, "test", ["a", "b"], token) == "b",
             "Jev uses its own endpoint, model and bearer credential");
         var votes = await jev.SelectAsync("diagnose", [new(2, "read", "report", true, 1800, "L25: cause")], token);
@@ -413,10 +413,10 @@ internal static class Integration
                 "/api/chat" when json.RootElement.GetProperty("messages")[0].GetProperty("images")[0]
                     .GetString() == "iVBORw==" => """{"message":{"content":"ok"},"done":true}""",
                 "/v1/systemone" when request.RequestUri.Host == "api.typesafe.ai" && body.Contains("call_0") &&
-                    body.Contains("result_0") && body.Contains("L25: cause") && body.Contains("jev-latest") =>
+                    body.Contains("result_0") && body.Contains("L25: cause") && body.Contains("jev-fixture") =>
                     """{"answers":{"call_0":{"noul":0.03},"result_0":{"noul":0.99}}}""",
                 "/v1/systemone" when request.RequestUri.Host == "api.typesafe.ai" &&
-                    request.Headers.Authorization?.Parameter == "jev-fixture" && body.Contains("jev-latest") =>
+                    request.Headers.Authorization?.Parameter == "jev-fixture" && body.Contains("jev-fixture") =>
                     """{"answers":{"selection":{"type":"choice","choice":"option_1","confidence":0.97}}}""",
                 "/v1/systemone" when body.Contains("call_2") && body.Contains("find evidence") &&
                     body.Contains("retain this evidence") && body.Contains("obsolete") && !body.Contains("call_3") =>

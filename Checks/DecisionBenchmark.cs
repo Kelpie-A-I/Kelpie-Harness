@@ -34,7 +34,8 @@ internal static class DecisionBenchmark
 
     public static async Task<int> Run(bool suite = false)
     {
-        if (SubQ.SavantKey is not string key || SubQ.SnapKey is not string decisionKey) return 2;
+        if (SubQ.SavantKey is not string key || SubQ.SnapKey is not string decisionKey ||
+            SubQ.ChatModel == null || SubQ.DecisionModel == null) return 2;
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(suite ? 10 : 4));
         var token = deadline.Token;
         var limit = new Live.Limited(suite ? 84 : 28);

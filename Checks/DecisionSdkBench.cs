@@ -9,7 +9,7 @@ internal static class DecisionSdkBench
     // Up to 13 requests per round, 65 total. No host files or external tool bindings.
     public static async Task<int> Run()
     {
-        if (SubQ.SnapKey is not string key) return 2;
+        if (SubQ.SnapKey is not string key || SubQ.DecisionModel == null) return 2;
         if (!ExecutionRunner.CanIsolateCodeMode())
         {
             Console.Error.WriteLine("Code Mode isolation unavailable on this host.");

@@ -48,7 +48,7 @@ internal sealed class Subscriptions : HttpMessageHandler
             await session.RunAsync("test", new("custom")).ToArrayAsync();
             check(handler.paths[^2] == "https://opencode.ai/inference/go/openai/v1/chat/completions" &&
                 handler.paths[^1] == "https://fixture.invalid/v1/chat/completions", "Go and custom chat use their configured routes");
-            foreach (var advisor in new SystemOne[] { new CommandCodeDecision(client, "synthetic"), new OpenCodeDecision(client, "synthetic") })
+            foreach (var advisor in new SystemOne[] { new CommandCodeDecision(client, "synthetic", model: "fixture"), new OpenCodeDecision(client, "synthetic", model: "fixture") })
                 check(await advisor.ChooseAsync(new(Decision.Goal, "fixture", ["pending","complete"]), default) == "complete",
                     "Subscription decision provider accepts a validated choice");
             foreach (var endpoint in new[] { "http://fixture.invalid/chat", "https://user:pass@fixture.invalid/chat", "http://localhost:8833/chat" })

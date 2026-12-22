@@ -7,9 +7,10 @@ internal static class RoutingLive
 {
     public static async Task<int> Run()
     {
-        if (SubQ.SavantKey is not string savant || SubQ.SnapKey is not string snap)
+        if (SubQ.SavantKey is not string savant || SubQ.SnapKey is not string snap ||
+            SubQ.ChatModel == null || SubQ.DecisionModel == null)
         {
-            Console.Error.WriteLine("Set SUBQ_API_KEY or both provider-specific secrets to run live routing checks.");
+            Console.Error.WriteLine("Set SUBQ_API_KEY (or provider-specific secrets) and SUBQ_CHAT_MODEL / SUBQ_DECISION_MODEL to run live routing checks.");
             return 2;
         }
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(4));

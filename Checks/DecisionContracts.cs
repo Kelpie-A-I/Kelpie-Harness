@@ -60,8 +60,8 @@ internal sealed class DecisionContracts : HttpMessageHandler
         using var http = new HttpClient(new DecisionContracts());
         DecisionQuestion[] questions = [new("first", "pick", ["x","y"]), new("second","valid?"),
             new("third","out of range", ["a","b"]), new("fourth","invalid?")];
-        foreach (var provider in new SystemOne[] { new Snap(http,"fixture"), new Jev(http,"fixture"),
-            new CommandCodeDecision(http,"fixture"), new OpenCodeDecision(http,"fixture") })
+        foreach (var provider in new SystemOne[] { new Snap(http,"fixture", model: "fixture"), new Jev(http,"fixture", model: "fixture"),
+            new CommandCodeDecision(http,"fixture", model: "fixture"), new OpenCodeDecision(http,"fixture", model: "fixture") })
         {
             var engine = new DecisionEngine(provider, new(), new(), _ => Task.CompletedTask);
             var replies = await engine.DecideAsync("test", questions, default);
@@ -81,13 +81,13 @@ internal sealed class DecisionContracts : HttpMessageHandler
         })
         {
             using var legacyHttp = new HttpClient(new ReplyFixture(body));
-            var legacy = new Snap(legacyHttp, "fixture");
+            var legacy = new Snap(legacyHttp, "fixture", model: "fixture");
             var answer = await legacy.ChooseAsync(new(Decision.Approval, "synthetic consent fixture", ["ask", "approve"]), default);
             check(answer == expected, "Single-choice decisions reject untrusted confidence and unknown options");
         }
 
         using var incompleteHttp = new HttpClient(new ReplyFixture("""{"usage":{"input_tokens":12,"output_tokens":0}}"""));
-        var incomplete = new DecisionEngine(new Snap(incompleteHttp, "fixture"), new(), new(), _ => Task.CompletedTask);
+        var incomplete = new DecisionEngine(new Snap(incompleteHttp, "fixture", model: "fixture"), new(), new(), _ => Task.CompletedTask);
         var missing = await incomplete.DecideAsync("test", questions, default);
         check(missing.All(a => a.Index == null) && incomplete.Usage is { Requests: 1, Tokens: 12, UnknownUsage: 0 },
             "Missing answers are inconclusive without losing measured usage");
@@ -140,15 +140,27 @@ internal sealed class DecisionContracts : HttpMessageHandler
         string? selectPayload = null;
         using (var selectHttp = new HttpClient(new CaptureHandler(body => selectPayload = body)))
         {
-            var snap = new Snap(selectHttp, "fixture");
+            var snap = new Snap(selectHttp, "fixture", model: "fixture");
             await snap.SelectAsync("objective", [new(1, "read", "note", true, 2000, "preview")], default);
         }
         check(selectPayload?.Contains("beyond the shown preview", StringComparison.Ordinal) == true,
             "Context retention prompt distinguishes full output from preview");
+        check(ProviderCatalog.DecisionEndpoint("openrouter", null, true).AbsoluteUri == "https://openrouter.ai/api/v1/decisions",
+            "OpenRouter decision provider uses the /api/v1/decisions endpoint");
+        using (var orHttp = new HttpClient(new ReplyFixture("""
+            {"answers":{"q_0":{"noul":0.95}},"usage":{"prompt_tokens":42,"completion_tokens":0,"cost":0.00012}}
+            """)))
+        {
+            var orEngine = new DecisionEngine(new SystemOneClient(orHttp, "fixture", "vendor/model",
+                ProviderCatalog.DecisionEndpoint("openrouter", null, true).AbsoluteUri), new(), new(), _ => Task.CompletedTask);
+            var orAnswers = await orEngine.DecideAsync("test", [new("a", "ok?")], default);
+            check(orAnswers is [{ Index: 1 }] && orEngine.Usage is { Requests: 1, Tokens: 42, UnknownUsage: 0, CostUsd: 0.00012m },
+                "SystemOne reads OpenRouter-style prompt_tokens, completion_tokens and cost usage fields");
+        }
         var cancel = new CancellationToken(true);
         try
         {
-            await new DecisionEngine(new Snap(http, "fixture"), new(), new(), _ => Task.CompletedTask)
+            await new DecisionEngine(new Snap(http, "fixture", model: "fixture"), new(), new(), _ => Task.CompletedTask)
                 .DecideAsync("test", questions, cancel);
             check(false, "Cancelled decision executed");
         }

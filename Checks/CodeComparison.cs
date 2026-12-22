@@ -7,7 +7,8 @@ internal static class CodeComparison
 {
     public static async Task<int> Run()
     {
-        if (SubQ.SavantKey is not string savant || SubQ.SnapKey is not string snap) return 2;
+        if (SubQ.SavantKey is not string savant || SubQ.SnapKey is not string snap ||
+            SubQ.ChatModel == null || SubQ.DecisionModel == null) return 2;
         if (!ExecutionRunner.CanIsolateCodeMode())
         {
             Console.Error.WriteLine("Code Mode isolation unavailable on this host.");

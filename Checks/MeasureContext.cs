@@ -108,8 +108,9 @@ internal static class MeasureContext
 
     public static async Task Run(bool recall, bool summary)
     {
-        if (SubQ.SavantKey is not string key || SubQ.SnapKey is not string snapKey)
-            throw new InvalidOperationException("SubQ credentials required.");
+        if (SubQ.SavantKey is not string key || SubQ.SnapKey is not string snapKey ||
+            SubQ.ChatModel == null || SubQ.DecisionModel == null)
+            throw new InvalidOperationException("SubQ credentials and SUBQ_CHAT_MODEL / SUBQ_DECISION_MODEL required.");
         using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(4));
         var token = stop.Token;
         using var capabilitiesOnly = new HttpClient();

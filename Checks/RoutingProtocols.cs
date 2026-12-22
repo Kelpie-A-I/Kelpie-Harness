@@ -94,11 +94,12 @@ internal static class RoutingProtocols
             data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"note\"}"}}]},"finish_reason":"stop"}]}
             data: [DONE]
             """;
-        foreach (var (choice, remote, valid) in new (string?, bool, bool)[]
-            { ("read", true, true), (null, true, false), ("write", true, false), ("read", false, false) })
+        foreach (var (choice, remote, modelName, valid) in new (string?, bool, string, bool)[]
+            { ("read", true, "fixture-chat-v1", true), ("read", true, "arbitrary-future-model", true),
+              (null, true, "fixture-chat-v1", false), ("write", true, "fixture-chat-v1", false), ("read", false, "fixture-chat-v1", false) })
         {
             using var http = new HttpClient(new Wire(savant));
-            var chat = new Chat(http, remote ? SubQ.ChatEndpoint : endpoint, SubQ.Savant);
+            var chat = new Chat(http, remote ? SubQ.ChatEndpoint : endpoint, modelName, acceptForcedStop: remote);
             Message[] history = [new Instructions("fixture", Tools: new Dictionary<string, string>
                 { ["read"] = "Read.", ["write"] = "Write." }) { ToolChoice = choice }, new User("fixture")];
             bool parsed = false;
@@ -108,7 +109,7 @@ internal static class RoutingProtocols
                 parsed = frames is [Request { Call: { Id: "id1", Name: "read", Resource: "note" } }];
             }
             catch (InvalidDataException) when (!valid) { }
-            check(parsed == valid, $"Savant stop requires its exact forced call ({choice}, official endpoint={remote})");
+            check(parsed == valid, $"Forced stop requires explicit capability and exact call ({choice}, {modelName}, acceptForcedStop={remote})");
         }
 
         var fallbackWire = new Wire(chatSse, rejectFirst: true);

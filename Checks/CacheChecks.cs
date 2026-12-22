@@ -27,7 +27,7 @@ internal sealed class CacheChecks : HttpMessageHandler, IDecisionModel
     {
         var handler = new CacheChecks();
         using var http = new HttpClient(handler);
-        var provider = SubQ.Profile(http, "fixture").Provider;
+        var provider = SubQ.Profile(http, "fixture", model: "fixture").Provider;
         List<Usage> usage = [];
         Session Fresh(params string[] grants)
         {
