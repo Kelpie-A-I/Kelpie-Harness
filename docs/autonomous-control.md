@@ -167,6 +167,8 @@ to plan or execute work.
 
 ## Checks
 
+For a real Linux window, follow the [local review guide](autonomous-local-test.md).
+
 Build with `dotnet build -m:1 -c Release -warnaserror`. The autonomous-control
 simulation matrix runs within the portable checks used by CI, or independently:
 

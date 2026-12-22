@@ -264,11 +264,40 @@ internal static class AutonomousControlChecks
             return await running.WaitAsync(Deadline);
         }
 
+        var missingVerb = await workspace.ExecuteAsync(new("missing-verb", "control_act",
+            JsonSerializer.Serialize(new { view = id, elementId = "submit" })), default);
+        var extraField = await workspace.ExecuteAsync(new("extra-field", "control_act",
+            JsonSerializer.Serialize(new { view = id, elementId = "submit", verb = "activate", approve = true })), default);
+        check(!missingVerb.Success && !extraField.Success && conversation.PendingInteractions.Count == 0 && driver.Actions.Length == 0,
+            "Malformed tool actions are refused before asking for approval");
+
+        bool strict = true;
+        foreach (var invalid in new[] { payload.Replace("\"activate\"", "\"0\""),
+            payload.Replace("\"activate\"", "0"), payload.Replace("\"verb\":\"activate\"", "\"other\":\"activate\""),
+            payload.Replace("\"verb\":\"activate\"", "\"verb\":\"activate\",\"verb\":\"focus\"") })
+        {
+            using var document = JsonDocument.Parse(invalid);
+            try
+            {
+                await grants["control/act"].ExecuteWithArguments!(document.RootElement, default);
+                strict = false;
+            }
+            catch (Exception failure) when (failure is JsonException or IOException) { }
+        }
+        check(strict && driver.Actions.Length == 0, "The grant independently requires an unambiguous named verb");
+
         var denied = await ReplyToAction("denied", "approve later");
         var accepted = await ReplyToAction("approved", "approve");
         check(!denied.Success && accepted.Success &&
             driver.Actions is [{ ElementId: "submit", Verb: ControlVerb.Activate, Revision: "r1" }],
             "Only exact approval reaches the bound accessibility adapter, without a decision model");
+
+        lease.Signal(ControlSignal.Pause);
+        var paused = await workspace.ExecuteAsync(new("paused", "control_observe", "{}"), default);
+        lease.Signal(ControlSignal.Resume);
+        var resumed = await workspace.ExecuteAsync(new("resume", "control_observe", "{}"), default);
+        check(!paused.Success && resumed.Success && driver.Actions.Length == 1,
+            "Paused desktop tools return a recoverable resource failure instead of aborting the model turn");
 
         var subagent = workspace.ForSubagent();
         var branch = conversation.Fork().Permissions;

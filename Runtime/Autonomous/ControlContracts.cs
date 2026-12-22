@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Kelpie.Runtime.Autonomous;
 
 public enum ControlVerb { Activate, Fill, Focus }
@@ -29,6 +31,19 @@ public sealed record ControlTargetInfo(string Id, string Owner, ControlTargetKin
     ControlVerb[] Actions, bool CanCapture, bool CanUseVoice = false);
 public sealed record ControlView(Guid Id, string? Title, ControlElement[] Elements);
 public sealed record ControlRequest(Guid View, string ElementId, ControlVerb Verb, string? Text = null);
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record ControlCommandInput([property: JsonRequired] Guid View, [property: JsonRequired] string ElementId,
+    [property: JsonRequired] string Verb, string? Text = null)
+{
+    public ControlRequest ToCommand()
+    {
+        if (ElementId == null || !Enum.TryParse<ControlVerb>(Verb, true, out var verb) ||
+            !string.Equals(Verb, Enum.GetName(verb), StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("An explicit action name and element are required.");
+        return new(View, ElementId, verb, Text);
+    }
+}
 public sealed record ControlReview(Guid Id, ControlRequest Command, string ElementName);
 public sealed record ControlStatus(Guid Id, ControlTargetInfo Target, ControlPhase Phase,
     bool SkyAttached, bool AllowsActions, bool AllowsScreenshot, DateTimeOffset ExpiresAt);

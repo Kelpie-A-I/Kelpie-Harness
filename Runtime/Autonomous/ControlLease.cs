@@ -349,6 +349,7 @@ public sealed class ControlLease
         Epoch epoch;
         lock (sync)
         {
+            token.ThrowIfCancellationRequested();
             Active();
             if (pending is not { } review || review.Id != id)
                 throw new ControlUnavailableException("The proposed action is absent or no longer current.");
@@ -373,6 +374,7 @@ public sealed class ControlLease
             DesktopCursorSession? presentation;
             lock (sync)
             {
+                ct.ThrowIfCancellationRequested();
                 Verify(epoch);
                 if (pending != null) throw new ControlUnavailableException("Resolve the pending control action first.");
                 var approved = Validate(request);

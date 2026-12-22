@@ -252,12 +252,19 @@ class Client:
                 assert event["turn"] == begin["turn"]
                 audio.append(base64.b64decode(event["pcm"], validate=True))
             elif event["type"] == "speech_end":
-                assert event["turn"] == begin["turn"]
+                assert event["turn"] == begin["turn"] and ("receipt" in event) == confirm
+                if confirm:
+                    assert isinstance(event["receipt"], str) and len(event["receipt"]) == 36
+                    begin["receipt"] = event["receipt"]
                 break
             else:
                 raise AssertionError(event)
         assert b"".join(audio) == PCM * 3
         return begin
+
+    def played(self, speech, turn=None, receipt=None):
+        self.send({"type": "played", "turn": speech["turn"] if turn is None else turn,
+                   "receipt": speech["receipt"] if receipt is None else receipt})
 
     def close(self):
         self.io.close()
@@ -309,14 +316,14 @@ def exercise(host, directory):
 
         client.microphone(peer, SEQ)
         first = client.listen(True)
-        client.send({"type": "played", "turn": first["turn"]})
+        client.played(first)
         client.microphone(peer, answer(first))
         assert client.until("delivered")["count"] == 1
         second = client.listen(True)
         assert "Check status" in second["text"]
         assert audit.read_text().splitlines() == ["saved synthetic draft"]
         assert len(peer.plans) == 2 and peer.plans[0] == [] and peer.plans[1][0]["Name"] == "Save draft"
-        client.send({"type": "played", "turn": second["turn"]})
+        client.played(second)
         client.microphone(peer, answer(second))
         assert client.until("delivered")["count"] == 2
         assert "Enviei" in client.listen(False)["text"]

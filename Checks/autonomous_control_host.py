@@ -256,12 +256,14 @@ def desktop_fixture(directory):
     cursor_audit = directory / "desktop-cursors"
     twins = directory / "desktop-twins"
     sequence = directory / "desktop-sequence"
+    delay_inventory = directory / "desktop-delay-inventory"
     cli.write_text(f"#!{Path(sys.executable).resolve()}\n" + f"audit = {str(audit)!r}\n" +
-                   f"cursor_audit = {str(cursor_audit)!r}\ntwins = {str(twins)!r}\nsequence = {str(sequence)!r}\n" + """
+                   f"cursor_audit = {str(cursor_audit)!r}\ntwins = {str(twins)!r}\nsequence = {str(sequence)!r}\ndelay_inventory = {str(delay_inventory)!r}\n" + """
 import json
 import os
 from pathlib import Path
 import sys
+from time import sleep
 
 def cursor_event(event):
     with open(cursor_audit, "a") as out:
@@ -317,6 +319,8 @@ if command == "cursor-overlay":
     cursor_event("profile-sky" if args[1] == "--label=Kelpie Sky" else "profile")
     data = {"session_id": cursor_id, "agent_id": agent}
 elif command == "list-windows":
+    if Path(delay_inventory).exists():
+        sleep(9)
     assert args == ["--app=Synthetic Notes", "--timeout-ms=1500"]
     data = [{"id": "window-21", "app_name": "Synthetic Notes", "pid": 47,
              "process_instance": "generation-a", "accessible": True}]

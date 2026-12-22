@@ -59,9 +59,12 @@ Provider processing/retention is governed by the chosen provider and account.
   order. Audio is base64 PCM in the same format as mic frames. Never play
   stale frames after `interrupt`, session closure or losing the audio route.
   Use acoustic echo cancellation; don't feed speaker playback into the mic.
-- After the entire confirmation readback has played, send
-  `{"type":"played","turn":<speech-turn>}`. Don't acknowledge an interrupted
-  readback. The user can then say **confirmar** plus the one-time four-digit
+- After the entire confirmation readback has played, copy the receipt from
+  its matching `speech_end` and send
+  `{"type":"played","turn":<speech-turn>,"receipt":"<received-receipt>"}`.
+  The receipt is unique to that readback; it is not an approval and does not
+  verify the user's identity. Don't acknowledge an interrupted readback.
+  The user can then say **confirmar** plus the one-time four-digit
   code spoken in that readback. The turn must begin after playback; a partial,
   premature, expired, mismatched or replayed confirmation cannot act. Saying
   “cancelar” declines the exact pending proposal. Do not send approvals based
@@ -93,6 +96,7 @@ GNOME renderer; semantic actions remain available where AT-SPI permits them.
 
 ## Verification
 
+For a real desktop window using Sky text, see the [local review guide](autonomous-local-test.md).
 On Unix, run the authenticated audio fixture after building the Host:
 
 ```sh

@@ -20,11 +20,11 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
     private Turn? active, talking;
     private Ticket? ticket;
 
-    private sealed record Outgoing(int Turn, object Body, bool Persistent = false, bool Audio = false, bool SpeechEnd = false);
+    private sealed record Outgoing(int Turn, object Body, bool Persistent = false, bool Audio = false, Guid? PlaybackReceipt = null);
 
     private sealed record Goal(string Text, ControlGoalStep[] Steps);
     private sealed record Ticket(ControlReview Review, string Code, Goal After, bool More, int Speech,
-        DateTimeOffset Expires, bool AudioEnqueued = false, bool Played = false);
+        DateTimeOffset Expires, Guid Receipt, bool AudioEnqueued = false, bool Played = false);
     private sealed class Turn(int id, CancellationToken sessionToken, Guid? eligible)
     {
         internal readonly int Id = id;
@@ -74,7 +74,7 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
                     throw new InvalidDataException("Unexpected, oversized, or backlogged voice input.");
                 continue;
             }
-            using var doc = JsonDocument.Parse(packet.Bytes, new() { MaxDepth = 4 });
+            using var doc = JsonDocument.Parse(packet.Bytes, new() { MaxDepth = 4, AllowDuplicateProperties = false });
             if (doc.RootElement.ValueKind != JsonValueKind.Object)
                 throw new InvalidDataException("Voice control messages must be JSON objects.");
             var fields = doc.RootElement.EnumerateObject().ToArray();
@@ -94,11 +94,14 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
                     turn.Audio.Writer.TryComplete();
                 }
             }
-            else if (type == "played" && fields.Length == 2 &&
-                doc.RootElement.TryGetProperty("turn", out var played) && played.ValueKind == JsonValueKind.Number && played.TryGetInt32(out int id))
+            else if (type == "played" && fields.Length == 3 &&
+                doc.RootElement.TryGetProperty("turn", out var played) && played.ValueKind == JsonValueKind.Number && played.TryGetInt32(out int id) &&
+                doc.RootElement.TryGetProperty("receipt", out var receipt) && receipt.ValueKind == JsonValueKind.String &&
+                receipt.TryGetGuid(out var receiptId))
             {
                 lock (sync)
-                    if (ticket is { AudioEnqueued: true } current && current.Speech == id && Current(current.Speech))
+                    if (ticket is { AudioEnqueued: true } current && current.Speech == id && Current(current.Speech) &&
+                        current.Receipt == receiptId)
                         ticket = current with { Played = true };
             }
             else if (type == "stop" && fields.Length == 1)
@@ -121,13 +124,10 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
             previous = active;
             Guid? eligible = ticket is { Played: true } review && review.Expires > DateTimeOffset.UtcNow ? review.Review.Id : null;
             if (ticket is { Played: false }) ClearTicket();
+            if (previous != null) work.Add(CancelRetiredAsync(previous));
             talking = active = next = new(id, session.Token, eligible);
         }
-        if (previous != null)
-        {
-            work.Add(CancelRetiredAsync(previous));
-            Publish(new(id, new { type = "interrupt", turn = previous.Id }, true));
-        }
+        if (previous != null) Publish(new(id, new { type = "interrupt", turn = previous.Id }, true));
         turns.Add(next);
         work.Add(HandleAsync(next));
     }
@@ -212,7 +212,7 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception e) when (e is IOException or InvalidOperationException or OperationCanceledException or
-            HttpRequestException or WebSocketException or JsonException or ArgumentException or InvalidDataException)
+            HttpRequestException or WebSocketException or JsonException or ArgumentException or InvalidDataException or TimeoutException)
         {
             lock (sync)
                 if (Current(turn.Id)) ClearTicket();
@@ -252,6 +252,7 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
 
         var review = resolved.Proposal;
         string code;
+        var receipt = Guid.NewGuid();
         lock (sync)
         {
             if (!Current(turn.Id) || token.IsCancellationRequested)
@@ -265,7 +266,7 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
             code = value.ToString(System.Globalization.CultureInfo.InvariantCulture);
             var step = new ControlGoalStep(review.ElementName, review.Command.Verb, review.Command.Text);
             ticket = new(review, code, goal with { Steps = [.. goal.Steps, step] }, resolved.Answer.More, turn.Id,
-                DateTimeOffset.UtcNow.AddSeconds(45));
+                DateTimeOffset.UtcNow.AddSeconds(45), receipt);
         }
         var verbName = review.Command.Verb switch
         {
@@ -278,14 +279,14 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
         string valueSpoken = review.Command.Text is { } valueText ? $" com o texto: {valueText}." : ".";
         var digits = string.Join(' ', code.Select(c => Digits[c - '0']));
         await SpeakAsync(turn, $"Ação: {verbName} o controle {target}{valueSpoken} " +
-            $"Depois de ouvir, diga a palavra confirmar seguida deste código: {digits}. Ou diga cancelar.", token, review.Id);
+            $"Depois de ouvir, diga a palavra confirmar seguida deste código: {digits}. Ou diga cancelar.", token, receipt);
     }
 
-    private async Task SpeakAsync(Turn turn, string text, CancellationToken cancellation = default, Guid? proposal = null)
+    private async Task SpeakAsync(Turn turn, string text, CancellationToken cancellation = default, Guid? receipt = null)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(turn.Lifetime.Token, cancellation);
         var token = linked.Token;
-        Publish(new(turn.Id, new { type = "speech_start", turn = turn.Id, text, needsConfirmation = proposal != null }, Audio: true));
+        Publish(new(turn.Id, new { type = "speech_start", turn = turn.Id, text, needsConfirmation = receipt != null }, Audio: true));
         try
         {
             await foreach (var pcm in voice.SpeakAsync(text, token).WithCancellation(token))
@@ -294,8 +295,9 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
                 await output.Writer.WriteAsync(new(turn.Id, new { type = "audio", turn = turn.Id, pcm = Convert.ToBase64String(pcm) },
                     Audio: true), token);
             }
-            await output.Writer.WriteAsync(new(turn.Id, new { type = "speech_end", turn = turn.Id },
-                Audio: true, SpeechEnd: proposal != null), token);
+            object end = receipt.HasValue ? new { type = "speech_end", turn = turn.Id, receipt = receipt.Value }
+                : new { type = "speech_end", turn = turn.Id };
+            await output.Writer.WriteAsync(new(turn.Id, end, Audio: true, PlaybackReceipt: receipt), token);
         }
         catch
         {
@@ -340,7 +342,8 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
             lock (sync)
             {
                 if (!message.Persistent && (!Current(message.Turn) || message.Audio && active?.Muted == true)) continue;
-                if (message.SpeechEnd && ticket is { } current && current.Speech == message.Turn)
+                if (message.PlaybackReceipt is Guid receipt && ticket is { } current && current.Speech == message.Turn &&
+                    current.Receipt == receipt)
                     ticket = current with { AudioEnqueued = true };
             }
             byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(message.Body, SkyVoiceApi.Wire);

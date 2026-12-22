@@ -39,6 +39,7 @@ class Matrix:
         self.voice_reviews()
         self.voice_provider()
         self.voice_state()
+        self.native_deadlines()
         print(f"AUTONOMOUS HOST SIMULATION: {len(self.passed)} distinct E2E cases ({self.breakdown()}).")
 
     def breakdown(self):
@@ -242,7 +243,9 @@ class Matrix:
                 ("unknown-control-message", [{"type": "restart"}]),
                 ("extra-begin-field", [{"type": "begin", "turn": 1}]),
                 ("malformed-type", [{"type": 1}]),
-                ("bad-playback-id", [{"type": "played", "turn": "1"}]),
+                ("bad-playback-id", [{"type": "played", "turn": "1", "receipt": str(uuid4())}]),
+                ("missing-playback-receipt", [{"type": "played", "turn": 1}]),
+                ("invalid-playback-receipt", [{"type": "played", "turn": 1, "receipt": "unknown"}]),
                 ("too-large-control", [{"type": "none", "value": "x" * 8300}]),
             ]:
                 with self.case(f"voice-frame/{name}"), self.voice(endpoint) as client:
@@ -265,7 +268,7 @@ class Matrix:
         peer = self.host.peer
         with self.voice_lease() as (_, endpoint):
             for name in [
-                "no-playback-ack", "wrong-playback-ack", "wrong-code", "generic-yes",
+                "no-playback-ack", "wrong-playback-ack", "wrong-playback-receipt", "wrong-code", "generic-yes",
                 "cancel-exact", "wrong-language-word", "extra-word-after-code", "incomplete-code",
                 "confirm-pt-numeric", "confirm-en-numeric", "confirm-pt-digits-spoken",
                 "confirm-pt-digits-separated", "normalized-confirmation", "replay-after-success",
@@ -277,7 +280,8 @@ class Matrix:
                     correct = answer(readback)
                     code = correct.split()[1]
                     if name != "no-playback-ack":
-                        client.send({"type": "played", "turn": readback["turn"] + (name == "wrong-playback-ack")})
+                        client.played(readback, turn=readback["turn"] + (name == "wrong-playback-ack"),
+                                      receipt=str(uuid4()) if name == "wrong-playback-receipt" else None)
                     reply = {
                         "wrong-code": "confirmar " + str((int(code[0]) + 1) % 10) + code[1:],
                         "generic-yes": "sim", "cancel-exact": "cancelar",
@@ -344,7 +348,7 @@ class Matrix:
                         client.microphone(peer, "clica em Save draft")
                         confirmation = client.listen(True)
                         assert self.audit_count() == counters[2], "A model recommendation dispatched without consent."
-                        client.send({"type": "played", "turn": confirmation["turn"]})
+                        client.played(confirmation)
                         client.microphone(peer, answer(confirmation))
                         assert client.until("delivered")["count"] == 1
                         client.listen(False)
@@ -359,12 +363,29 @@ class Matrix:
 
     def voice_state(self):
         host, peer = self.host, self.host.peer
+        for verb, phase in [("pausa", "Paused"), ("assumir", "Manual")]:
+            with self.case(f"voice-state/resume-after-{phase.lower()}"), self.voice_lease() as (path, endpoint), self.voice(endpoint) as client:
+                before = self.audit_count()
+                client.microphone(peer, "clica em Save draft")
+                prior = client.listen(True)
+                client.played(prior)
+                client.microphone(peer, verb)
+                assert client.until("control")["signal"] in ("Pause", "Takeover")
+                assert host.call("GET", path)["phase"] == phase
+                client.microphone(peer, "retomar")
+                assert client.until("control")["signal"] == "Resume" and host.call("GET", path)["phase"] == "Active"
+                client.microphone(peer, "clica em Save draft")
+                fresh = client.listen(True)
+                client.played(fresh, receipt=prior["receipt"])
+                client.microphone(peer, answer(fresh))
+                assert "Não confirmei" in client.listen(False)["text"]
+                assert self.audit_count() == before
         for mode, expected in [("pause", "Paused"), ("assumir", "Manual"), ("para", "Stopped"), ("detach", "Active"), ("local-stop", "Stopped")]:
             with self.case(f"voice-state/{mode}"), self.voice_lease() as (path, endpoint), self.voice(endpoint) as client:
                 before = self.audit_count()
                 client.microphone(peer, "clica em Save draft")
                 pending = client.listen(True)
-                client.send({"type": "played", "turn": pending["turn"]})
+                client.played(pending)
                 if mode == "detach":
                     host.call("POST", path + "/sky", obj={"attached": False})
                 elif mode == "local-stop":
@@ -391,12 +412,12 @@ class Matrix:
                 with self.voice(endpoint) as client:
                     client.microphone(peer, "clica em Save draft")
                     pending = client.listen(True)
-                    client.send({"type": "played", "turn": pending["turn"]})
+                    client.played(pending)
                     if mode == "new-goal-before-confirmation":
                         client.microphone(peer, "clica em Check status")
                         replacement = client.listen(True)
                         assert "Check status" in replacement["text"] and answer(replacement) != answer(pending)
-                        client.send({"type": "played", "turn": replacement["turn"]})
+                        client.played(replacement)
                         client.microphone(peer, answer(pending))
                         assert "Não confirmei" in client.listen(False)["text"]
                 if mode == "disconnect-before-confirmation":
@@ -408,13 +429,35 @@ class Matrix:
             before = self.audit_count()
             client.microphone(peer, SEQ)
             first = client.listen(True)
-            client.send({"type": "played", "turn": first["turn"]})
+            client.played(first)
             client.microphone(peer, answer(first))
             assert client.until("delivered")["count"] == 1
             assert "Check status" in client.listen(True)["text"]
             client.microphone(peer, "cancelar")
             assert "cancelada" in client.listen(False)["text"]
             assert self.audit_count() == before + 1
+
+
+    def native_deadlines(self):
+        flag = self.host.directory / "desktop-delay-inventory"
+        with self.case("http/desktop-timeout-refused"), self.voice_lease(sky=False) as (path, _):
+            count = self.audit_count()
+            flag.touch()
+            try:
+                self.host.observe(path, 422)
+            finally:
+                flag.unlink()
+            assert self.host.observe(path)["elements"] and self.audit_count() == count
+        with self.case("voice-state/desktop-timeout-recoverable"), self.voice_lease() as (_, endpoint), self.voice(endpoint) as client:
+            count = self.audit_count()
+            flag.touch()
+            try:
+                client.microphone(self.host.peer, "clica em Save draft")
+                assert "Verifique a interface" in client.until("unavailable")["message"]
+            finally:
+                flag.unlink()
+            client.microphone(self.host.peer, "clica em Save draft")
+            assert client.listen(True)["receipt"] and self.audit_count() == count
 
 
 def main():

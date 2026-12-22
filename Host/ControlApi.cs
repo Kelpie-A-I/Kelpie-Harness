@@ -8,19 +8,6 @@ internal static class ControlApi
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     public sealed record Confirmation([property: JsonRequired] Guid Id, [property: JsonRequired] bool Approved);
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    public sealed record ProposalRequest([property: JsonRequired] Guid View, [property: JsonRequired] string ElementId,
-        [property: JsonRequired] string Verb, string? Text)
-    {
-        internal ControlRequest ToCommand()
-        {
-            if (ElementId == null || !Enum.TryParse<ControlVerb>(Verb, true, out var verb) ||
-                !string.Equals(Verb, Enum.GetName(verb), StringComparison.OrdinalIgnoreCase))
-                throw new ArgumentException("An explicit action name and element are required.");
-            return new(View, ElementId, verb, Text);
-        }
-    }
-
-    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     public sealed record SignalRequest([property: JsonRequired] ControlSignal Signal);
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     public sealed record SkyRequest([property: JsonRequired] bool Attached, bool Consent = false);
@@ -61,7 +48,7 @@ internal static class ControlApi
             }));
         api.MapPost("/{id:guid}/observe", (Guid id, ControlRegistry registry, CancellationToken token) =>
             With(registry, id, async lease => Results.Ok(await lease.ObserveAsync(token))));
-        api.MapPost("/{id:guid}/propose", (Guid id, ProposalRequest request, ControlRegistry registry) =>
+        api.MapPost("/{id:guid}/propose", (Guid id, ControlCommandInput request, ControlRegistry registry) =>
             With(registry, id, lease => Task.FromResult(Results.Ok(lease.Propose(request.ToCommand())))));
         api.MapPost("/{id:guid}/confirm", (Guid id, Confirmation request, ControlRegistry registry, CancellationToken token) =>
             With(registry, id, async lease => Results.Ok(new { executed = await lease.ConfirmAsync(request.Id, request.Approved, token) })));
@@ -164,7 +151,7 @@ internal static class ControlApi
         catch (ArgumentException) { return Results.BadRequest("Invalid control request."); }
         catch (ControlUnavailableException e) { return Results.Conflict(e.Message); }
         catch (OperationCanceledException) { return Results.Conflict("Control operation cancelled."); }
-        catch (Exception e) when (e is IOException or InvalidDataException or InvalidOperationException or HttpRequestException or
+        catch (Exception e) when (e is IOException or InvalidDataException or InvalidOperationException or HttpRequestException or TimeoutException or
             System.Net.WebSockets.WebSocketException or System.ComponentModel.Win32Exception or JsonException)
         { return Results.UnprocessableEntity("The attached control adapter did not complete the operation."); }
     }
