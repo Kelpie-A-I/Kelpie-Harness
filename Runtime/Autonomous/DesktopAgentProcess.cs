@@ -8,6 +8,7 @@ namespace Kelpie.Runtime.Autonomous;
 internal interface IDesktopAgentTransport : IAsyncDisposable
 {
     bool SupportsCursor => false;
+    bool RequiresWaylandRenderer => false;
     Task<ReadOnlyMemory<byte>> RunAsync(string[] arguments, string? input, CancellationToken token);
     Task<ReadOnlyMemory<byte>> ReadRefMapAsync(string session, string revision, CancellationToken token);
 }
@@ -35,10 +36,12 @@ internal sealed class DesktopAgentProcess : IDesktopAgentTransport
         environment.Add("AGENT_DESKTOP_HOME", stateDirectory);
     }
 
+    public bool RequiresWaylandRenderer => OperatingSystem.IsLinux() &&
+        (environment.ContainsKey("WAYLAND_DISPLAY") ||
+        string.Equals(environment.GetValueOrDefault("XDG_SESSION_TYPE"), "wayland", StringComparison.OrdinalIgnoreCase));
+
     public bool SupportsCursor => OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ||
-        OperatingSystem.IsLinux() && environment.ContainsKey("DISPLAY") &&
-        !environment.ContainsKey("WAYLAND_DISPLAY") &&
-        !string.Equals(environment.GetValueOrDefault("XDG_SESSION_TYPE"), "wayland", StringComparison.OrdinalIgnoreCase);
+        OperatingSystem.IsLinux() && (RequiresWaylandRenderer || environment.ContainsKey("DISPLAY"));
 
     public async Task<ReadOnlyMemory<byte>> RunAsync(string[] arguments, string? input, CancellationToken token)
     {

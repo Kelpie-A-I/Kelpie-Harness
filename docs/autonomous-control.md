@@ -72,8 +72,12 @@ the generation-pinned capture entry point. No full-display fallback is
 used. On macOS, Windows and Linux X11, approved desktop actions draw an
 owner-specific virtual cursor by default. Set `showCursor: false` when
 opening the lease to hide it. The cursor is visual only: it never moves
-the OS pointer and does not confer control access. Wayland and unavailable
-renderers keep semantic actions without a cursor. See the
+the OS pointer and does not confer control access. On native GNOME Wayland,
+the same visual mode is enabled only when the trusted native CLI reports
+a connected shell extension and positively acknowledges its renderer.
+Other Wayland sessions and unavailable renderers keep semantic actions
+without a cursor and never fall back to X11 or physical input. Exact-window
+screenshots remain unavailable on Linux Wayland. See the
 [desktop adapter notes](../Runtime/Autonomous/Desktop.md).
 
 A desktop Host running in a VM works without Sky. A client can use the

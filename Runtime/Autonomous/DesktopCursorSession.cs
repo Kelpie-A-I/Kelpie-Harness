@@ -25,13 +25,11 @@ internal sealed class DesktopCursorSession(IDesktopAgentTransport transport, str
         attempted = true;
         try
         {
+            if (transport.RequiresWaylandRenderer && !await ProbeWaylandRendererAsync(token)) return null;
             using var start = await CallAsync("session", ["session", "start", "--no-trace", "--cursor", "--multi-agent"], token);
             var manifest = start.RootElement.GetProperty("data");
-            var id = Field(manifest, "session_id");
-            if (id is not { Length: >= 7 and <= 64 } || !id.StartsWith("run-", StringComparison.Ordinal) ||
-                id[4..].Split('-') is not [var timestamp, var pid, var counter] ||
-                !Numeric(timestamp) || !Numeric(pid) || !Numeric(counter))
-                return null;
+            var id = ReadSessionId(manifest);
+            if (id == null) return null;
             session = id;
             if (Field(manifest, "trace") != "off" || IsRetired) return null;
 
@@ -55,17 +53,68 @@ internal sealed class DesktopCursorSession(IDesktopAgentTransport transport, str
         }
     }
 
+    private async Task<bool> ProbeWaylandRendererAsync(CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(3));
+        var stop = deadline.Token;
+        string? probe = null;
+        bool rendered = false, ended = false;
+        try
+        {
+            using var status = await CallAsync("status", ["status"], stop);
+            var data = status.RootElement.GetProperty("data");
+            if (Field(data, "platform") != "linux" || !data.TryGetProperty("session", out var surface) ||
+                Field(surface, "shell_extension") != "connected" || IsRetired)
+                return false;
+            using var start = await CallAsync("session", ["session", "start", "--no-trace"], stop);
+            var manifest = start.RootElement.GetProperty("data");
+            probe = ReadSessionId(manifest);
+            if (probe == null || Field(manifest, "trace") != "off" || IsRetired) return false;
+            var label = owner[..Math.Min(owner.Length, 36)];
+            using var response = await CallAsync("cursor-overlay",
+                [$"--session={probe}", "cursor-overlay", "enable", $"--label={label}"], stop);
+            var confirmation = response.RootElement.GetProperty("data");
+            rendered = Field(confirmation, "session_id") == probe &&
+                confirmation.TryGetProperty("rendered", out var result) && result.ValueKind == JsonValueKind.True;
+        }
+        catch (Exception e) when (Recoverable(e))
+        {
+            token.ThrowIfCancellationRequested();
+            return false;
+        }
+        finally
+        {
+            if (probe != null) ended = await EndSessionAsync(probe);
+        }
+        return rendered && ended;
+    }
+
     internal async Task EndAsync()
     {
         if (session is not { } id) return;
         session = null;
         configured = false;
+        await EndSessionAsync(id);
+    }
+
+    private async Task<bool> EndSessionAsync(string id)
+    {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         try
         {
             using var ended = await CallAsync("session", ["session", "end", id], deadline.Token);
+            return Field(ended.RootElement.GetProperty("data"), "session_id") == id;
         }
-        catch (Exception error) when (Recoverable(error)) { }
+        catch (Exception error) when (Recoverable(error)) { return false; }
+    }
+
+    private static string? ReadSessionId(JsonElement manifest)
+    {
+        var id = Field(manifest, "session_id");
+        return id is { Length: >= 7 and <= 64 } && id.StartsWith("run-", StringComparison.Ordinal) &&
+            id[4..].Split('-') is [var timestamp, var pid, var counter] &&
+            Numeric(timestamp) && Numeric(pid) && Numeric(counter) ? id : null;
     }
 
     private async Task<JsonDocument> CallAsync(string command, string[] arguments, CancellationToken token)

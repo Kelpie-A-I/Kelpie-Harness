@@ -268,14 +268,34 @@ def cursor_event(event):
 
 arguments = sys.argv[1:]
 cursor_id = "run-1-47-1"
+probe_id = "run-1-47-2"
+wayland = os.environ.get("XDG_SESSION_TYPE") == "wayland"
+if wayland:
+    assert os.environ["WAYLAND_DISPLAY"] == "wayland-fixture" and not os.environ.get("DISPLAY")
+if arguments == ["status"]:
+    assert wayland
+    cursor_event("status")
+    print(json.dumps({"ok": True, "version": "2.7", "command": "status",
+                      "data": {"platform": "linux", "session": {"shell_extension": "connected"}}}))
+    sys.exit(0)
+if arguments[:2] == [f"--session={probe_id}", "cursor-overlay"]:
+    assert wayland and arguments[2:] == ["enable", "--label=alpha"]
+    cursor_event("probe")
+    print(json.dumps({"ok": True, "version": "2.7", "command": "cursor-overlay",
+                      "data": {"session_id": probe_id, "rendered": True}}))
+    sys.exit(0)
 if arguments[0] == "session":
     if arguments == ["session", "start", "--no-trace", "--cursor", "--multi-agent"]:
         cursor_event("start")
         data = {"session_id": cursor_id, "trace": "off"}
+    elif arguments == ["session", "start", "--no-trace"]:
+        assert wayland
+        cursor_event("probe-start")
+        data = {"session_id": probe_id, "trace": "off"}
     else:
-        assert arguments == ["session", "end", cursor_id], arguments
-        cursor_event("end")
-        data = {"session_id": cursor_id, "ended_at": 2}
+        assert arguments in (["session", "end", cursor_id], ["session", "end", probe_id]), arguments
+        cursor_event("probe-end" if arguments[2] == probe_id else "end")
+        data = {"session_id": arguments[2], "ended_at": 2}
     print(json.dumps({"ok": True, "version": "2.7", "command": "session", "data": data}))
     sys.exit(0)
 
@@ -332,7 +352,7 @@ print(json.dumps({"ok": True, "version": "2.7", "command": command, "data": data
 
 
 class HostSmoke:
-    def __init__(self, dotnet, assembly, directory, server):
+    def __init__(self, dotnet, assembly, directory, server, wayland=False):
         self.dotnet, self.assembly, self.directory = dotnet, assembly, directory
         self.peer = server.peer
         self.secret = secrets.token_hex(24)
@@ -351,6 +371,9 @@ class HostSmoke:
             targets.append({"id": "virtual", "owner": "alpha", "kind": "DedicatedVm", "allowActions": True,
                             "decisionProvider": "fixture-advisor", "desktop": {"executable": str(self.desktop[0]), "application": "Synthetic Notes",
                                         "windowId": "window-21", "processId": 47, "processInstance": "generation-a"}})
+        if wayland and self.desktop:
+            targets[-1]["allowScreenshot"] = True
+            targets[-1]["desktop"]["captureLibrary"] = str(directory / "not-installed-exact-capture.so")
         config, models = directory / "targets.json", directory / "models.json"
         decisions = directory / "decisions.json"
         decisions.write_text(json.dumps({
@@ -366,7 +389,9 @@ class HostSmoke:
         keep = ("HOME", "PATH", "USERPROFILE", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR", "SystemRoot", "WINDIR",
                 "DOTNET_ROOT", "DOTNET_CLI_HOME", "LANG", "LC_ALL")
         self.env = {name: os.environ[name] for name in keep if name in os.environ}
-        if sys.platform.startswith("linux"):
+        if wayland:
+            self.env.update(WAYLAND_DISPLAY="wayland-fixture", XDG_SESSION_TYPE="wayland", XDG_CURRENT_DESKTOP="GNOME")
+        elif sys.platform.startswith("linux"):
             self.env.update(DISPLAY=":97", XDG_SESSION_TYPE="x11")
         self.env.update(KELPIE_SESSION_TOKEN=self.secret, KELPIE_CONTROL_TARGETS=str(config),
                         KELPIE_PROFILES=str(models), KELPIE_DECISION_PROFILES=str(decisions), KELPIE_SUBAGENT_PROFILES=str(directory / "profiles"))
@@ -599,6 +624,26 @@ class HostSmoke:
                   {"kind": "send", "text": "Check that the fork has no native control tools.", "options": options})
 
 
+    def wayland(self):
+        _, audit, cursor_audit = self.desktop
+        targets = self.call("GET", ROOT + "/targets?owner=alpha")
+        target, = [target for target in targets if target["id"] == "virtual"]
+        assert not target["canCapture"] and target["actions"]
+        self.start("virtual", "alpha", 409, allowActions=True, allowScreenshot=True)
+        path = ROOT + "/" + self.start("virtual", "alpha", allowActions=True, sky=True)["id"]
+        proposal = self.call("POST", path + "/intent", obj={"text": "clica em Save draft"})
+        assert proposal["source"] == "literal" and not audit.exists()
+        assert not cursor_audit.exists()
+        assert self.confirm(path, proposal["proposal"], True) == {"executed": True}
+        self.phase(path, "Stop", "stopped")
+        deadline = monotonic() + 4
+        while monotonic() < deadline and "end" not in cursor_audit.read_text().splitlines():
+            sleep(.02)
+        assert cursor_audit.read_text().splitlines() == [
+            "status", "probe-start", "probe", "probe-end", "start", "profile", "click", "end"
+        ]
+        assert audit.read_text().splitlines() == ["saved synthetic draft"]
+
     def sky(self):
         path = ROOT + "/" + self.start("virtual", "alpha", allowActions=True)["id"]
         name = "Save draft"
@@ -679,6 +724,13 @@ def main():
                         print("PASS authenticated Host synthetic desktop and Sky intents (LLM-only, advisory, abstention, outage) and immediate Portuguese stop")
                     else:
                         print("SKIP synthetic desktop and Sky: executable Python fixture requires a Unix shebang")
+                if sys.platform.startswith("linux"):
+                    wayland_dir = Path(temporary) / "wayland"
+                    wayland_dir.mkdir()
+                    wayland = HostSmoke(dotnet, assembly, wayland_dir, fixture, wayland=True)
+                    with wayland.running():
+                        wayland.wayland()
+                    print("PASS authenticated Host Wayland fixture: semantic VM, renderer verification, and unavailable capture")
             finally:
                 fixture.peer.model_release.set()
                 fixture.shutdown()

@@ -79,3 +79,27 @@ session; resume uses a fresh one. Separate authorized owners can see different
 cursors, but visual profiles do not grant an additional lease or change
 ownership. A missing overlay keeps the original semantic path, without a
 physical-input fallback or replaying a dispatched action.
+
+
+### Native Wayland
+
+AT-SPI observations and semantic actions use the same strict window, process
+generation and permission checks as X11. A model cannot request physical or
+portal input. Exact-window capture on Wayland is not enabled; a target with
+capture configured can still open a semantic lease without capture.
+
+GNOME Wayland cursor rendering requires the trusted native executable and
+compatible shell extension behind the upstream
+[GNOME positioning work](https://github.com/vercel-labs/agent-desktop/pull/946)
+and [cursor renderer](https://github.com/vercel-labs/agent-desktop/pull/947).
+These upstream changes are not required for semantic actions and are not bundled
+or installed by Kelpie. The transport first requires `status` to report the
+connected shell extension. In a temporary no-trace session, it then requires
+the extension-backed `cursor-overlay enable` to acknowledge `rendered: true`
+before configuring the per-agent cursor. It ends the probe session before
+dispatching any action. When the extension is absent, refused, or unavailable,
+the action remains headless and proceeds once without a cursor. No XWayland
+renderer or physical pointer is used as a fallback. KDE and other compositors
+without a compatible renderer remain semantic-only; the upstream
+[Plasma work](https://github.com/vercel-labs/agent-desktop/pull/751) does not add
+this cursor overlay.

@@ -48,6 +48,7 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
         context = Digest(JsonSerializer.Serialize(new { session, binding }));
     }
 
+    public static bool SupportsExactWindowCapture => DesktopExactCapture.PlatformEligible();
     public IReadOnlySet<ControlVerb> SupportedActions { get; }
     public bool CanCapture => capture != null;
 

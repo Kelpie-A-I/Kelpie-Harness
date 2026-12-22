@@ -60,14 +60,15 @@ internal static class ControlConfiguration
             if (entry.AllowScreenshot != (desktop.CaptureLibrary != null))
                 throw new InvalidDataException("Scoped desktop capture needs both permission and a trusted native capture library.");
             var binary = TrustedFile(desktop.Executable, workspace, 160 * 1024 * 1024);
-            var capture = desktop.CaptureLibrary == null ? null : TrustedFile(desktop.CaptureLibrary, workspace, 160 * 1024 * 1024);
+            var capture = desktop.CaptureLibrary == null || !DesktopAdapter.SupportsExactWindowCapture
+                ? null : TrustedFile(desktop.CaptureLibrary, workspace, 160 * 1024 * 1024);
             adapter = new DesktopAdapter(binary, new DesktopWindowBinding(desktop.Application, desktop.WindowId,
                 desktop.ProcessId, desktop.ProcessInstance), capture);
             key = $"desktop:{desktop.ProcessId}:{desktop.ProcessInstance}:{desktop.WindowId}";
         }
         else throw new InvalidDataException("Control targets must use an explicitly attached visible browser or a dedicated desktop window.");
-        return new(entry.Id, entry.Owner, entry.Kind, key, adapter, entry.AllowActions, entry.AllowScreenshot,
-            entry.DecisionProvider, entry.Actions, entry.ScreenObservations, entry.ObservationDecisionProvider);
+        return new(entry.Id, entry.Owner, entry.Kind, key, adapter, entry.AllowActions,
+            entry.AllowScreenshot && adapter.CanCapture, entry.DecisionProvider, entry.Actions, entry.ScreenObservations, entry.ObservationDecisionProvider);
     }
 
     private static string TrustedFile(string file, string? workspace, long cap)

@@ -90,6 +90,7 @@ internal static class AutonomousDesktopChecks
             "Desktop enables point-in-time capture only through the explicit exact-window capability and rejects a changed generation");
 
         await Cursors(check);
+        await WaylandCursors(check);
     }
 
     private static async Task Cursors(Action<bool, string> check)
@@ -158,6 +159,40 @@ internal static class AutonomousDesktopChecks
             "Desktop cursor identity is stable and separated by the trusted target owner");
     }
 
+    private static async Task WaylandCursors(Action<bool, string> check)
+    {
+        foreach (bool? renderer in new bool?[] { true, false, null })
+        {
+            var fixture = new DesktopFixture { SupportsCursor = true, RequiresWaylandRenderer = true,
+                WaylandRenderer = renderer };
+            var adapter = new DesktopAdapter(new(Application, Window, 47, Instance), fixture);
+            await using var registry = new ControlRegistry(
+                [new("desktop", "owner-alpha", ControlTargetKind.PersonalDesktop, "wayland-fixture", adapter, AllowActions: true)]);
+            var lease = registry.Open(new("desktop", "owner-alpha", true, AllowActions: true));
+            await Click(lease);
+            await Click(lease);
+            lease.Signal(ControlSignal.Stop);
+            await registry.DisposeAsync();
+            var commands = fixture.CursorCommands.ToArray();
+            bool probe = renderer == null
+                ? commands.Length == 1 && commands[0].SequenceEqual(["status"])
+                : commands.Length >= 4 && commands[0].SequenceEqual(["status"]) &&
+                    commands[1].SequenceEqual(["session", "start", "--no-trace"]) &&
+                    commands[2].SequenceEqual(["--session=run-1-47-1", "cursor-overlay", "enable", "--label=owner-alpha"]) &&
+                    commands[3].SequenceEqual(["session", "end", "run-1-47-1"]);
+            bool overlay = renderer == true
+                ? commands.Length == 7 && commands[4].Contains("--multi-agent") &&
+                    commands[6].SequenceEqual(["session", "end", "run-1-47-2"]) &&
+                    fixture.ActionScopes.All(scope => scope.Session == "run-1-47-2" && scope.Agent != null)
+                : commands.Length == (renderer == null ? 1 : 4) && fixture.ActionScopes.All(scope => scope.Agent == null);
+            check(probe && overlay && fixture.Actions.Count == 2 &&
+                fixture.Actions.All(action => action.Arguments.All(arg => arg is not "--headed" and not "--xy")),
+                "Wayland " + (renderer == true ? "acknowledged renderer enables a scoped virtual cursor" :
+                    renderer == false ? "negative renderer acknowledgement keeps semantic actions without replay" :
+                    "missing compositor extension skips the overlay while preserving semantic actions"));
+        }
+    }
+
     private static async Task<ControlReview> Proposal(ControlLease lease)
     {
         var view = await lease.ObserveAsync(default);
@@ -210,6 +245,8 @@ internal static class AutonomousDesktopChecks
         private int overlayCount;
         private string? lastSnapshotScope;
         public bool SupportsCursor { get; init; }
+        public bool RequiresWaylandRenderer { get; init; }
+        internal bool? WaylandRenderer { get; init; }
         internal bool FailCursorProfile { get; set; }
         internal ConcurrentQueue<string[]> CursorCommands { get; } = new();
         internal List<(string Session, string? Agent)> ActionScopes { get; } = [];
@@ -227,6 +264,12 @@ internal static class AutonomousDesktopChecks
         public async Task<ReadOnlyMemory<byte>> RunAsync(string[] arguments, string? input, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
+            if (RequiresWaylandRenderer && arguments.SequenceEqual(["status"]))
+            {
+                CursorCommands.Enqueue(arguments);
+                return Replied("status", new { platform = "linux",
+                    session = new { shell_extension = WaylandRenderer.HasValue ? "connected" : "unavailable" } });
+            }
             if (SupportsCursor && arguments[0] == "session")
             {
                 CursorCommands.Enqueue(arguments);
@@ -246,6 +289,8 @@ internal static class AutonomousDesktopChecks
             {
                 CursorCommands.Enqueue(arguments);
                 if (FailCursorProfile) throw new InvalidOperationException("Presentation unavailable.");
+                if (RequiresWaylandRenderer && position == 1)
+                    return Replied(command, new { session_id = scope, rendered = WaylandRenderer == true });
                 return Replied(command, new { session_id = scope, agent_id = arguments[1]["--agent-id=".Length..] });
             }
             switch (command)
