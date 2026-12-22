@@ -25,23 +25,61 @@ public static class ControlIntent
         "combobox", "combo box", "textbox", "text field", "edit", "entry", "switch", "row"
     };
 
-    private sealed record Candidate(string Alias, string Id, string Name, string? ExactName, string Role, bool Focused, ControlVerb[] Verbs);
-    private sealed record NamedAction(string Label, ControlVerb Verb, string? Text = null);
+    internal sealed record Candidate(string Alias, string Id, string Name, string? ExactName, string Role, bool Focused, ControlVerb[] Verbs);
+    internal sealed record NamedAction(string Label, ControlVerb Verb, string? Text = null);
+    internal sealed record PreparedIntent(string Input, Candidate[] Exact, Candidate[] Preview, NamedAction? Command);
+    public sealed class VoiceDraft
+    {
+        internal VoiceDraft(Guid view, PreparedIntent intent, string? promptState) =>
+            (View, Intent, PromptState) = (view, intent, promptState);
+
+        internal Guid View { get; }
+        internal PreparedIntent Intent { get; }
+        internal string? PromptState { get; }
+
+        public bool Matches(string finalTranscript, ControlView view) =>
+            View == view.Id && string.Equals(Intent.Input, finalTranscript.Trim(), StringComparison.Ordinal);
+    }
+
+    public static VoiceDraft? PrepareVoice(string partial, ControlView view, CancellationToken token)
+    {
+        var intent = Prepare(partial, view.Elements, firstStep: true, token);
+        return intent == null ? null : new(view.Id, intent,
+            intent.Preview.Length <= MaxPreview ? PromptState(intent.Input, intent.Preview, []) : null);
+    }
+
+    public static Task<ControlIntentResolution> ResolveVoiceAsync(string transcript, ControlView view, VoiceDraft? draft,
+        ILanguageModel model, IBatchDecisionModel? advisor, string? allowedProvider, DecisionPolicy policy,
+        IReadOnlyList<ControlGoalStep> completed, CancellationToken token)
+    {
+        if (completed.Count == 0 && draft?.Matches(transcript, view) == true)
+            return ResolvePreparedAsync(draft.Intent, model, advisor, allowedProvider, token, policy, null, null, null,
+                completed, draft.PromptState);
+        return ResolveAsync(transcript, view.Elements, model, advisor, allowedProvider, token, policy, completed: completed);
+    }
+
     private static ControlIntentResolution Abstain(string source = "none") => new("abstain", Source: source);
     private static ControlIntentResolution Clarify(string source) => new("clarification", Source: source);
     private static ControlIntentResolution Proposal(Candidate item, ControlVerb verb, string source, string? text = null) =>
         new("selection", item.Id, verb, text, source);
 
-    public static async Task<ControlIntentResolution> ResolveAsync(string input, IReadOnlyList<ControlElement> elements,
+    public static Task<ControlIntentResolution> ResolveAsync(string input, IReadOnlyList<ControlElement> elements,
         ILanguageModel? model, IBatchDecisionModel? advisor = null, string? allowedProvider = null,
         CancellationToken token = default, DecisionPolicy? policy = null, Func<Usage, Task>? usage = null,
         Action<DecisionUsage>? decisionUsage = null,
         Func<CancellationToken, Task<ControlScreenshot>>? capture = null, IReadOnlyList<ControlGoalStep>? completed = null)
     {
+        var intent = Prepare(input, elements, completed is not { Count: > 0 }, token);
+        return ResolvePreparedAsync(intent, model, advisor, allowedProvider, token, policy, usage, decisionUsage, capture, completed);
+    }
+
+    private static PreparedIntent? Prepare(string input, IReadOnlyList<ControlElement> elements, bool firstStep,
+        CancellationToken token)
+    {
         token.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(input) || input.Length > MaxInput ||
             input.Any(c => char.IsControl(c) && c is not ('\t' or '\r' or '\n')) || elements.Count > MaxElements)
-            return Abstain();
+            return null;
 
         var ids = new HashSet<string>(StringComparer.Ordinal);
         List<Candidate> candidates = [];
@@ -49,7 +87,7 @@ public static class ControlIntent
         {
             token.ThrowIfCancellationRequested();
             if (item == null || string.IsNullOrWhiteSpace(item.Id) || item.Id.Length > 512 ||
-                item.Id.Any(char.IsControl) || !ids.Add(item.Id)) return Abstain();
+                item.Id.Any(char.IsControl) || !ids.Add(item.Id)) return null;
             if (!item.Enabled || item.Actions == null || item.Actions.Length > 16) continue;
             var verbs = item.Actions.Where(action => action is ControlVerb.Activate or ControlVerb.Fill or ControlVerb.Focus)
                 .Distinct().ToArray();
@@ -57,12 +95,33 @@ public static class ControlIntent
                 candidates.Add(new($"target-{candidates.Count + 1}", item.Id, Preview(item.Name, 160), ExactName(item.Name),
                     Role(item.Role), item.Focused, verbs));
         }
-        if (candidates.Count == 0) return Abstain();
+        if (candidates.Count == 0) return null;
 
         input = input.Trim();
-        var command = completed is not { Count: > 0 } ? Literal(input) : null;
+        var command = firstStep ? Literal(input) : null;
         Candidate[] exact = command == null ? [] : candidates.Where(item => item.Verbs.Contains(command.Verb) &&
             string.Equals(item.ExactName, command.Label, StringComparison.OrdinalIgnoreCase)).ToArray();
+        var preview = exact.Length > 1 ? exact : candidates.ToArray();
+        if (preview.Length > MaxPreview && exact.Length == 0)
+        {
+            var terms = Words(command?.Label ?? input);
+            var relevant = preview.Where(c => command == null || c.Verbs.Contains(command.Verb))
+                .Select(c => (Candidate: c, Hits: Words(c.Name).Count(terms.Contains)))
+                .Where(c => c.Hits > 0).OrderByDescending(c => c.Hits).ToArray();
+            if (relevant.Length is > 0 and <= MaxPreview) preview = relevant.Select(item => item.Candidate).ToArray();
+        }
+        return new(input, exact, preview, command);
+    }
+
+    private static async Task<ControlIntentResolution> ResolvePreparedAsync(PreparedIntent? intent, ILanguageModel? model,
+        IBatchDecisionModel? advisor, string? allowedProvider, CancellationToken token, DecisionPolicy? policy,
+        Func<Usage, Task>? usage, Action<DecisionUsage>? decisionUsage,
+        Func<CancellationToken, Task<ControlScreenshot>>? capture, IReadOnlyList<ControlGoalStep>? completed,
+        string? preparedState = null)
+    {
+        token.ThrowIfCancellationRequested();
+        if (intent == null) return Abstain();
+        var (input, exact, preview, command) = intent;
         if (capture == null && command != null && exact.Length == 1)
         {
             token.ThrowIfCancellationRequested();
@@ -76,19 +135,10 @@ public static class ControlIntent
         }
         if (model == null) return Abstain("no_chat_model");
 
-        var preview = exact.Length > 1 ? exact : candidates.ToArray();
-        if (preview.Length > MaxPreview && exact.Length == 0)
-        {
-            var terms = Words(command?.Label ?? input);
-            var relevant = preview.Where(c => command == null || c.Verbs.Contains(command.Verb))
-                .Select(c => (Candidate: c, Hits: Words(c.Name).Count(terms.Contains)))
-                .Where(c => c.Hits > 0).OrderByDescending(c => c.Hits).ToArray();
-            if (relevant.Length is > 0 and <= MaxPreview) preview = relevant.Select(item => item.Candidate).ToArray();
-        }
         if (preview.Length > MaxPreview) return Clarify("bounded_map");
 
         ControlScreenshot? context = capture == null ? null : await capture(token);
-        return await InterpretAsync(input, preview, model, usage, context, completed, token);
+        return await InterpretAsync(input, preview, model, usage, context, completed, token, preparedState);
     }
 
     private static HashSet<string> Words(string value)
@@ -135,20 +185,31 @@ public static class ControlIntent
             ["abstain", .. candidates.Select(c => c.Alias)]);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(3));
-        DecisionAnswer answer;
-        try { answer = (await engine.DecideAsync(state, [question], deadline.Token).WaitAsync(deadline.Token)).Single(); }
+        var ambiguity = new DecisionQuestion("control-ambiguity",
+            "Is there enough structural evidence to distinguish one control from all the others for the listed operation? " +
+            "Answer false if focus and role leave multiple plausible targets. This is not an approval.");
+        DecisionQuestion[] questions = engine.Capabilities.Supports(DecisionOperation.Binary) &&
+            engine.Capabilities.MaxQuestionsPerRequest >= 2 &&
+            effective.Batch is not { Enabled: false } and not { MaxQuestionsPerRequest: < 2 }
+            ? [question, ambiguity] : [question];
+        if (questions.Length == 2 &&
+            JsonSerializer.SerializeToUtf8Bytes(new { state, questions }).Length > engine.Capabilities.MaxEnvelopeBytes)
+            questions = [question];
+        DecisionAnswer[] answers;
+        try { answers = await engine.DecideAsync(state, questions, deadline.Token).WaitAsync(deadline.Token); }
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { return null; }
         finally { usage?.Invoke(engine.Usage); }
         token.ThrowIfCancellationRequested();
+        if (questions.Length == 2 && (answers[1].Index != 1 || answers[1].Confidence < effective.DirectConfidence))
+            return null;
+        var answer = answers[0];
         return answer.Index is int selected && selected > 0 && selected <= candidates.Length &&
             answer.Confidence >= effective.DirectConfidence
             ? Proposal(candidates[selected - 1], command.Verb, "decision_model", command.Text) : null;
     }
 
-    private static async Task<ControlIntentResolution> InterpretAsync(string input, Candidate[] candidates,
-        ILanguageModel model, Func<Usage, Task>? usage, ControlScreenshot? image, IReadOnlyList<ControlGoalStep>? completed, CancellationToken token)
-    {
-        string state = JsonSerializer.Serialize(new
+    private static string PromptState(string input, Candidate[] candidates, IReadOnlyList<ControlGoalStep>? completed) =>
+        JsonSerializer.Serialize(new
         {
             transcript = input,
             completed,
@@ -157,6 +218,11 @@ public static class ControlIntent
                 id = c.Alias, name = c.Name, role = c.Role, focused = c.Focused, operations = c.Verbs.Select(ToWire)
             })
         });
+    private static async Task<ControlIntentResolution> InterpretAsync(string input, Candidate[] candidates,
+        ILanguageModel model, Func<Usage, Task>? usage, ControlScreenshot? image, IReadOnlyList<ControlGoalStep>? completed,
+        CancellationToken token, string? preparedState)
+    {
+        string state = preparedState ?? PromptState(input, candidates, completed);
         Message[] messages =
         [
             new Instructions(

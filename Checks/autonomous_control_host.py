@@ -120,6 +120,8 @@ class Peer:
         assert state["operation"] == "activate" and len(state["candidates"]) == 2, state
         assert all(set(item) == {"id", "role", "focused"} for item in state["candidates"]), state
         assert state["candidates"][1]["focused"], state
+        assert set(request["questions"]) == {"q_0", "q_1"}, request["questions"]
+        assert request["questions"]["q_1"]["type"] == "noul"
         question = request["questions"]["q_0"]
         assert question["type"] == "choice" and question["criteria"] == {
             "option_0": "abstain", "option_1": "target-1", "option_2": "target-2"
@@ -129,8 +131,10 @@ class Peer:
             mode = self.decision_mode
         if mode == "outage":
             return 503, {"error": "fixture unavailable"}
-        return 200, {"answers": {"q_0": {"choice": "option_2" if mode == "select" else "option_0",
-                                         "confidence": .99}}, "usage": {"input_tokens": 5, "output_tokens": 1}}
+        answers = {"q_0": {"choice": "option_0" if mode == "abstain" else "option_2", "confidence": .99}}
+        if mode != "missing-ambiguity":
+            answers["q_1"] = {"noul": .01 if mode == "ambiguous" else .99}
+        return 200, {"answers": answers, "usage": {"input_tokens": 5, "output_tokens": 1}}
 
     def conversation(self, tool_specs, messages):
         tools = {tool["function"]["name"] for tool in tool_specs}
@@ -577,6 +581,8 @@ class HostSmoke:
                 ("decision-fixture", "select", "decision_model"),
                 ("decision-fixture", "abstain", "session_model"),
                 ("decision-fixture", "outage", "session_model"),
+                ("decision-fixture", "ambiguous", "session_model"),
+                ("decision-fixture", "missing-ambiguity", "session_model"),
             ):
                 self.peer.decision_mode = mode
                 proposal = self.call("POST", endpoint, obj=dict(request, decisionModel=choice))
@@ -589,10 +595,10 @@ class HostSmoke:
                 decision_usage = proposal["usage"]["decisions"]
                 assert (decision_usage is not None) == (choice == "decision-fixture"), proposal
                 if mode == "select" and choice == "decision-fixture":
-                    assert decision_usage["requests"] == 1 and decision_usage["tokens"] == 6, proposal
+                    assert decision_usage["requests"] == 1 and decision_usage["questions"] == 2 and decision_usage["tokens"] == 6, proposal
                 assert self.confirm(path, review, False) == {"executed": False}
                 self.confirm(path, review, True, 409)
-            assert len(self.peer.decision_calls) == calls + 3
+            assert len(self.peer.decision_calls) == calls + 5
         finally:
             self.peer.decision_mode = "select"
             if name != "Export summary":

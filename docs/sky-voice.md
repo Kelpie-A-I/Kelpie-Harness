@@ -55,6 +55,13 @@ Provider processing/retention is governed by the chosen provider and account.
 - The Host emits `transcript_delta` and final `transcript` with a numeric
   `turn`. Deltas do not grant approval or execute actions. Clients may display
   them without storing them.
+- While the mic is open, Sky may fetch one accessibility snapshot from its
+  authorized target and prepare a bounded intent draft locally from deltas.
+  `preparation_ready` is a turn-scoped progress signal, not a proposal or
+  approval. No draft goes to a chat or decision provider. The final
+  transcript and an independently refreshed view must match the draft
+  before it can be reused. A proposal's `speech_start.preparedIntent`
+  indicates reuse. A changed transcript, view, or turn discards the draft.
 - Play `audio.pcm` from matching `speech_start` / `speech_end` events in
   order. Audio is base64 PCM in the same format as mic frames. Never play
   stale frames after `interrupt`, session closure or losing the audio route.

@@ -82,6 +82,8 @@ class VoicePeer(Peer):
         self.block_speech = False
         self.speech_waiting = Event()
         self.speech_release = Event()
+        self.final_waiting = Event()
+        self.final_release = Event()
 
     def ollama(self, request):
         messages = request["messages"]
@@ -132,6 +134,9 @@ class VoiceFixture(FixtureHandler):
             emit({"type": "session.updated"})
             audio = bytearray()
             item_id = secrets.token_hex(6)
+            queue = self.server.peer.utterances
+            pending = queue[0] if queue else None
+            partial = pending[2] if isinstance(pending, tuple) and len(pending) == 3 else "test"
             while True:
                 item = receive_json(self.rfile, masked=True)
                 if item["type"] == "input_audio_buffer.commit":
@@ -141,11 +146,11 @@ class VoiceFixture(FixtureHandler):
                 assert 2 <= len(frame_bytes) <= 3840 and len(frame_bytes) % 2 == 0
                 audio.extend(frame_bytes)
                 if len(audio) == len(frame_bytes):
-                    emit({"type": "conversation.item.input_audio_transcription.delta", "item_id": item_id, "delta": "test"})
+                    emit({"type": "conversation.item.input_audio_transcription.delta", "item_id": item_id, "delta": partial})
             assert 4800 <= len(audio) <= 960000
             self.server.peer.audios.append(bytes(audio))
-            item = self.server.peer.utterances.popleft()
-            case, transcript = item if isinstance(item, tuple) else ("normal", item)
+            item = queue.popleft()
+            case, transcript = item[:2] if isinstance(item, tuple) else ("normal", item)
             committed = {"type": "input_audio_buffer.committed", "item_id": item_id}
             final = {"type": "conversation.item.input_audio_transcription.completed", "item_id": item_id,
                      "transcript": transcript}
@@ -154,6 +159,9 @@ class VoiceFixture(FixtureHandler):
                 emit(committed)
                 return
             emit(committed)
+            if case == "delay-final":
+                self.server.peer.final_waiting.set()
+                self.server.peer.final_release.wait(8)
             if case == "disconnect":
                 return
             if case == "malformed":
@@ -226,11 +234,14 @@ class Client:
     def send(self, data):
         frame(self.io, 1, json.dumps(data).encode(), True)
 
-    def microphone(self, peer, transcript):
+    def speaking(self, peer, transcript):
         peer.utterances.append(transcript)
         self.send({"type": "begin"})
         for _ in range(6):
             frame(self.io, 2, PCM, True)
+
+    def microphone(self, peer, transcript):
+        self.speaking(peer, transcript)
         self.send({"type": "commit"})
 
     def until(self, kind):
@@ -363,6 +374,60 @@ def exercise(host, directory):
     assert len(peer.audios) == 10
 
 
+def prepared_voice(host, directory):
+    path = ROOT + "/" + host.start("virtual", "alpha", allowActions=True, sky=True)["id"]
+    _, audit, cursor = host.desktop
+    peer = host.peer
+    start = {"type": "start", "provider": "local", "model": "fixture", "shareAudioWithProvider": True}
+    peer.block_speech = False
+    initial = (audit.read_text(), cursor.read_text(), len(peer.decision_calls), len(peer.model_calls), len(peer.readbacks))
+    with Client(path + "/sky/voice", host.secret) as client:
+        client.send(start)
+        client.until("ready")
+        for transcript, reused, changed in [
+            ("clica em Save draft", True, False),
+            ("clica em Check status", False, False),
+            ("clica em Save draft", False, True),
+        ]:
+            client.speaking(peer, ("normal", transcript, "clica em Save draft"))
+            client.until("preparation_ready")
+            assert len(peer.decision_calls) == initial[2] and len(peer.model_calls) == initial[3]
+            assert audit.read_text() == initial[0] and cursor.read_text() == initial[1]
+            if changed:
+                (directory / "desktop-sequence").unlink()
+            client.send({"type": "commit"})
+            result = client.listen(True)
+            assert result["preparedIntent"] is reused and transcript[9:] in result["text"], result
+            assert audit.read_text() == initial[0]
+
+        (directory / "desktop-sequence").touch()
+        client.speaking(peer, ("delay-final", "clica em Check status", "clica em Check status"))
+        abandoned = client.until("preparation_ready")["turn"]
+        client.send({"type": "commit"})
+        assert peer.final_waiting.wait(3)
+        client.speaking(peer, ("normal", "clica em Save draft", "clica em Save draft"))
+        assert client.until("interrupt")["turn"] == abandoned
+        current = client.until("preparation_ready")["turn"]
+        peer.final_release.set()
+        client.send({"type": "commit"})
+        result = client.listen(True)
+        assert current != abandoned and result["turn"] == current and "Save draft" in result["text"] and result["preparedIntent"], result
+
+        client.speaking(peer, ("normal", "clica em Save draft", "clica em Save draft"))
+        client.until("preparation_ready")
+        client.send({"type": "stop"})
+        try:
+            while True:
+                event = receive_json(client.io)
+                assert event["type"] in ("interrupt", "transcript_delta"), event
+        except EOFError:
+            pass
+        assert host.call("GET", path)["phase"] == "Stopped"
+    assert audit.read_text() == initial[0] and cursor.read_text() == initial[1]
+    assert (len(peer.decision_calls), len(peer.model_calls), len(peer.readbacks)) == (initial[2], initial[3], initial[4] + 4)
+    print("PASS live voice draft: matching reuse, wording/view invalidation, barge-in with late ASR final, no pre-final provider/effect, Stop while listening")
+
+
 def main():
     if len(sys.argv) != 3 or os.name == "nt":
         raise SystemExit("usage on Unix: python3 Checks/sky_voice_host.py /path/to/dotnet /path/to/Host.dll")
@@ -382,9 +447,11 @@ def main():
             host.env["KELPIE_SKY_LOCAL_VOICE"] = f"http://127.0.0.1:{fixture.server_port}"
             with host.running():
                 exercise(host, directory)
+                prepared_voice(host, directory)
             print("PASS authenticated Sky PCM duplex, provider ASR/TTS wire contracts, spoken one-shot confirmations, two-step goal, barge-in and Sky cursor")
         finally:
             fixture.peer.speech_release.set()
+            fixture.peer.final_release.set()
             fixture.shutdown()
             worker.join(timeout=2)
 

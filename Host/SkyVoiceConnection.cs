@@ -29,6 +29,7 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
     {
         internal readonly int Id = id;
         internal readonly Guid? Eligible = eligible;
+        internal readonly SkyVoicePreparation? Preparation = eligible.HasValue ? null : new();
         internal readonly CancellationTokenSource Lifetime = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
         internal readonly Channel<byte[]> Audio = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(128)
             { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
@@ -129,6 +130,13 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
         }
         if (previous != null) Publish(new(id, new { type = "interrupt", turn = previous.Id }, true));
         turns.Add(next);
+        if (next.Preparation is { } preparation)
+            work.Add(Task.Run(() => preparation.PrepareAsync(lease, () =>
+            {
+                lock (sync)
+                    if (ReferenceEquals(talking, next) && Current(next.Id))
+                        Publish(new(next.Id, new { type = "preparation_ready", turn = next.Id }));
+            }, next.Lifetime.Token)));
         work.Add(HandleAsync(next));
     }
 
@@ -146,9 +154,11 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
         {
             string transcript = (await voice.TranscribeAsync(turn.Audio.Reader.ReadAllAsync(token), partial =>
             {
+                if (!token.IsCancellationRequested) turn.Preparation?.Append(partial);
                 Publish(new(turn.Id, new { type = "transcript_delta", turn = turn.Id, text = partial }));
                 return ValueTask.CompletedTask;
             }, token)).Trim();
+            turn.Preparation?.Complete();
             token.ThrowIfCancellationRequested();
             if (transcript.Length == 0) return;
             Publish(new(turn.Id, new { type = "transcript", turn = turn.Id, text = transcript }));
@@ -221,6 +231,7 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
         }
         finally
         {
+            turn.Preparation?.Complete();
             if (armed.HasValue) lease.DiscardSkyProposal(armed.Value);
             turn.Audio.Writer.TryComplete();
             lock (sync)
@@ -230,21 +241,23 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
 
     private async Task PlanAsync(Turn turn, Goal goal, CancellationToken token)
     {
+        var draft = goal.Steps.Length == 0 ? turn.Preparation?.Draft : null;
         var resolved = await lease.PlanSkyAsync(async (view, ct) =>
         {
-            var answer = await ControlIntent.ResolveAsync(goal.Text, view.Elements, model,
-                advisor, lease.DecisionProvider, ct, policy, completed: goal.Steps);
+            bool reusedPreparation = draft?.Matches(goal.Text, view) == true;
+            var answer = await ControlIntent.ResolveVoiceAsync(goal.Text, view, draft, model,
+                advisor, lease.DecisionProvider, policy, goal.Steps, ct);
             ControlRequest? command = null;
             var element = answer.ElementId == null ? null : view.Elements.FirstOrDefault(e => e.Id == answer.ElementId);
             if (answer is { Status: "selection", Verb: { } verb } && element != null &&
                 !goal.Steps.Contains(new ControlGoalStep(element.Name, verb, answer.Text)))
                 command = new(view.Id, element.Id, verb, answer.Text);
-            return (answer, command);
+            return ((Intent: answer, ReusedPreparation: reusedPreparation), command);
         }, token);
 
         if (resolved.Proposal == null)
         {
-            await SpeakAsync(turn, resolved.Answer.Status == "done" && goal.Steps.Length > 0
+            await SpeakAsync(turn, resolved.Answer.Intent.Status == "done" && goal.Steps.Length > 0
                 ? "Não identifiquei outra ação. Enviei as que você confirmou."
                 : "Não identifiquei com segurança a próxima ação. Diga o controle pelo nome.", token);
             return;
@@ -265,7 +278,7 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
             lastCode = value;
             code = value.ToString(System.Globalization.CultureInfo.InvariantCulture);
             var step = new ControlGoalStep(review.ElementName, review.Command.Verb, review.Command.Text);
-            ticket = new(review, code, goal with { Steps = [.. goal.Steps, step] }, resolved.Answer.More, turn.Id,
+            ticket = new(review, code, goal with { Steps = [.. goal.Steps, step] }, resolved.Answer.Intent.More, turn.Id,
                 DateTimeOffset.UtcNow.AddSeconds(45), receipt);
         }
         var verbName = review.Command.Verb switch
@@ -279,14 +292,17 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
         string valueSpoken = review.Command.Text is { } valueText ? $" com o texto: {valueText}." : ".";
         var digits = string.Join(' ', code.Select(c => Digits[c - '0']));
         await SpeakAsync(turn, $"Ação: {verbName} o controle {target}{valueSpoken} " +
-            $"Depois de ouvir, diga a palavra confirmar seguida deste código: {digits}. Ou diga cancelar.", token, receipt);
+            $"Depois de ouvir, diga a palavra confirmar seguida deste código: {digits}. Ou diga cancelar.", token, receipt,
+            resolved.Answer.ReusedPreparation);
     }
 
-    private async Task SpeakAsync(Turn turn, string text, CancellationToken cancellation = default, Guid? receipt = null)
+    private async Task SpeakAsync(Turn turn, string text, CancellationToken cancellation = default, Guid? receipt = null,
+        bool? preparedIntent = null)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(turn.Lifetime.Token, cancellation);
         var token = linked.Token;
-        Publish(new(turn.Id, new { type = "speech_start", turn = turn.Id, text, needsConfirmation = receipt != null }, Audio: true));
+        Publish(new(turn.Id, new { type = "speech_start", turn = turn.Id, text, needsConfirmation = receipt != null,
+            preparedIntent }, Audio: true));
         try
         {
             await foreach (var pcm in voice.SpeakAsync(text, token).WithCancellation(token))

@@ -35,11 +35,12 @@ internal sealed partial class AutonomousMatrix
     }
 
     private sealed class Advisor(int? index, double confidence, string provider, DecisionOperation operations,
-        int options, bool outage) : IBatchDecisionModel
+        int options, bool outage, int? distinguishable = null, double gateConfidence = .99) : IBatchDecisionModel
     {
         internal int Calls;
         internal string? State;
         internal DecisionQuestion? Question;
+        internal int QuestionCount;
         public string DecisionModelId => provider;
         public DecisionCapabilities Capabilities { get; } = new(operations, MaxOptionsPerQuestion: options);
         public Task<string?> ChooseAsync(Choice choice, CancellationToken token) =>
@@ -49,10 +50,14 @@ internal sealed partial class AutonomousMatrix
         {
             token.ThrowIfCancellationRequested();
             State = state;
-            Question = questions.Single();
+            Question = questions[0];
+            QuestionCount = questions.Count;
             Calls++;
             if (outage) throw new HttpRequestException("Synthetic advisor transport outage.");
-            return Task.FromResult(new DecisionBatch([new(Question.Id, index, confidence)], 5, 3));
+            List<DecisionAnswer> answers = [new(Question.Id, index, confidence)];
+            if (questions.Count == 2 && distinguishable.HasValue)
+                answers.Add(new(questions[1].Id, distinguishable.Value, gateConfidence));
+            return Task.FromResult(new DecisionBatch(answers.ToArray(), 5, 3));
         }
     }
 
@@ -61,6 +66,7 @@ internal sealed partial class AutonomousMatrix
         await LiteralIntents();
         await LlmIntents();
         await DecisionIntents();
+        await BatchedIntents();
         await MultiStepIntents();
     }
 
@@ -230,6 +236,41 @@ internal sealed partial class AutonomousMatrix
                 }
             });
         }
+    }
+
+    private async Task BatchedIntents()
+    {
+        (string Name, DecisionPolicy Policy, int? Gate, double Confidence, int Questions, string Source)[] rows =
+        [
+            ("single-batch", new(), 1, .99, 2, "decision_model"),
+            ("ambiguity-veto", new(), 0, .99, 2, "session_model"),
+            ("low-confidence-gate", new(), 1, .7, 2, "session_model"),
+            ("missing-gate", new(), null, .99, 2, "session_model"),
+            ("budget-one-round-trip", new(MaxRequests: 1), 1, .99, 2, "decision_model"),
+            ("policy-disables-batch", new(Batch: new(Enabled: false)), null, .99, 1, "decision_model"),
+            ("policy-limits-batch", new(Batch: new(MaxQuestionsPerRequest: 1)), null, .99, 1, "decision_model")
+        ];
+        foreach (var row in rows)
+            await Case("intent-batch", row.Name, async () =>
+            {
+                ControlElement[] controls =
+                [
+                    new("first-private-id", "textbox", "Private label", [ControlVerb.Fill]),
+                    new("second-private-id", "textbox", "Private label", [ControlVerb.Fill], Focused: true)
+                ];
+                var advisor = new Advisor(2, .99, "advisor", DecisionOperation.Binary | DecisionOperation.Choice,
+                    8, false, row.Gate, row.Confidence);
+                var model = new Interpreter("""{"status":"clarification"}""");
+                DecisionUsage? usage = null;
+                var result = await ControlIntent.ResolveAsync("fill \"Private label\" with \"private input\"", controls, model, advisor,
+                    "advisor", policy: row.Policy, decisionUsage: measured => usage = measured);
+                Require(result.Source == row.Source && advisor.Calls == 1 && advisor.QuestionCount == row.Questions &&
+                    usage?.Requests == 1 && usage.Questions == row.Questions &&
+                    model.Calls == (row.Source == "session_model" ? 1 : 0), "Incorrect batch, abstention, fallback, or usage.");
+                Require(advisor.State is { } state && !state.Contains("Private label", StringComparison.Ordinal) &&
+                    !state.Contains("private input", StringComparison.Ordinal) && !state.Contains("private-id", StringComparison.Ordinal),
+                    "The decision batch contains private text or real control IDs.");
+            });
     }
 
     private async Task MultiStepIntents()

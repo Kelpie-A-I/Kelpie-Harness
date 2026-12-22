@@ -112,7 +112,8 @@ not the execution model. A requested lease owner must match the target.
 Effects need explicit per-action approval, including if the workspace
 conversation uses Full access. Approval binds an exact element and action
 to the current view and target. If the scene changes, observe again.
-A decision model never supplies consent or approval.
+A decision model never supplies consent or approval. A new lease cannot
+reach the same target while an admitted adapter operation is still draining.
 
 Pause, takeover, and stop invalidate outstanding actions and interrupt
 ongoing work without waiting for a model or adapter. They cannot undo an
@@ -140,9 +141,11 @@ intent requests, and still requires the one-shot human confirmation above.
 An optional `decisionModel` profile may disambiguate a bounded set of exact
 matches when its model ID matches the target's `decisionProvider` and the
 configured decision policy permits it. It receives only structural information
-(such as role, focus and action), not labels, identifiers, text, or images.
-An unavailable, incompatible, uncertain, or abstaining decision model falls
-back to the chat model. Responses identify the source and measured usage.
+(such as role, focus and action), not labels, real identifiers, text, or images.
+When the provider and policy support batching, a single request combines
+the target choice and a separate structural ambiguity check. Incomplete,
+uncertain or conflicting results fall back to the chat model; a
+choice-only provider retains the single-question path. Responses identify the source and measured usage.
 Decision models cannot respond to clarification requests or decide how to
 handle adapter errors.
 
