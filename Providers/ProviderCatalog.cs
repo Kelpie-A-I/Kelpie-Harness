@@ -21,21 +21,32 @@ public static class ProviderCatalog
         ["cerebras"] = "https://api.cerebras.ai/v1/chat/completions",
         ["command-code"] = "https://api.commandcode.ai/provider/v1/chat/completions",
         ["opencode-go"] = "https://opencode.ai/inference/go/openai/v1/chat/completions",
-        ["opencode-zen"] = "https://opencode.ai/inference/openai/v1/chat/completions"
+        ["opencode-zen"] = "https://opencode.ai/inference/openai/v1/chat/completions",
+        ["subq"] = "https://api.subq.ai/v1/chat/completions"
+    };
+
+    private static readonly Dictionary<string, string> DecisionEndpoints = new(StringComparer.Ordinal)
+    {
+        ["subq"] = "https://api.subq.ai/v1/systemone",
+        ["typesafe"] = "https://api.typesafe.ai/v1/systemone",
+        ["command-code"] = "https://api.commandcode.ai/provider/v1/systemone",
+        ["opencode-go"] = "https://opencode.ai/inference/go/systemone/v1/systemone",
+        ["openrouter"] = "https://openrouter.ai/api/v1/decisions"
     };
 
     public static string[] Names => [.. ChatEndpoints.Keys, "custom", "ollama"];
+    public static string[] DecisionProviders => [.. DecisionEndpoints.Keys, "custom"];
 
     // Resolve from the trusted protocol configuration. Never probe an unknown gateway
     // with customer prompts or assume an intermediary accepts upstream-only fields.
     public static CachePolicy CacheFor(string provider, bool? enabled = null, int? minimum = null, CacheRates? rates = null)
     {
         if (!Names.Contains(provider) ||
-            enabled != null && provider is not ("openai" or "custom" or "anthropic-messages" or "openai-responses"))
+            enabled != null && provider is not ("openai" or "subq" or "custom" or "anthropic-messages" or "openai-responses"))
             throw new InvalidDataException("Unsupported prompt cache configuration.");
         var strategy = provider switch
         {
-            "openai" or "openai-responses" when enabled != false => CacheStrategy.SessionKey,
+            "openai" or "subq" or "openai-responses" when enabled != false => CacheStrategy.SessionKey,
             "custom" when enabled == true => CacheStrategy.SessionKey,
             "anthropic-messages" when enabled == true => CacheStrategy.Ephemeral,
             "command-code" => CacheStrategy.ConversationHeader,
@@ -62,10 +73,58 @@ public static class ProviderCatalog
             throw new InvalidDataException("Use HTTPS or an unauthenticated loopback HTTP endpoint.");
         return endpoint;
     }
+    internal static Uri DecisionEndpoint(string provider, string? custom, bool authenticated)
+    {
+        if (provider != "custom")
+        {
+            if (custom != null || !DecisionEndpoints.TryGetValue(provider, out var url))
+                throw new InvalidDataException("Unknown decision provider or unexpected endpoint override.");
+            return new Uri(url);
+        }
+        return Endpoint("custom", custom, authenticated);
+    }
+
+    public static Uri? ModelsEndpoint(string provider, string? custom)
+    {
+        if (provider == "subq") return SubQ.ModelsEndpoint;
+        if (provider == "ollama")
+        {
+            var chat = Endpoint("ollama", custom, false);
+            return new Uri(chat, "/api/tags");
+        }
+        if (provider is "anthropic-messages" or "gemini" or "chatgpt") return null;
+        var endpoint = Endpoint(provider, custom, false);
+        var absolute = endpoint.AbsoluteUri;
+        if (absolute.EndsWith("/chat/completions", StringComparison.Ordinal))
+            return new Uri(absolute[..^"/chat/completions".Length] + "/models");
+        if (absolute.EndsWith("/responses", StringComparison.Ordinal))
+            return new Uri(absolute[..^"/responses".Length] + "/models");
+        return null;
+    }
 }
 
-public sealed class CommandCodeDecision(HttpClient client, string key)
-    : SystemOne(client, key, 0.8, "typesafe/jev", "https://api.commandcode.ai/provider/v1/systemone");
+public sealed class CommandCodeDecision(HttpClient client, string key, string? model = null)
+    : SystemOne(client, key, 0.8,
+        model ?? ConfiguredModel ?? throw new InvalidOperationException("Set CMD_DECISION_MODEL (or CMD_JEV_MODEL)."),
+        "https://api.commandcode.ai/provider/v1/systemone")
+{
+    public static string? ConfiguredModel =>
+        Env("CMD_DECISION_MODEL") ?? Env("CMD_JEV_MODEL");
 
-public sealed class OpenCodeDecision(HttpClient client, string key)
-    : SystemOne(client, key, 0.8, "jev-1.14", "https://opencode.ai/inference/go/systemone/v1/systemone");
+    private static string? Env(string variable) =>
+        Environment.GetEnvironmentVariable(variable) is { Length: > 0 } value && !string.IsNullOrWhiteSpace(value)
+            ? value.Trim() : null;
+}
+
+public sealed class OpenCodeDecision(HttpClient client, string key, string? model = null)
+    : SystemOne(client, key, 0.8,
+        model ?? ConfiguredModel ?? throw new InvalidOperationException("Set OPENCODE_DECISION_MODEL (or OPENCODE_JEV_MODEL)."),
+        "https://opencode.ai/inference/go/systemone/v1/systemone")
+{
+    public static string? ConfiguredModel =>
+        Env("OPENCODE_DECISION_MODEL") ?? Env("OPENCODE_JEV_MODEL");
+
+    private static string? Env(string variable) =>
+        Environment.GetEnvironmentVariable(variable) is { Length: > 0 } value && !string.IsNullOrWhiteSpace(value)
+            ? value.Trim() : null;
+}

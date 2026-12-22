@@ -7,7 +7,8 @@ namespace Kelpie.Providers;
 
 public sealed class Chat(HttpClient client, Uri endpoint, string model, string? key = null,
     Func<CancellationToken, Task<string>>? resolveKey = null, bool useCacheId = false,
-    string? budgetField = null, bool includeUsage = false, bool commandCode = false) : ILanguageModel, IToolChoiceProvider
+    string? budgetField = null, bool includeUsage = false, bool commandCode = false,
+    bool acceptForcedStop = false) : ILanguageModel, IToolChoiceProvider
 {
     public bool SupportsToolChoice => !commandCode && !endpoint.IsLoopback;
     private static object Encode(Message message) => message switch
@@ -82,10 +83,11 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             if (data == "[DONE]")
             {
                 if (finish == "length" && calls.Count == 0) throw new ContextOverflowException("Generation reached its limit.");
-                // Savant can close a forced function stream with stop. Accept only one
+                // Some providers close a forced function stream with stop. Only accept this
+                // when explicitly opted in by the provider capability, and only for one
                 // explicitly requested, advertised function. Arguments still go through
                 // the normal JSON parser, tool validation and approval path.
-                if (finish == "stop" && endpoint == SubQ.ChatEndpoint && model == SubQ.Savant &&
+                if (finish == "stop" && acceptForcedStop &&
                     payload.ContainsKey("tool_choice") && instructions?.ToolChoice is string forced &&
                     forced != "none" && instructions.Tools?.ContainsKey(forced) == true &&
                     calls.Count == 1 && calls.TryGetValue(0, out var single) &&

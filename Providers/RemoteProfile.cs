@@ -4,7 +4,8 @@ namespace Kelpie.Providers;
 
 public sealed record RemoteProfile(string Provider, string Model, string? KeyVariable = null, bool Automatic = false,
     string[]? Efforts = null, bool? SupportsImages = null, int? ContextLimit = null,
-    string? Endpoint = null, bool? IncludeUsage = null, string? Account = null, bool? PromptCache = null, int? CacheMinimumTokens = null)
+    string? Endpoint = null, bool? IncludeUsage = null, string? Account = null, bool? PromptCache = null,
+    int? CacheMinimumTokens = null, bool? AcceptForcedStop = null)
 {
     public static void Register(Dictionary<string, ModelProfile> profiles, HttpClient client, string file,
         Func<string, string?> credential, Func<string, CacheRates?>? prices = null)
@@ -47,7 +48,8 @@ public sealed record RemoteProfile(string Provider, string Model, string? KeyVar
                 _ => new Chat(client, endpoint, definition.Model, key,
                     useCacheId: cache.Strategy == CacheStrategy.SessionKey,
                     includeUsage: definition.IncludeUsage ?? definition.Provider != "custom",
-                    commandCode: cache.Strategy == CacheStrategy.ConversationHeader)
+                    commandCode: cache.Strategy == CacheStrategy.ConversationHeader,
+                    acceptForcedStop: definition.AcceptForcedStop ?? definition.Provider == "subq")
             };
             var efforts = definition.Efforts;
             if (provider is NativeChat && efforts is { Length: > 0 })

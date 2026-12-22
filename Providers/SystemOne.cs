@@ -3,16 +3,30 @@ using System.Text.Json;
 
 namespace Kelpie.Providers;
 
-public sealed class Snap(HttpClient client, string apiKey, double threshold = 0.8)
-    : SystemOne(client, apiKey, threshold, SubQ.SnapModel, "https://api.subq.ai/v1/systemone")
+public sealed class SystemOneClient(HttpClient client, string apiKey, string model, string endpoint,
+    double threshold = 0.8, DecisionCapabilities? capabilities = null)
+    : SystemOne(client, apiKey, threshold, model, endpoint)
 {
-    // Snap 1.3 server limits are larger than the Harness's 16-question physical cap.
+    public override DecisionCapabilities Capabilities { get; } = capabilities ?? new(SupportsSharedStateBatching: true);
+}
+
+public sealed class Snap(HttpClient client, string apiKey, double threshold = 0.8, string? model = null)
+    : SystemOne(client, apiKey, threshold, model ?? SubQ.SnapModel, "https://api.subq.ai/v1/systemone")
+{
     public override DecisionCapabilities Capabilities { get; } = new(MaxQuestionsPerRequest: 256, SupportsSharedStateBatching: true);
 }
 
-public sealed class Jev(HttpClient client, string apiKey, double threshold = 0.8)
-    : SystemOne(client, apiKey, threshold, "jev-latest", "https://api.typesafe.ai/v1/systemone")
+public sealed class Jev(HttpClient client, string apiKey, double threshold = 0.8, string? model = null)
+    : SystemOne(client, apiKey, threshold,
+        model ?? ConfiguredModel ?? throw new InvalidOperationException("Set TYPESAFE_DECISION_MODEL (or TYPESAFE_JEV_MODEL)."),
+        "https://api.typesafe.ai/v1/systemone")
 {
+    public static string? ConfiguredModel => Env("TYPESAFE_DECISION_MODEL") ?? Env("TYPESAFE_JEV_MODEL");
+
+    private static string? Env(string variable) =>
+        Environment.GetEnvironmentVariable(variable) is { Length: > 0 } value && !string.IsNullOrWhiteSpace(value)
+            ? value.Trim() : null;
+
     public override DecisionCapabilities Capabilities { get; } = new(SupportsSharedStateBatching: true);
 }
 
@@ -124,12 +138,25 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolD
                     results.Add(new(q.Id, index, confidence));
             }
         }
-        long? Usage(string key) => response.ValueKind == JsonValueKind.Object &&
-            response.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object &&
-            usage.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var value) &&
-            value >= 0 ? value : null;
-        return new(results.ToArray(), Usage("input_tokens"), Usage("output_tokens"), Estimate(Usage("input_tokens"), Usage("output_tokens")));
+        var (inputTokens, outputTokens, reportedCost) = ReadUsage(response);
+        return new(results.ToArray(), inputTokens, outputTokens, reportedCost ?? Estimate(inputTokens, outputTokens));
     }
+
+    private static (long? Input, long? Output, decimal? Cost) ReadUsage(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object ||
+            !root.TryGetProperty("usage", out var usage) || usage.ValueKind != JsonValueKind.Object)
+            return (null, null, null);
+        long? Count(string primary, string fallback) =>
+            ReadNonNegativeInt64(usage, primary) ?? ReadNonNegativeInt64(usage, fallback);
+        decimal? cost = usage.TryGetProperty("cost", out var c) && c.ValueKind == JsonValueKind.Number &&
+            c.TryGetDecimal(out var usd) && usd >= 0 ? usd : null;
+        return (Count("input_tokens", "prompt_tokens"), Count("output_tokens", "completion_tokens"), cost);
+    }
+
+    private static long? ReadNonNegativeInt64(JsonElement obj, string key) =>
+        obj.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Number &&
+        v.TryGetInt64(out var value) && value >= 0 ? value : null;
 
     private static bool TryReadChoice(JsonElement answer, out string id, out double confidence)
     {
@@ -165,13 +192,9 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolD
         response.EnsureSuccessStatusCode();
         using var document = await response.Content.ReadFromJsonAsync<JsonDocument>(token);
         var root = document!.RootElement;
-        if (root.ValueKind == JsonValueKind.Object &&
-            root.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
-        {
-            long? Count(string name) => usage.TryGetProperty(name, out var item) && item.ValueKind == JsonValueKind.Number &&
-                item.TryGetInt64(out var value) ? value : null;
-            DecisionAccounting.Report(Count("input_tokens"), Count("output_tokens"), Estimate(Count("input_tokens"), Count("output_tokens")));
-        }
+        var (inputTokens, outputTokens, reportedCost) = ReadUsage(root);
+        if (inputTokens != null || outputTokens != null || reportedCost != null)
+            DecisionAccounting.Report(inputTokens, outputTokens, reportedCost ?? Estimate(inputTokens, outputTokens));
         return root.Clone();
     }
 }
