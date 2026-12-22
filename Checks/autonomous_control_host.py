@@ -1,0 +1,500 @@
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import hashlib
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+from threading import Event, Lock, Thread
+from time import monotonic, sleep
+
+
+ROOT = "/sessions/control"
+WEB = "http://127.0.0.1/fixture"
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a88sAAAAASUVORK5CYII="
+)
+
+
+class Peer:
+    def __init__(self):
+        self.lock = Lock()
+        self.loaders = {"embedded-test": "first", "agent-test": "other"}
+        self.labels = {"embedded-test": "Export summary", "agent-test": "Agent draft"}
+        self.backends = {"embedded-test": [42], "agent-test": [42]}
+        self.actions = []
+        self.screenshots = []
+        self.model_calls = []
+        self.conversation_results = []
+        self.model_waiting = Event()
+        self.model_release = Event()
+
+    def replace_document(self, target):
+        with self.lock:
+            self.loaders[target] += "-changed"
+
+    def set_order(self, target, ids):
+        with self.lock:
+            self.backends[target] = list(ids)
+
+    def cdp(self, target, method, args):
+        with self.lock:
+            if method == "Target.getTargetInfo" and args == {}:
+                return {"targetInfo": {"targetId": target, "type": "page", "url": WEB}}
+            if method == "Page.getFrameTree" and args == {}:
+                return {"frameTree": {"frame": {"id": "main", "loaderId": self.loaders[target], "url": WEB}}}
+            if method == "Accessibility.getFullAXTree" and args == {"frameId": "main"}:
+                return {"nodes": [{"frameId": "main", "ignored": False, "backendDOMNodeId": backend,
+                                   "role": {"value": "button"}, "name": {"value": self.labels[target]},
+                                   "properties": []} for backend in self.backends[target]]}
+            if method == "Page.createIsolatedWorld" and args == {"frameId": "main", "worldName": "kelpie-control"}:
+                return {"executionContextId": 7}
+            if method == "DOM.resolveNode" and args == {"backendNodeId": 42, "executionContextId": 7}:
+                return {"object": {"objectId": "fixture-node", "subtype": "node"}}
+            if method == "Runtime.callFunctionOn" and args["objectId"] == "fixture-node":
+                assert args["arguments"] == [{"value": "activate"}, {"value": None}], args["arguments"]
+                assert args["userGesture"] is False and args["returnByValue"] is True
+                self.actions.append(target)
+                return {"result": {"type": "boolean", "value": True}}
+            if method == "Page.captureScreenshot" and args == {
+                "format": "png", "fromSurface": True, "captureBeyondViewport": False
+            }:
+                self.screenshots.append(target)
+                return {"data": base64.b64encode(PNG).decode()}
+            raise AssertionError((target, method, args))
+
+    def ollama(self, request):
+        messages = request["messages"]
+        assert request["model"] == "fixture-main"
+        assert all("images" not in row for row in messages)
+        if request["tools"]:
+            return self.conversation(request["tools"], messages)
+        state = json.loads(messages[-1]["content"])
+        assert state["controls"][0]["name"] == "Save draft", state
+        with self.lock:
+            self.model_calls.append(state["transcript"])
+        if state["transcript"] == "Block the fixture interpreter":
+            self.model_waiting.set()
+            self.model_release.wait(8)
+        answer = {"status": "selection", "id": state["controls"][0]["id"], "verb": "activate"}
+        return {"message": {"content": json.dumps(answer)}, "done": True}
+
+    def conversation(self, tool_specs, messages):
+        tools = {tool["function"]["name"] for tool in tool_specs}
+        latest_user = max(i for i, row in enumerate(messages) if row["role"] == "user")
+        transcript = messages[latest_user]["content"]
+        current = [row for row in messages[latest_user + 1:] if row["role"] == "tool"]
+        if transcript == "Check that the fork has no native control tools.":
+            assert "control_observe" not in tools and "control_act" not in tools, tools
+            return {"message": {"content": "The fork has no live control grants."}, "done": True}
+
+        assert transcript == "Exercise the attached browser control."
+        assert {"control_observe", "control_act"} <= tools, tools
+        if not current:
+            name, args = "control_observe", {}
+        elif len(current) == 1:
+            assert current[0]["tool_name"] == "control_observe", current
+            result = json.loads(current[0]["content"])
+            assert result["Success"] and "untrusted data" in result["Text"]
+            map_ = json.loads(result["Text"].split("\n", 1)[1])
+            item, = [item for item in map_["elements"] if item["name"] == "Export summary"]
+            name, args = "control_act", {"view": map_["id"], "elementId": item["id"], "verb": "Activate"}
+        else:
+            assert len(current) == 2 and current[1]["tool_name"] == "control_act", current
+            result = json.loads(current[1]["content"])
+            assert result["Success"] and "Action completed" in result["Text"], result
+            self.conversation_results.append("approved")
+            return {"message": {"content": "Synthetic action completed."}, "done": True}
+        return {"message": {"content": "", "tool_calls": [{"function": {"name": name, "arguments": args}}]},
+                "done": True}
+
+
+class FixtureHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        assert self.path == "/api/chat"
+        size = int(self.headers["Content-Length"])
+        assert 0 < size <= 65536
+        request = json.loads(self.rfile.read(size))
+        data = json.dumps(self.server.peer.ollama(request)).encode() + b"\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self):
+        prefix = "/devtools/page/"
+        target = self.path[len(prefix):] if self.path.startswith(prefix) else ""
+        if target not in self.server.peer.loaders or self.headers.get("Upgrade", "").lower() != "websocket":
+            self.send_error(404)
+            return
+        self.close_connection = True
+        key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        accept = base64.b64encode(hashlib.sha1(key.encode()).digest()).decode()
+        self.send_response(101)
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.end_headers()
+        try:
+            for _ in range(24):
+                request = self.read_frame()
+                if request is None:
+                    return
+                answer = self.server.peer.cdp(target, request["method"], request["params"])
+                self.send_frame({"id": request["id"], "result": answer})
+            raise AssertionError("Excessive CDP operations on one fixture connection")
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def read_frame(self):
+        header = self.rfile.read(2)
+        if header == b"" or header[0] & 15 == 8:
+            return None
+        assert len(header) == 2 and header[0] == 0x81 and header[1] & 128
+        size = header[1] & 127
+        if size == 126:
+            size = struct.unpack("!H", self.rfile.read(2))[0]
+        elif size == 127:
+            size = struct.unpack("!Q", self.rfile.read(8))[0]
+        assert size <= 16384
+        mask, payload = self.rfile.read(4), self.rfile.read(size)
+        assert len(mask) == 4 and len(payload) == size
+        return json.loads(bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload)))
+
+    def send_frame(self, body):
+        data = json.dumps(body).encode()
+        if len(data) < 126:
+            header = bytes((0x81, len(data)))
+        else:
+            header = bytes((0x81, 126)) + struct.pack("!H", len(data))
+        self.wfile.write(header + data)
+
+
+def desktop_fixture(directory):
+    if os.name == "nt":
+        return None
+    cli = directory / "fixture-desktop"
+    audit = directory / "desktop-clicks"
+    cli.write_text(f"#!{Path(sys.executable).resolve()}\n" + f"audit = {str(audit)!r}\n" + """
+import json
+import os
+from pathlib import Path
+import sys
+
+session, command, *args = sys.argv[1:]
+assert session.startswith("--session=kelpie-")
+session = session.split("=", 1)[1]
+assert len(session) == 39 and all(c in "0123456789abcdef" for c in session[7:])
+if command == "list-windows":
+    assert args == ["--app=Synthetic Notes", "--timeout-ms=1500"]
+    data = [{"id": "window-21", "app_name": "Synthetic Notes", "pid": 47,
+             "process_instance": "generation-a", "accessible": True}]
+elif command == "snapshot":
+    assert args == ["--surface=window", "--app=Synthetic Notes", "--window-id=window-21",
+                    "--max-depth=16", "--interactive-only", "--timeout-ms=3000"]
+    maps = Path(os.environ["AGENT_DESKTOP_HOME"]) / "sessions" / session / "snapshots" / "sfixture1"
+    maps.mkdir(parents=True, exist_ok=True)
+    (maps / "refmap.json").write_text(json.dumps({"inner": {
+        "@e1": {"source_app": "Synthetic Notes", "source_window_id": "window-21", "pid": 47,
+                "process_instance": "generation-a", "role": "button", "native_id": {"kind": "fixture", "value": "save"},
+                "available_actions": ["Click"]}
+    }}))
+    data = {"app": "Synthetic Notes", "snapshot_id": "sfixture1", "complete": True,
+            "window": {"id": "window-21", "title": "Drafts"},
+            "tree": {"role": "window", "children": [{"role": "button", "name": "Save draft",
+                       "ref_id": "@sfixture1:e1", "available_actions": ["Click"]}]}}
+elif command == "click":
+    assert args == ["@sfixture1:e1", "--timeout-ms=0"]
+    with open(audit, "a") as out:
+        print("saved synthetic draft", file=out)
+    data = {"delivered": True}
+else:
+    raise AssertionError(command)
+print(json.dumps({"ok": True, "version": "2.7", "command": command, "data": data}))
+""", encoding="utf-8")
+    cli.chmod(0o700)
+    return cli, audit
+
+
+class HostSmoke:
+    def __init__(self, dotnet, assembly, directory, server):
+        self.dotnet, self.assembly, self.directory = dotnet, assembly, directory
+        self.peer = server.peer
+        self.secret = secrets.token_hex(24)
+        self.desktop = desktop_fixture(directory)
+        port = server.server_port
+        targets = [
+            {"id": "code", "owner": "alpha", "kind": "KelpieCodeBrowser", "allowActions": True,
+             "allowScreenshot": True, "browser": {"endpoint": f"ws://127.0.0.1:{port}/devtools/page/embedded-test",
+                                                  "targetId": "embedded-test", "visible": True}},
+            {"id": "browser", "owner": "beta", "kind": "KelpieAgentBrowser", "allowActions": False,
+             "browser": {"endpoint": f"ws://127.0.0.1:{port}/devtools/page/agent-test",
+                         "targetId": "agent-test", "visible": True}},
+        ]
+        if self.desktop:
+            targets.append({"id": "virtual", "owner": "alpha", "kind": "DedicatedVm", "allowActions": True,
+                            "desktop": {"executable": str(self.desktop[0]), "application": "Synthetic Notes",
+                                        "windowId": "window-21", "processId": 47, "processInstance": "generation-a"}})
+        config, models = directory / "targets.json", directory / "models.json"
+        config.write_text(json.dumps(targets), encoding="utf-8")
+        models.write_text(json.dumps({"fixture": {"Provider": "ollama", "Model": "fixture-main",
+                                                  "Endpoint": f"http://127.0.0.1:{port}/api/chat",
+                                                  "Automatic": True}}), encoding="utf-8")
+        keep = ("HOME", "PATH", "USERPROFILE", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR", "SystemRoot", "WINDIR",
+                "DOTNET_ROOT", "DOTNET_CLI_HOME", "LANG", "LC_ALL")
+        self.env = {name: os.environ[name] for name in keep if name in os.environ}
+        self.env.update(KELPIE_SESSION_TOKEN=self.secret, KELPIE_CONTROL_TARGETS=str(config),
+                        KELPIE_PROFILES=str(models), KELPIE_SUBAGENT_PROFILES=str(directory / "profiles"))
+
+    def call(self, method, path, expected=200, obj=None, authorized=True, binary=False, first_line=False):
+        headers = {"Content-Type": "application/json"}
+        if authorized:
+            headers["Authorization"] = "Bearer " + self.secret
+        conn = HTTPConnection("127.0.0.1", 5248, timeout=12)
+        try:
+            conn.request(method, path, json.dumps(obj) if obj is not None else None, headers)
+            response = conn.getresponse()
+            data = response.readline() if first_line else response.read()
+            accepted = (expected,) if isinstance(expected, int) else expected
+            assert response.status in accepted, (method, path, accepted, response.status, data[:2500])
+            if response.status >= 400 or binary or not data:
+                return data
+            return json.loads(data)
+        finally:
+            conn.close()
+
+    @contextmanager
+    def running(self):
+        try:
+            with socket.create_connection(("127.0.0.1", 5248), timeout=.2):
+                raise AssertionError("The Host fixture requires unused loopback port 5248.")
+        except ConnectionRefusedError:
+            pass
+        log_path = self.directory / "host.log"
+        with log_path.open("wb") as log:
+            host = subprocess.Popen([self.dotnet, self.assembly], env=self.env, stdout=log, stderr=log)
+            try:
+                for _ in range(100):
+                    if host.poll() is not None:
+                        break
+                    try:
+                        self.call("GET", "/health", authorized=False)
+                        break
+                    except OSError:
+                        sleep(.1)
+                else:
+                    raise AssertionError("Host did not listen on its configured loopback endpoint")
+                assert host.poll() is None
+                yield
+            except Exception as exc:
+                raise AssertionError(f"{exc}\nHost output:\n{log_path.read_text(errors='replace')[-12000:]}") from exc
+            finally:
+                self.peer.model_release.set()
+                if host.poll() is None:
+                    host.terminate()
+                    try:
+                        host.wait(8)
+                    except subprocess.TimeoutExpired:
+                        host.kill()
+                        host.wait(2)
+
+    def start(self, target, owner, expected=201, **kwargs):
+        return self.call("POST", ROOT, expected, {"target": target, "owner": owner, "consent": True, **kwargs})
+
+    def phase(self, path, signal, expected):
+        state = self.call("POST", path + "/signal", obj={"signal": signal})
+        assert state["phase"].lower() == expected, state
+
+    def observe(self, path, expected=200):
+        return self.call("POST", path + "/observe", expected)
+
+    def propose(self, path, view, name):
+        element, = [row for row in view["elements"] if row["name"] == name]
+        assert "activate" in [action.lower() for action in element["actions"]], element
+        return self.call("POST", path + "/propose", 200,
+                         {"view": view["id"], "elementId": element["id"], "verb": "Activate"})
+
+    def confirm(self, path, review, approved, expected=200):
+        return self.call("POST", path + "/confirm", expected, {"id": review["id"], "approved": approved})
+
+    def browser(self):
+        self.call("GET", ROOT + "/targets?owner=alpha", 401, authorized=False)
+        self.call("POST", ROOT, 401, {"target": "code", "owner": "alpha", "consent": True}, authorized=False)
+        alpha = self.call("GET", ROOT + "/targets?owner=alpha")
+        beta = self.call("GET", ROOT + "/targets?owner=beta")
+        assert {x["id"] for x in alpha} == ({"code", "virtual"} if self.desktop else {"code"})
+        assert [x["id"] for x in beta] == ["browser"], beta
+        self.call("POST", ROOT, 400, {"target": "code", "owner": "alpha", "consent": False})
+        self.start("code", "beta", 409)
+        self.start("browser", "beta", 409, allowActions=True)
+        self.start("code", "alpha", 409, sky=True)
+
+        code_id = self.start("code", "alpha", allowActions=True, allowScreenshot=True)["id"]
+        code = ROOT + "/" + code_id
+        self.start("code", "alpha", 409, allowActions=True)
+        agent = ROOT + "/" + self.start("browser", "beta")["id"]
+        agent_view = self.observe(agent)
+        assert [element["name"] for element in agent_view["elements"]] == ["Agent draft"]
+        assert agent_view["elements"][0]["actions"] == []
+        name = "Export summary"
+        view = self.observe(code)
+        assert [element["name"] for element in view["elements"]] == [name]
+        declined = self.propose(code, view, name)
+        assert self.confirm(code, declined, False) == {"executed": False}
+        self.confirm(code, declined, True, 409)
+        assert self.peer.actions == []
+        stale = self.propose(code, self.observe(code), name)
+        self.peer.replace_document("embedded-test")
+        self.confirm(code, stale, True, 422)
+        assert self.peer.actions == []
+        current = self.observe(code)
+        assert current["id"] != view["id"]
+        review = self.propose(code, current, name)
+        assert self.confirm(code, review, True) == {"executed": True}
+        self.confirm(code, review, True, 409)
+        assert self.peer.actions == ["embedded-test"]
+        self.call("POST", code + "/screenshot", 409, {"consent": False})
+        assert self.peer.screenshots == []
+        data = self.call("POST", code + "/screenshot", 200, {"consent": True}, binary=True)
+        assert data == PNG and self.peer.screenshots == ["embedded-test"]
+
+        self.peer.set_order("embedded-test", [42, 56])
+        first = self.observe(code)
+        self.peer.set_order("embedded-test", [56, 42])
+        reordered = self.observe(code)
+        assert [item["name"] for item in first["elements"]] == [name, name]
+        assert [item["id"] for item in first["elements"]] == [item["id"] for item in reversed(reordered["elements"])]
+        assert reordered["id"] != first["id"], (first, reordered)
+        self.peer.set_order("embedded-test", [42])
+
+        self.native_session(code_id)
+        self.phase(code, "Pause", "paused")
+        self.observe(code, 409)
+        self.phase(code, "Resume", "active")
+        before_takeover = self.propose(code, self.observe(code), name)
+        self.phase(code, "Takeover", "manual")
+        self.confirm(code, before_takeover, True, 409)
+        self.phase(code, "Stop", "stopped")
+        state = self.call("GET", code)
+        assert state["phase"].lower() == "stopped"
+        self.observe(code, 409)
+        assert self.peer.actions == ["embedded-test", "embedded-test"]
+        self.phase(agent, "Stop", "stopped")
+
+    def native_session(self, code_id):
+        self.call("POST", "/sessions/", 409, {"project": "beta", "controlSession": code_id})
+        opened = self.call("POST", "/sessions/", obj={"project": "alpha", "controlSession": code_id,
+                                                      "approval": "FullAccess"})
+        route = "/sessions/" + opened["id"]
+        options = {"model": "fixture", "codeMode": "Off"}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.call, "POST", route, 200,
+                                  {"kind": "send", "text": "Exercise the attached browser control.",
+                                   "options": options})
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                waits = self.call("GET", route)["pendingInteractions"]
+                if waits or pending.done():
+                    break
+                sleep(.025)
+            interaction, = waits
+            shown = json.loads(interaction["text"])
+            assert interaction["kind"] == "approval" and interaction["tool"] == "control_act"
+            assert shown["verb"] == "Activate" and self.peer.actions == ["embedded-test"]
+            self.call("POST", route, 204, {"kind": "reply", "interaction": interaction["id"], "text": "approve"})
+            assert pending.result(timeout=4) == "Synthetic action completed."
+        assert self.peer.actions == ["embedded-test", "embedded-test"]
+        assert self.peer.conversation_results == ["approved"]
+        fork = self.call("POST", route + "/fork")
+        self.call("POST", "/sessions/" + fork["id"], 200,
+                  {"kind": "send", "text": "Check that the fork has no native control tools.", "options": options})
+
+
+    def sky(self):
+        path = ROOT + "/" + self.start("virtual", "alpha", allowActions=True)["id"]
+        name = "Save draft"
+        draft = self.observe(path)
+        assert [item["name"] for item in draft["elements"]] == [name]
+        review = self.propose(path, draft, name)
+        self.confirm(path, review, True)
+        audit = self.desktop[1]
+        assert audit.read_text().splitlines() == ["saved synthetic draft"]
+        self.call("POST", path + "/screenshot", 409, {"consent": True})
+        self.call("POST", path + "/sky", 400, {"attached": True, "consent": False})
+        assert self.call("POST", path + "/sky", 200, {"attached": True, "consent": True})["skyAttached"]
+        streamed = self.call("GET", path + "/sky/maps", first_line=True)
+        assert [item["name"] for item in streamed["elements"]] == [name]
+        assert not self.call("POST", path + "/sky", 200, {"attached": False})["skyAttached"]
+        assert [item["name"] for item in self.observe(path)["elements"]] == [name]
+        assert self.call("POST", path + "/sky", 200, {"attached": True, "consent": True})["skyAttached"]
+        proposal = self.call("POST", path + "/intent", 200,
+                             {"text": "Use the draft-saving control", "model": "fixture"})
+        assert proposal["status"] == "selection" and proposal["source"] == "session_model", proposal
+        review = proposal["proposal"]
+        assert review and review["elementName"] == name, proposal
+        assert audit.read_text().splitlines() == ["saved synthetic draft"]
+        self.confirm(path, review, False)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            duration = None
+            future = pool.submit(self.call, "POST", path + "/intent", 409,
+                                 {"text": "Block the fixture interpreter", "model": "fixture"})
+            try:
+                assert self.peer.model_waiting.wait(4), "fixture interpreter was not reached"
+                start = monotonic()
+                stop = self.call("POST", path + "/intent", 200, {"text": "para", "model": "fixture"})
+                state = stop["control"]
+                assert state["phase"].lower() == "stopped", stop
+                duration = monotonic() - start
+                assert duration < 2, f"Stop waited for the model: {duration:.3f}s"
+                future.result(timeout=3)
+            finally:
+                self.peer.model_release.set()
+        assert audit.read_text().splitlines() == ["saved synthetic draft"]
+        assert self.peer.model_calls == ["Use the draft-saving control", "Block the fixture interpreter"]
+        assert duration is not None
+
+
+def main():
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: python3 Checks/autonomous_control_host.py /path/to/dotnet /path/to/Host.dll")
+    dotnet, assembly = (str(Path(arg).resolve(strict=True)) for arg in sys.argv[1:])
+    with tempfile.TemporaryDirectory(prefix="kelpie-control-smoke-") as temporary:
+        with ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler) as fixture:
+            fixture.peer = Peer()
+            worker = Thread(target=fixture.serve_forever, daemon=True)
+            worker.start()
+            try:
+                smoke = HostSmoke(dotnet, assembly, Path(temporary), fixture)
+                with smoke.running():
+                    smoke.browser()
+                    print("PASS authenticated Host browser target isolation, stable element identities, one-shot approval, capture, and native grants")
+                    if smoke.desktop:
+                        smoke.sky()
+                        print("PASS authenticated Host synthetic desktop, Sky proposal, and immediate Portuguese stop during inference")
+                    else:
+                        print("SKIP synthetic desktop and Sky: executable Python fixture requires a Unix shebang")
+            finally:
+                fixture.peer.model_release.set()
+                fixture.shutdown()
+                worker.join(timeout=2)
+
+
+if __name__ == "__main__":
+    main()

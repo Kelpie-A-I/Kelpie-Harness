@@ -617,3 +617,7 @@ Explicitly select a compatible model when switching across modalities.
 
 See [task observability](task-observability.md) for the authenticated task
 list, retained timeline, and per-task/session provider usage endpoints.
+
+## Autonomous control
+
+See the [control target, lease, and Sky API contract](autonomous-control.md).
