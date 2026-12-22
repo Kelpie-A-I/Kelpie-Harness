@@ -25,7 +25,8 @@ public sealed partial class Session
     }
 
     private Session? coordinator;
-    private sealed record Completed(string Role, string Model, SessionState State, bool ReadOnly, Sandbox? Tree, Guid? TreeId);
+    private sealed record Completed(string Role, string Model, SessionState State, bool ReadOnly, Sandbox? Tree, Guid? TreeId,
+        string? ProfileId = null, Guid? ProfileRevision = null);
     private readonly ConcurrentDictionary<Guid, Completed> reports = new();
     private int delegated;
     private static readonly AsyncLocal<Guid?> currentChild = new();
@@ -51,7 +52,7 @@ public sealed partial class Session
             task.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(task.GetString()) ||
             task.GetString()!.Length > 12000) return Fail("Expected a non-empty task of at most 12000 characters.");
         var fields = root.EnumerateObject().Select(x => x.Name).ToArray();
-        if (fields.Distinct().Count() != fields.Length || fields.Any(x => x is not ("task" or "role" or "model" or "resume")))
+        if (fields.Distinct().Count() != fields.Length || fields.Any(x => x is not ("task" or "role" or "model" or "resume" or "profile")))
             return Fail("Unknown or duplicate delegation field.");
         Completed? resume = null;
         if (root.TryGetProperty("resume", out var previous))
@@ -62,36 +63,92 @@ public sealed partial class Session
                 var saved = options.RetainSubagents ? Retained()?.FirstOrDefault(x => x.Id == priorId) : null;
                 if (saved == null) return Fail("Unknown completed subagent.");
                 if (saved.WorktreeId != null) return Fail("Review the isolated worktree before starting another worker.");
-                resume = new(saved.Role, saved.Model, saved.State, true, null, null);
+                resume = new(saved.Role, saved.Model, saved.State, true, null, null, saved.ProfileId, saved.ProfileRevision);
             }
         }
-        var allowed = options.SubagentModels is { Length: > 0 } list ? list : [options.Model!];
-        var selected = root.TryGetProperty("model", out var requested) ? requested.GetString() : resume?.Model ?? allowed[0];
-        if (selected == null || !allowed.Contains(selected)) return Fail("Subagent model unavailable.");
-        var role = root.TryGetProperty("role", out var kind) ? kind.GetString() : resume?.Role ?? "explore";
+        string? requestedModel = root.TryGetProperty("model", out var requested) ? requested.GetString() : null;
+        string? requestedRole = root.TryGetProperty("role", out var kind) ? kind.GetString() : null;
+        string? requestedProfile = root.TryGetProperty("profile", out var profileId) ? profileId.GetString() : null;
+        if (root.TryGetProperty("model", out _) && requestedModel == null ||
+            root.TryGetProperty("role", out _) && requestedRole == null ||
+            root.TryGetProperty("profile", out _) && requestedProfile == null ||
+            requestedProfile != null && requestedRole != null)
+            return Fail("Specify a profile ID or a legacy role.");
+        string? selected, role, instruction;
+        bool allowWrites, requireSource;
+        var catalog = subagentProfiles?.Invoke();
+        SubagentProfile? profile = null;
+        if (catalog != null)
+        {
+            if (!catalog.Enabled) return Fail("Delegation disabled.");
+            if (requestedProfile != null)
+                profile = catalog.Find(requestedProfile);
+            else if (requestedRole != null)
+                profile = catalog.Find(requestedRole, alias: true);
+            else if (resume?.ProfileId is string savedProfile)
+                profile = catalog.Find(savedProfile);
+            else
+                profile = catalog.Find(resume?.Role ?? "explore", alias: true);
+
+            if (profile is { Enabled: false } || requestedProfile != null && profile == null ||
+                resume?.ProfileId != null && profile == null)
+                return Fail("Subagent profile unavailable.");
+            if (profile != null)
+            {
+                selected = AuthorizedProfileModel(profile, options);
+                if (selected == null || requestedModel != null && requestedModel != selected)
+                    return Fail("The profile's model is unavailable or cannot be overridden.");
+                if (resume?.ProfileId != null && (resume.ProfileId != profile.Id || resume.ProfileRevision != profile.Revision))
+                    return Fail("The subagent profile changed; start a fresh task.");
+                role = profile.LegacyRole ?? profile.Id;
+                instruction = profile.Instructions;
+                allowWrites = profile.AllowWrites;
+                requireSource = profile.RequireSource;
+            }
+            else
+            {
+                role = requestedRole ?? resume?.Role;
+                instruction = role == null ? null : options.SubagentRoles?.GetValueOrDefault(role);
+                if (instruction == null) return Fail("Subagent profile unavailable.");
+                selected = LegacyModel(requestedModel, resume, options);
+                allowWrites = requireSource = false;
+            }
+        }
+        else
+        {
+            if (requestedProfile != null || resume?.ProfileId != null) return Fail("Subagent profile unavailable.");
+            selected = LegacyModel(requestedModel, resume, options);
+            role = requestedRole ?? resume?.Role ?? "explore";
+            var legacy = SubagentTemplate.FindLegacy(role);
+            instruction = legacy?.Instructions ?? options.SubagentRoles?.GetValueOrDefault(role);
+            allowWrites = legacy?.AllowWrites == true;
+            requireSource = legacy?.RequireSource == true;
+        }
+        if (instruction == null) return Fail("Unknown subagent role.");
+        if (selected == null) return Fail("Subagent model unavailable.");
         if (resume != null && (resume.Role != role || resume.Model != selected))
             return Fail("A resumed agent must keep its role and model.");
-        var instruction = role switch
-        {
-            "explore" => "Investigate the task. Cite paths, observations and unresolved questions.",
-            "review" => "Review the requested work. Prioritize concrete defects, evidence and missing tests.",
-            "worker" => "Complete the assigned task within your permissions. Report changes and verification.",
-            _ => role == null ? null : options.SubagentRoles?.GetValueOrDefault(role)
-        };
-        if (instruction == null) return Fail("Unknown subagent role.");
         var owner = coordinator ?? this;
         if (Interlocked.Increment(ref owner.delegated) > options.MaxSubagents) return Fail("Delegation limit reached.");
 
         var id = Guid.NewGuid();
         var assignment = task.GetString()!;
         if (call.Name == "subagent")
-            return await RunChildAsync(id, assignment, role!, instruction, selected, call, options, resume, parent);
-        jobs[id] = RunChildAsync(id, assignment, role!, instruction, selected, call, options, resume, active!.Token);
+            return await RunChildAsync(id, assignment, role!, instruction, selected, allowWrites, requireSource, profile, call, options, resume, parent);
+        jobs[id] = RunChildAsync(id, assignment, role!, instruction, selected, allowWrites, requireSource, profile, call, options, resume, active!.Token);
         return new(call.Id, true, JsonSerializer.Serialize(new { id }));
     }
 
+    private static string? LegacyModel(string? requested, Completed? resume, TurnOptions options)
+    {
+        var allowed = options.SubagentModels is { Length: > 0 } models ? models : [options.Model!];
+        string selected = requested ?? resume?.Model ?? allowed[0];
+        return allowed.Contains(selected, StringComparer.Ordinal) ? selected : null;
+    }
+
     private async Task<Result> RunChildAsync(Guid id, string assignment, string role, string instruction,
-        string selected, ReadCall call, TurnOptions options, Completed? resume, CancellationToken parent)
+        string selected, bool allowWrites, bool requireSource, SubagentProfile? profile, ReadCall call,
+        TurnOptions options, Completed? resume, CancellationToken parent)
     {
         Result Fail(string reason) => new(call.Id, false, reason);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(parent);
@@ -112,9 +169,14 @@ public sealed partial class Session
             await EmitAsync(new("subagent_queued", role!, Call: call, SubagentId: id));
             await gate.WaitAsync(stop.Token);
             entered = true;
+            var currentCatalog = subagentProfiles?.Invoke();
+            if (currentCatalog is { Enabled: false } || profile != null &&
+                (currentCatalog?.Find(profile.Id) is not { Enabled: true } current ||
+                    current.Revision != profile.Revision || AuthorizedProfileModel(current, options) != selected))
+                return Fail("Subagent profile no longer available.");
             await EmitAsync(new("subagent_start", role!, Call: call, SubagentId: id));
-            var readOnly = resume?.ReadOnly == true || call.Name == "subagent_start" || options.ReadOnly || !options.AllowSubagentWrites || role != "worker";
-            bool requireSource = role == "explore" &&
+            var readOnly = resume?.ReadOnly == true || call.Name == "subagent_start" || options.ReadOnly || !options.AllowSubagentWrites || !allowWrites;
+            requireSource &=
                 (workspace.Isolation.Root != null || workspace.Catalog(true).Any());
             var evidence = new ConcurrentQueue<string>();
             bool retried = false;
@@ -136,12 +198,13 @@ public sealed partial class Session
                 treeId = id;
                 await EmitAsync(new("subagent_worktree", id.ToString("N"), SubagentId: id));
             }
-            var child = new Session(models, workspace.ForSubagent(tree), advisor, skills, hooks: hooks, archive: archive)
+            var child = new Session(models, workspace.ForSubagent(tree), advisor, skills, hooks: hooks, archive: archive,
+                subagentProfiles: subagentProfiles)
                 { inheritedBudget = budget, team = team, identity = id.ToString(), coordinator = owner };
             CopyDecisionPoliciesTo(child);
             if (resume != null) child.Restore(resume.State);
             if (options.RetainSubagents)
-                child.TurnCommitted += state => Remember(new(id, role, selected, state, treeId));
+                child.TurnCommitted += state => Remember(new(id, role, selected, state, treeId, profile?.Id, profile?.Revision));
             await EmitAsync(new("subagent_model", selected, SubagentId: id));
             using var events = child.Subscribe(activity =>
             {
@@ -190,12 +253,12 @@ public sealed partial class Session
             if (requireSource && evidence.IsEmpty)
                 return Fail("Unverified investigation: no successful source inspection. Check the resource directly.");
             var overlaps = treeId is Guid key ? await workspace.Isolation.Trees!.OverlapAsync(key, stop.Token) : null;
-            reports[id] = new(role, selected, child.Capture(), readOnly, tree, treeId);
+            reports[id] = new(role, selected, child.Capture(), readOnly, tree, treeId, profile?.Id, profile?.Revision);
             status = "completed";
             var report = await ProjectReport(final.Text, assignment, options, stop.Token);
             return new(call.Id, true, JsonSerializer.Serialize(new
             {
-                id, role, model = selected, readOnly, treeId, overlaps, sources = evidence.Take(16).ToArray(), report,
+                id, role, profile = profile?.Id, model = selected, readOnly, treeId, overlaps, sources = evidence.Take(16).ToArray(), report,
                 truncated = final.Text.Length > report.Length,
                 originalLength = final.Text.Length,
                 failedTools = child.History.OfType<Result>().Count(r => !r.Success)

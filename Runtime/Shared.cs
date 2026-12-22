@@ -32,13 +32,14 @@ public sealed partial class Conversation
     public Conversation(string project, ModelCatalog models, IReadOnlyDictionary<string, ReadGrant> grants,
         ApprovalMode mode = ApprovalMode.Ask, IDecisionModel? advisor = null,
         IReadOnlyDictionary<string, Skill>? skills = null, Sandbox? sandbox = null,
-        IReadOnlyList<ScriptModel>? scriptModels = null, ToolArchive? archive = null)
+        IReadOnlyList<ScriptModel>? scriptModels = null, ToolArchive? archive = null,
+        Func<SubagentCatalog>? subagentProfiles = null)
     {
         branchModels = models;
         var granted = new Dictionary<string, ReadGrant>(grants, StringComparer.Ordinal);
         var catalog = skills?.ToDictionary();
         var configuredModels = scriptModels?.ToArray();
-        createBranch = () => new Conversation(project, models, granted, mode, advisor, catalog, sandbox, configuredModels, archive)
+        createBranch = () => new Conversation(project, models, granted, mode, advisor, catalog, sandbox, configuredModels, archive, subagentProfiles)
             { ScriptDecisionAuthorization = ScriptDecisionAuthorization };
         Project = project;
         Approval = mode;
@@ -55,7 +56,8 @@ public sealed partial class Conversation
             CanAuthorizeScriptDecisions = provider => ScriptDecisionAuthorization?.MayAllow(provider) ?? true,
             DecisionCacheVersion = () => ScriptDecisionAuthorization == null ? "" : ScriptDecisionAuthorization.ResourceVersion
         };
-        Agent = new Session(models, Permissions, advisor, skills, activity => Publish(activity, null), archive: archive);
+        Agent = new Session(models, Permissions, advisor, skills, activity => Publish(activity, null), archive: archive,
+            subagentProfiles: subagentProfiles);
     }
 
     public Conversation Fork()

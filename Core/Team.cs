@@ -46,12 +46,14 @@ public sealed partial class Session
     private string identity = "parent";
     private readonly ConcurrentDictionary<Guid, Task<Result>> jobs = new();
 
-    internal static void AddTeamTools(Dictionary<string, string> catalog, TurnOptions options)
+    internal static void AddTeamTools(Dictionary<string, string> catalog, TurnOptions options, bool managed = false)
     {
         if (options.MaxSubagents > 0)
         {
-            catalog["subagent"] = DelegationHelp;
-            catalog["subagent_start"] = "Start a read-only background task. Returns an ID. " + DelegationHelp;
+            string help = managed ? ProfileHelp : DelegationHelp;
+            catalog["subagent"] = help;
+            catalog["subagent_start"] = "Start a read-only background task. Returns an ID. " + help;
+            if (managed) catalog["subagent_profiles"] = "List currently eligible reusable subagent profiles with {}.";
             catalog["subagent_status"] = "List background child IDs and completion state with {} without collecting results.";
             catalog["subagent_wait"] = "Wait for a background report by {id}. Collect before answering.";
             catalog["subagent_report"] = "Read the original text of your completed child by {id,offset?,limit?}.";

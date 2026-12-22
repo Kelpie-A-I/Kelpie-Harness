@@ -133,6 +133,7 @@ await DecisionChecks.Run(Check, false);
 await Integration.Run(Check);
 await WindowChecks.Run(Check);
 await SubagentChecks.Run(Check);
+await SubagentProfileChecks.Run(Check);
 await Workflows.Recovery(Check);
 await Profiles.Run(Check);
 await Subscriptions.Run(Check);

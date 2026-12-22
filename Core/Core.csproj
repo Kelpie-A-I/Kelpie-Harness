@@ -5,4 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup><InternalsVisibleTo Include="Checks" /><InternalsVisibleTo Include="Runtime" /></ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="SubagentProfiles/*.md" LogicalName="Kelpie.SubagentProfiles.%(Filename).md" />
+  </ItemGroup>
 </Project>
