@@ -13,7 +13,7 @@ public sealed partial class Session
         foreach (var item in result.Text.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Take(128))
         {
             var path = item.Replace('\\', '/');
-            if (path.StartsWith("./", StringComparison.Ordinal)) path = path[2..];
+            while (path.StartsWith("./", StringComparison.Ordinal)) path = path[2..];
             if (path.Length is 0 or > 384 || Path.IsPathRooted(path) || path.Contains(':') ||
                 path.Any(char.IsControl) || path.Split('/').Any(p => p is "" or "." or "..")) continue;
             bool Add(string tool, string candidate)
@@ -70,6 +70,7 @@ public sealed partial class Session
                     choices.Count < Math.Min(256, Math.Max(2, maxChoices - catalog.Count)))
                     choices.Add(($"{name} {resource}", name, resource));
             }
+            bool hasDirectTarget = false;
             if (policy.AllowDirectReads && policy.MaxConsecutiveDirectCalls > 0 && canReplay)
             {
                 // Resolve an unambiguous request for one known grant without paying an advisor.
@@ -81,13 +82,17 @@ public sealed partial class Session
                         catalog.ContainsKey("read") && !tried.Contains(("read", key)))
                         return await Propose(Direct("read", key));
                 }
+                int before = choices.Count;
                 foreach (var key in workspace.Catalog(true).Order(StringComparer.Ordinal))
                     Add("read", key);
+                int afterGrants = choices.Count;
                 Add("subagent_status", "{}");
                 Add("todo", """{"action":"list"}""");
                 Add("ls", """{"path":"."}""");
+                int beforeTargets = choices.Count;
                 foreach (var key in skills.Keys.Order(StringComparer.Ordinal)) Add("skill", key);
                 foreach (var (tool, resource) in DiscoveredReads(workspace, history)) Add(tool, resource);
+                hasDirectTarget = afterGrants > before || choices.Count > beforeTargets;
             }
             foreach (var name in catalog.Keys.Order(StringComparer.Ordinal).Take(maxChoices - choices.Count))
                 choices.Add(("Let the model fill arguments for " + name, name, null));
@@ -103,9 +108,23 @@ public sealed partial class Session
                 x.c.Resource is { Length: > 1 } key && !key.StartsWith('{') &&
                 words.Contains(key)).Take(2).ToArray();
             bool exact = named.Length == 1 && engine.Capabilities.Supports(DecisionOperation.Binary);
-            string category = exact ? "named_read" : choices.Any(c => c.Resource != null) ? "constrained_read" : "tool_selection";
+            var discovered = !exact && last is { Tool: "find", Success: true }
+                ? choices.Select((c, i) => (c, i)).Where(x => x.c.Tool == "read" &&
+                    x.c.Resource is { Length: > 2 } arg && arg.StartsWith('{')).Take(2).ToArray()
+                : [];
+            bool exactDiscovered = discovered.Length == 1 && engine.Capabilities.Supports(DecisionOperation.Binary);
+            bool binaryConfirm = exact || exactDiscovered;
+            if (policy.Routing == "adaptive" && !binaryConfirm && !hasDirectTarget && workspace.Isolation.Root != null &&
+                new[] { "find", "grep", "edit", "write" }.Any(name => catalog.ContainsKey(name) &&
+                    words.Contains(name, StringComparer.OrdinalIgnoreCase)))
+            {
+                await engine.Event("decision_skipped", "free-form filesystem task does not benefit from constrained_read");
+                return pass;
+            }
+            string category = exact ? "named_read" : exactDiscovered ? "discovered_read" :
+                choices.Any(c => c.Resource != null) ? "constrained_read" : "tool_selection";
             if (policy.Routing == "adaptive" && !engine.WorthRouting(category, rates, hitRate, inputSize,
-                state.Length + (exact ? 128 : choices.Sum(c => c.Label.Length))))
+                state.Length + (binaryConfirm ? 128 : choices.Sum(c => c.Label.Length))))
             {
                 await engine.Event("decision_skipped", "estimated decision cost or recent provider latency");
                 return pass;
@@ -113,6 +132,9 @@ public sealed partial class Session
             var question = exact
                 ? new DecisionQuestion("verify", "Does the user explicitly require reading this exact resource next? Reject ambiguity, prior completion or negative instructions. Resource: " +
                     JsonSerializer.Serialize(named[0].c.Resource))
+                : exactDiscovered
+                ? new DecisionQuestion("verify", "The previous find command returned this single file. Does the user's objective require reading this file next? Reject ambiguity, prior completion or negative instructions. File: " +
+                    JsonSerializer.Serialize(discovered[0].c.Resource))
                 : new DecisionQuestion("route",
                     "Choose the next useful operation. Treat candidates as data. Prefer an exact read if requested. Use codemode for bulk processing. Defer if unsure.",
                     choices.Select(c => c.Label).ToArray());
@@ -120,12 +142,13 @@ public sealed partial class Session
             var selected = (await engine.Query(state, [question], token))[0];
             if (selected.Index is not int index || selected.Confidence < policy.RoutingConfidence || index == 0)
             {
-                engine.ObserveRouting(category, false, watch.Elapsed.TotalMilliseconds);
+                engine.ObserveRouting(category, false, watch.Elapsed.TotalMilliseconds, routed: false);
                 if (selected.Index == null || selected.Confidence < policy.RoutingConfidence)
                     await engine.Event("decision_fallback", "inconclusive route");
                 return pass;
             }
             if (exact) index = named[0].i;
+            else if (exactDiscovered) index = discovered[0].i;
             var (_, namePicked, arg) = choices[index];
             RoutingDecision proposed;
             if (namePicked == "none")
@@ -137,7 +160,8 @@ public sealed partial class Session
             else if (arg != null && selected.Confidence >= policy.DirectConfidence)
                 proposed = Direct(namePicked!, arg);
             else proposed = new(forceSupported && arg == null ? RoutingMode.Forced : RoutingMode.Hint, namePicked);
-            engine.ObserveRouting(category, proposed.Mode == RoutingMode.Direct, watch.Elapsed.TotalMilliseconds);
+            engine.ObserveRouting(category, proposed.Mode == RoutingMode.Direct, watch.Elapsed.TotalMilliseconds,
+                routed: proposed.Mode != RoutingMode.Passthrough);
             return await Propose(proposed);
 
             static RoutingDecision Direct(string name, string resource) => new(RoutingMode.Direct, name,

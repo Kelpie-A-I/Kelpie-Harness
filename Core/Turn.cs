@@ -29,7 +29,8 @@ internal static class Turn
         var routing = useLegacyRouting ? advisor.Suggest(Decision.Routing, prompt, candidates, token) : Task.FromResult<string?>(null);
         bool parallel = advisor is IConcurrentDecisions;
         bool needSkill = options.Skills == null && skills.Count > 0;
-        bool needEffort = profile.SupportsReasoning && options.Reasoning == null && supported.Count > 1;
+        bool routeReasoning = options.DecisionPolicy?.RouteReasoning != false;
+        bool needEffort = routeReasoning && profile.SupportsReasoning && options.Reasoning == null && supported.Count > 1;
         Task<string?>? skillTask = null, effortTask = null;
         if (needSkill && needEffort && options.Engine is { MaxQuestionsPerRequest: >= 2 } engine &&
             engine.Capabilities.Supports(DecisionOperation.Choice) &&
@@ -55,7 +56,7 @@ internal static class Turn
             }
         }
         skillTask ??= parallel && needSkill ? SelectSkill() : null;
-        effortTask ??= parallel && profile.SupportsReasoning && options.Reasoning == null ? SelectEffort() : null;
+        effortTask ??= parallel && needEffort ? SelectEffort() : null;
         if (parallel) await Task.WhenAll(new[] { routing, skillTask, effortTask }.OfType<Task<string?>>());
         var first = await routing;
         catalog = catalog.OrderBy(x => x.Key, StringComparer.Ordinal).ToDictionary();
@@ -65,6 +66,8 @@ internal static class Turn
               "For local classification, match likely synonyms and examples of each category, not just category names. " +
               "Return ambiguous inputs alongside partial results so you can resolve them without another read."
             : "\nWhen asked to read a resource, call read with its exact resource key before answering. Use the returned text as evidence.";
+        if (options.CodeMode == CodeExposure.On)
+            text += "\nUse native tools for simple or few-item reads; use codemode for bulk processing or local transformations.";
         text += options.Mode switch
         {
             ActionMode.Ask => "\nAnswer the user's question using read-only investigation. Ask for clarification when needed.",
@@ -112,7 +115,7 @@ internal static class Turn
         string? effort = null;
         if (profile.SupportsReasoning)
         {
-            effort = options.Reasoning ?? await (effortTask ?? SelectEffort());
+            effort = options.Reasoning ?? (needEffort ? await (effortTask ?? SelectEffort()) : null);
         }
         int? budget = null;
         if (effort != null && profile.ThinkingBudgets?.TryGetValue(effort, out var tokens) == true)

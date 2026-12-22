@@ -86,6 +86,8 @@ internal static class MeasureContext
     {
         public long? Milliseconds;
         public int? Classified;
+        public int KeptFull, KeptPreviewOnly, Dropped, Abstained;
+        public object RetentionSummary => new { KeptFull, KeptPreviewOnly, Dropped, Abstained };
         public Task<string?> ChooseAsync(Choice choice, CancellationToken token) => Task.FromResult<string?>(null);
         public async Task<Retention?[]> SelectAsync(string objective, IReadOnlyList<ToolPreview> operations, CancellationToken token)
         {
@@ -93,6 +95,13 @@ internal static class MeasureContext
             var answers = await snap.SelectAsync(objective, operations, token);
             Milliseconds = (Milliseconds ?? 0) + watch.ElapsedMilliseconds;
             Classified = (Classified ?? 0) + answers.Count(x => x != null);
+            foreach (var answer in answers)
+            {
+                if (answer == null) Abstained++;
+                else if (answer.KeepResult) KeptFull++;
+                else if (answer.KeepCall) KeptPreviewOnly++;
+                else Dropped++;
+            }
             return answers;
         }
     }
@@ -180,6 +189,15 @@ internal static class MeasureContext
                     // Optional context decisions may absorb transport failures and fall back.
                     if (meter.LimitReached) throw new RequestLimitException();
                 }
+                catch (ContextOverflowException)
+                {
+                    watch.Stop();
+                    Console.WriteLine(JsonSerializer.Serialize(new { round, mode, overflow = true, meter.Decisions,
+                        decisionMs = observer?.Milliseconds, classified = observer?.Classified,
+                        retention = observer?.RetentionSummary, decisionTokens = meter.DecisionTokens,
+                        totalMs = watch.ElapsedMilliseconds }));
+                    continue;
+                }
                 catch (RequestLimitException)
                 {
                     Console.WriteLine(JsonSerializer.Serialize(new { round, mode, incomplete = "request limit", usages, meter.DecisionTokens }));
@@ -191,8 +209,8 @@ internal static class MeasureContext
                 var usage = new Usage(usages.Sum(x => x.InputTokens), usages.Sum(x => x.OutputTokens), usages.Sum(x => x.CachedTokens));
                 watch.Stop();
                 var values = System.Text.RegularExpressions.Regex.Matches(answer, @"\b\d{6}\b|\?").Select(m => m.Value).ToArray();
-                Console.WriteLine(JsonSerializer.Serialize(new { round, mode, recalls, meter.Decisions, usages, turns = usages.Count, prepared, decisionMs = observer?.Milliseconds,
-                    classified = observer?.Classified, decisionTokens = meter.DecisionTokens, usage, totalMs = watch.ElapsedMilliseconds,
+                Console.WriteLine(JsonSerializer.Serialize(new { round, mode, overflow = false, recalls, meter.Decisions, usages, turns = usages.Count, prepared, decisionMs = observer?.Milliseconds,
+                    classified = observer?.Classified, retention = observer?.RetentionSummary, decisionTokens = meter.DecisionTokens, usage, totalMs = watch.ElapsedMilliseconds,
                     intact, partial, retained, correct = codes.Zip(values).Count(p => p.First == p.Second), values }));
                 if (observer != null && observer.Classified == null) throw new IOException("Decision provider unavailable.");
             }

@@ -95,7 +95,7 @@ internal static class DecisionBenchmark
             Console.WriteLine(JsonSerializer.Serialize(new
             {
                 scenario = scenario.Name, mode, pass, exactAnswer = outcome.Answer.Trim() == scenario.Expected, reads, prompts, requests = limit.Count - start, elapsedMs = outcome.Elapsed.TotalMilliseconds,
-                worker.ReportedUsage, samples = advisor?.Samples, apiCostUsd = (decimal?)null
+                worker.ReportedUsage, decisionUsage = worker.Agent.DecisionUsage, samples = advisor?.Samples, apiCostUsd = (decimal?)null
             }));
         }
         return success ? 0 : 1;

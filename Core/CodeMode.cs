@@ -82,6 +82,8 @@ internal sealed class CodeMode
         Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision, Func<string?>? cacheVersion, ScriptAttemptTrace? trace)
     {
         bool windows = OperatingSystem.IsWindows() && !WslRunner.Enabled;
+        if (!ExecutionRunner.CanIsolateCodeMode())
+            return new(call.Id, false, "Code Mode is unavailable on this host (missing process isolation). Do not retry codemode.");
         if (!windows) ExecutionRunner.RequireProcessIsolation();
         if (OperatingSystem.IsLinux() && !File.Exists("/usr/bin/prlimit"))
             return new(call.Id, false, "Code Mode requires prlimit on Linux.");

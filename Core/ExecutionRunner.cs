@@ -2,6 +2,12 @@ namespace Kelpie;
 
 internal static class ExecutionRunner
 {
+    internal static bool CanIsolateCodeMode() =>
+        WslRunner.Enabled ||
+        (OperatingSystem.IsWindows() && !WslRunner.Enabled) ||
+        (MacRunner.Enabled && File.Exists("/usr/bin/sandbox-exec")) ||
+        (OperatingSystem.IsLinux() && File.Exists("/usr/bin/bwrap") && File.Exists("/usr/bin/prlimit"));
+
     internal static void RequireProcessIsolation()
     {
         if (WslRunner.Enabled) return;

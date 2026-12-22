@@ -43,7 +43,8 @@ internal static class Live
             Console.WriteLine(JsonSerializer.Serialize(new
             {
                 model = SubQ.Savant, decision = SubQ.SnapModel, pass, childRead = reader.HasValue, collected,
-                advisor.Responded, advisor.Effort, conversation.ReportedUsage, session.TokensSpent, budget.Count, watch.ElapsedMilliseconds
+                advisor.Responded, advisor.Effort, conversation.ReportedUsage, session.TokensSpent,
+                decisionUsage = session.DecisionUsage, budget.Count, watch.ElapsedMilliseconds
             }));
             return pass ? 0 : 1;
         }
@@ -55,17 +56,26 @@ internal static class Live
             {
                 ["note"] = new(_ => { reads++; return Task.FromResult("The lighthouse opens at sunrise."); }, false)
             });
-            var session = new Session(models, workspace, advisor);
+            var events = new List<Kelpie.Activity>();
+            var session = new Session(models, workspace, advisor, report: events.Add);
             var watch = Stopwatch.StartNew();
             var start = budget.Count;
             var chunks = await session.RunAsync("Call read on note exactly once. Answer when the lighthouse opens.",
                 new("savant"), token).ToArrayAsync(token);
+            var measured = events.Select(e => e.Measured).OfType<Usage>().ToArray();
             bool pass = reads == 1 && string.Concat(chunks).Contains("sunrise", StringComparison.OrdinalIgnoreCase)
                 && (!enabled || advisor!.Responded);
             Console.WriteLine(JsonSerializer.Serialize(new
             {
                 model = SubQ.Savant, snap = enabled, pass, reads, requests = budget.Count - start,
-                elapsedMs = watch.ElapsedMilliseconds, selectedEffort = advisor?.Effort
+                elapsedMs = watch.ElapsedMilliseconds, selectedEffort = advisor?.Effort,
+                usage = new
+                {
+                    InputTokens = measured.Sum(x => x.InputTokens),
+                    CachedTokens = measured.Sum(x => x.CachedTokens),
+                    OutputTokens = measured.Sum(x => x.OutputTokens)
+                },
+                decisionUsage = session.DecisionUsage
             }));
             if (!pass) return 1;
         }

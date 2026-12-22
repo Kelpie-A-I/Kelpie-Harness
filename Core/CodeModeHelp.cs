@@ -13,6 +13,15 @@ internal static class CodeModeHelp
         string? category = await Decisions.Classify(note, new[] { "Access", "Billing" });
         return category ?? "?";
         """;
+    internal const string BatchExample = """
+        if (!Decisions.Available || !Decisions.Capabilities.Contains("batch")) return "?";
+        var questions = new System.Collections.Generic.List<DecisionQuestion>();
+        var labels = new[] { "Access", "Billing" };
+        foreach (var key in new[] { "first", "second" })
+            questions.Add(new(key, "Classify: " + await Tools.Read(key), labels));
+        var answers = await Decisions.Batch(questions);
+        return string.Join(",", answers.Select(a => a.Index is int i && a.Confidence >= 0.8 ? labels[i] : "?"));
+        """;
     internal const string BinaryExample = """
         if (!Decisions.Available || !Decisions.Capabilities.Contains("evaluate")) return "?";
         bool? relevant = await Decisions.Evaluate("Is this about access?", "Sign-in failed.");
@@ -21,7 +30,7 @@ internal static class CodeModeHelp
 
     internal static string Describe(DecisionEngine? engine)
     {
-        const string tools = "Run a C# async method body without Markdown fences. " +
+        const string tools = "Run a C# async method body without Markdown fences. Keep scripts short and direct without redundant commentary. " +
             "Task<string> Tools.Read(string path); Task<JsonElement> Tools.Call(string name, object? args = null); " +
             "AllTools, SearchTools, Text(value), Store(key, value), Load<T>(key) and return. " +
             "For a collection, read each input once in a single loop. Never sample a key in a separate script when reads are limited. Process all items and return the requested final format in the same script. " +
@@ -32,21 +41,22 @@ internal static class CodeModeHelp
         var help = tools + "\nOptional, host-authorized decision callbacks. " +
             "bool Decisions.Available; string[] Decisions.Capabilities; DecisionUsage Decisions.Usage. " +
             "Check availability and capabilities before use; the host still authorizes each payload. " +
-            "Task<DecisionAnswer[]> Decisions.Batch(DecisionQuestion[] questions, string state = \"\"); " +
+            "Task<DecisionAnswer[]> Decisions.Batch(IEnumerable<DecisionQuestion> questions, string state = \"\"); " +
             "new DecisionQuestion(string Id, string Prompt, string[]? Options = null). " +
             "The answers preserve question order and have string Id, int? Index, double Confidence, string? Fallback. " +
             "An absent Index is inconclusive; check Confidence (at least 0.8) before using an index. ";
         if (operations.HasFlag(DecisionOperation.Choice))
             help += "Choice questions have two or more options; Index is the zero-based option index. " +
-                "Task<string?> Decisions.Choose(string prompt, string[] options); " +
-                "Task<string?> Decisions.Classify(string text, string[] categories). " +
+                "Task<string?> Decisions.Choose(string prompt, IEnumerable<string> options); " +
+                "Task<string?> Decisions.Classify(string text, IEnumerable<string> categories). " +
                 "Both return the selected option text, not its index, or null when inconclusive. Compare the returned string to the labels. " +
-                "\nChoice example (read once):\n" + ChoiceExample;
+                "\nChoice example (read once):\n" + ChoiceExample +
+                "\nBatch example (read once):\n" + BatchExample;
         if (operations.HasFlag(DecisionOperation.Binary))
             help += "\nFor binary questions omit Options; Index 0 is false and 1 is true. " +
                 "Task<bool?> Decisions.Evaluate(string question, string text) returns true, false or null. " +
-                "Task<string[]> Decisions.SelectMany(string prompt, string[] candidates) retains uncertain candidates. " +
-                "Task<string[]> Decisions.Rank(string prompt, string[] candidates) orders by relevance. " +
+                "Task<string[]> Decisions.SelectMany(string prompt, IEnumerable<string> candidates) retains uncertain candidates. " +
+                "Task<string[]> Decisions.Rank(string prompt, IEnumerable<string> candidates) orders by relevance. " +
                 "\nBinary example:\n" + BinaryExample;
         return help + "\nPrefer local C# for exact matches; keep tool results in variables rather than reading them again.";
     }

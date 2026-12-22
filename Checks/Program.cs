@@ -32,6 +32,17 @@ if (args is ["--backend"])
     return;
 }
 
+if (args is ["--subq-routing"])
+{
+    try { Environment.ExitCode = await RoutingLive.Run(); }
+    catch (OperationCanceledException)
+    {
+        Console.Error.WriteLine("Live SubQ routing check canceled or timed out. No automatic replay.");
+        Environment.ExitCode = 1;
+    }
+    return;
+}
+
 if (args is ["--subq" or "--subq-agents"])
 {
     try { Environment.ExitCode = await Live.Run(args[0] == "--subq-agents"); }

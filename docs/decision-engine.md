@@ -16,6 +16,7 @@ Include these fields in a session or goal request. The host accepts the policy o
     "routingConfidence": 0.8,
     "maxConsecutiveDirectCalls": 1,
     "maxRequests": 128,
+    "routeReasoning": true,
     "context": { "strategy": "hybrid" },
     "codeMode": { "enabled": true, "allowScriptDecisions": true, "maxRequests": 16, "maxQuestions": 128, "maxConcurrency": 4 },
     "batch": { "enabled": true, "maxQuestionsPerRequest": 16, "coalesceReadOnlySubagents": false },
@@ -26,7 +27,7 @@ Include these fields in a session or goal request. The host accepts the policy o
 
 Choose `snap` or `jev` with the corresponding host credentials. Omitting the provider keeps the conventional loop. Enabling a provider may send objectives, candidate labels, tool previews, script inputs and evidence to that service. Only enable it for data approved for disclosure. Set `allowScriptDecisions` to false to keep the script callback closed. A read-only worker cannot use it.
 
-Host caps and confidence floors take precedence. Context retention with a decision provider remains opt-in. Omitting the context object uses the active session language model for a rolling checkpoint when necessary; `extractContext` enables decision retention when a compatible advisor is configured. A session cannot override a host's explicit `allowGenerativeSummary: false`. A stricter session can disable routing or direct reads. Routing alone does not control classification, approval, compaction or Goal evaluation. Off takes precedence over shadow, shadow takes precedence over hint, and a session cannot use observation-only mode to apply a route.
+Host caps and confidence floors take precedence. Context retention with a decision provider remains opt-in. Omitting the context object uses the active session language model for a rolling checkpoint when necessary; `extractContext` enables decision retention when a compatible advisor is configured. A session cannot override a host's explicit `allowGenerativeSummary: false`. A stricter session can disable routing, reasoning routing (`routeReasoning: false`), or direct reads. Routing alone does not control classification, approval, compaction or Goal evaluation. Off takes precedence over shadow, shadow takes precedence over hint, and a session cannot use observation-only mode to apply a route. Setting `routeReasoning` to `false` disables automatic `Decision.Reasoning` calls while honoring any explicit `options.Reasoning` value.
 
 ## Tool selection
 

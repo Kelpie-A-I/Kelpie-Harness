@@ -230,6 +230,18 @@ internal static class DecisionChecks
         check(sharedAdvisor.Sizes.SequenceEqual([2]) && tuned.Effort == "high",
             "Independent skill and reasoning choices share one same-state batch");
 
+        var noReasonAdvisor = new NarrowAdvisor(new());
+        var noReasonModel = new Recorder();
+        var noReasonSession = new Session(new("test", new Dictionary<string, ModelProfile>
+            { ["test"] = new(noReasonModel, true, SupportsReasoning: true, Efforts: ["low", "high"]) }),
+            new Workspace(new Dictionary<string, ReadGrant>()), noReasonAdvisor,
+            new Dictionary<string, Skill> { ["research"] = new("one synthetic skill", _ => Task.FromResult("fixture")) });
+        await noReasonSession.RunAsync("Process fixture", new(Model: "test") { DecisionPolicy = new(RouteReasoning: false) }, ct).ToArrayAsync(ct);
+        check(noReasonAdvisor.Sizes.Count == 0 && noReasonModel.Effort == null,
+            "RouteReasoning=false skips automatic Decision.Reasoning without batching it with skill selection");
+        await noReasonSession.RunAsync("Process fixture", new(Model: "test", Reasoning: "low") { DecisionPolicy = new(RouteReasoning: false) }, ct).ToArrayAsync(ct);
+        check(noReasonModel.Effort == "low", "Explicit Reasoning option still applies when RouteReasoning=false");
+
         var reportEngine = new DecisionEngine(new ReportAdvisor(), new(), new(), _ => Task.CompletedTask);
         var originalReport = "opening" + new string('d', 22000) + " RETAIN_EVIDENCE";
         var projectedReport = await Session.ProjectReport(originalReport, "review synthetic evidence",
@@ -265,6 +277,19 @@ internal static class DecisionChecks
             adaptiveEngine.Usage.RoutingHistory is { Count: 2 },
             "Adaptive routing history separates observations per operation category");
 
+        var backoffEngine = new DecisionEngine(advisor, new(), new(), _ => Task.CompletedTask);
+        backoffEngine.ObserveRouting("constrained_read", false, 200, routed: true);
+        backoffEngine.ObserveRouting("constrained_read", false, 200, routed: true);
+        check(backoffEngine.WorthRouting("constrained_read", null, 0, 100, 20),
+            "Active non-direct routes (Forced/None/Hint) keep constrained_read routing enabled");
+        backoffEngine.ObserveRouting("constrained_read", false, 200, routed: false);
+        check(backoffEngine.WorthRouting("constrained_read", null, 0, 100, 20),
+            "constrained_read remains eligible after a single Passthrough attempt");
+        backoffEngine.ObserveRouting("constrained_read", false, 200, routed: false);
+        check(!backoffEngine.WorthRouting("constrained_read", null, 0, 100, 20) &&
+            backoffEngine.WorthRouting("tool_selection", null, 0, 100, 20),
+            "constrained_read backs off after two consecutive Passthrough attempts without affecting tool_selection");
+
         var versions = new DecisionEngine(advisor, new(), new(), _ => Task.CompletedTask);
         foreach (var version in new[] { "v1", "v1", "v2", null, null })
             await versions.Query("", [batch[0]], ct, reusable: true, cacheScope: version);
@@ -279,12 +304,58 @@ internal static class DecisionChecks
         {
             var scope = new Workspace(new Dictionary<string, ReadGrant>(), sandbox: new Sandbox(root: fixtureRoot));
             var candidates = Session.DiscoveredReads(scope, [
-                new Result("find", true, "./source/session.cs\n/elsewhere/rejected.cs\n../parent/rejected.cs", "find"),
+                new Result("find", true, "././source/session.cs\n././root.cs\n/elsewhere/rejected.cs\n../parent/rejected.cs", "find"),
                 new Result("unverified", false, "./other/unverified.cs", "find")
             ]).ToArray();
             check(candidates.Contains(("read", """{"path":"source/session.cs"}""")) &&
-                candidates.Contains(("ls", """{"path":"source"}""")) && candidates.Length == 2,
-                "Known directory choices derive only from prior authorized discovery");
+                candidates.Contains(("read", """{"path":"root.cs"}""")) &&
+                candidates.Contains(("ls", """{"path":"source"}""")) && candidates.Length == 3,
+                "Known directory choices derive only from prior authorized discovery and normalize repeated ./ prefixes");
+
+            var fsAdvisor = new Advisor("Answer without tools");
+            List<Activity> fsEvents = [];
+            var fsSession = new Session(new("test", new Dictionary<string, ModelProfile> { ["test"] = new(new Recorder(), true) }),
+                scope, fsAdvisor, report: fsEvents.Add);
+            await fsSession.RunAsync("Find the file using find with *.cs", new(), ct).ToArrayAsync(ct);
+            check(fsAdvisor.Count == 0 && fsEvents.Any(e => e.Kind == "decision_skipped" &&
+                e.Detail.Contains("free-form filesystem task", StringComparison.Ordinal)),
+                "Adaptive routing skips constrained_read for free-form sandboxed filesystem tasks with no direct targets");
+
+            var discoveredAdvisor = new Advisor("unused", 1);
+            List<Activity> discoveredEvents = [];
+            var discoveredSession = new Session(new("test", new Dictionary<string, ModelProfile> { ["test"] = new(new Recorder(), true) }),
+                scope, discoveredAdvisor, report: discoveredEvents.Add);
+            discoveredSession.Restore(discoveredSession.Capture() with
+            {
+                Messages = [
+                    new User("Find and read single.cs"),
+                    new Assistant("", [new("f1", "find", """{"path":".","pattern":"single.cs"}""")]),
+                    new Result("f1", true, "././single.cs", "find")
+                ]
+            });
+            await discoveredSession.RunAsync("Continue reading the discovered file.", new() { DecisionPolicy = new(Routing: "shadow") }, ct).ToArrayAsync(ct);
+            check(discoveredAdvisor.Count == 1 &&
+                discoveredSession.DecisionUsage?.RoutingHistory?.TryGetValue("discovered_read", out var discoveredHist) == true &&
+                discoveredHist is { Attempts: 1, DirectProposals: 1 } &&
+                discoveredEvents.Any(e => e.Kind == "decision_skipped" && e.Detail == "shadow:Direct"),
+                "Single-file find result triggers binary discovered_read direct proposal");
+
+            var multiAdvisor = new Advisor("Answer without tools", 1);
+            var multiSession = new Session(new("test", new Dictionary<string, ModelProfile> { ["test"] = new(new Recorder(), true) }),
+                scope, multiAdvisor);
+            multiSession.Restore(multiSession.Capture() with
+            {
+                Messages = [
+                    new User("Find cs files"),
+                    new Assistant("", [new("f2", "find", """{"path":".","pattern":"*.cs"}""")]),
+                    new Result("f2", true, "././a.cs\n././b.cs", "find")
+                ]
+            });
+            await multiSession.RunAsync("Continue.", new() { DecisionPolicy = new(Routing: "shadow") }, ct).ToArrayAsync(ct);
+            check(multiAdvisor.Count == 1 &&
+                multiSession.DecisionUsage?.RoutingHistory?.ContainsKey("discovered_read") != true &&
+                multiSession.DecisionUsage?.RoutingHistory?.ContainsKey("constrained_read") == true,
+                "Multi-file find result stays on multi-choice constrained_read instead of binary discovered_read");
         }
         finally { Directory.Delete(fixtureRoot, true); }
 
