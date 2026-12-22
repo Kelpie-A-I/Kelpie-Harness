@@ -5,8 +5,6 @@ using System.Text.Json;
 
 namespace Kelpie.Providers;
 
-// Local, single-user installation. Only credentials obtained by this client
-// through the public authorization flow are accepted here.
 public sealed class ChatGptAccount
 {
     private const string Issuer = "https://auth.openai.com";

@@ -10,7 +10,6 @@ using System.Text.Json;
 
 namespace Kelpie.Providers;
 
-// Only artifacts pinned by the application release can become executable.
 public sealed class LocalCatalog(HttpClient client, string directory) : IDisposable
 {
     public const string Model = "Qwen3-0.6B-Q8_0";

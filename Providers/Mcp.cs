@@ -4,7 +4,6 @@ using System.Text;
 
 namespace Kelpie.Providers;
 
-// The host binds arguments before exposing a grant.
 public sealed class Mcp(HttpClient client, Uri endpoint)
 {
     private const string Version = "2025-06-18";
