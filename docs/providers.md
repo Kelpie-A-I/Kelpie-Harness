@@ -6,7 +6,9 @@ Remove unused entries, replace every remaining placeholder and point
 host environment. The profile stores only the variable name ending in
 `_API_KEY`. Missing API keys skip the associated profiles.
 
-Inspect `GET /sessions/models` and select the alias for a turn or delegate.
+Inspect `GET /sessions/models` (or `GET /sessions/models?discover=true` to also
+query `GET /v1/models` on configured providers) and select the alias for a turn
+or delegate.
 Registration does not check account entitlement. Only enable `Automatic` for
 providers authorized to receive session content without manual selection.
 Reserve `local`, `external` and `savant` for built-in routes.
@@ -50,12 +52,20 @@ For example, include `"decisionModel":"opencode-go-jev"` in the request.
 The host uses fixed environment names for these requests even if a chat
 profile uses another variable.
 
-| decisionModel | Environment variable | Model |
+| decisionModel | Credential variable | Model variable |
 | --- | --- | --- |
-| `command-code-jev` | `CMD_API_KEY` | typesafe/jev |
-| `opencode-go-jev` | `OPENCODE_API_KEY` | jev-1.14 |
-| `jev` | `TYPESAFE_API_KEY` | JEV |
-| `snap` | `SUBQ_SNAP_API_KEY` | SubQ Snap |
+| `command-code-jev` | `CMD_API_KEY` | `CMD_DECISION_MODEL` (alias: `CMD_JEV_MODEL`) |
+| `opencode-go-jev` | `OPENCODE_API_KEY` | `OPENCODE_DECISION_MODEL` (alias: `OPENCODE_JEV_MODEL`) |
+| `jev` | `TYPESAFE_API_KEY` | `TYPESAFE_DECISION_MODEL` (alias: `TYPESAFE_JEV_MODEL`) |
+| `snap` | `SUBQ_SNAP_API_KEY` | `SUBQ_DECISION_MODEL` (alias: `SUBQ_SNAP_MODEL`) |
+
+Remote model names are not hardcoded in code. Configure the chat and decision
+model IDs explicitly via environment variables (`SUBQ_CHAT_MODEL` /
+`SUBQ_SAVANT_MODEL` for SubQ chat, and the table above for decision models) or
+register any provider/model slug via `KELPIE_PROFILES` and
+`KELPIE_DECISION_PROFILES` (including `openrouter` and `custom` HTTPS System
+One endpoints). Use `GET /sessions/models?discover=true` to list live model
+IDs returned by the configured providers.
 
 Omit the decision selection for local decisions. Check quotas and billing
 for both chat and decision requests.
