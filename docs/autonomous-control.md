@@ -167,13 +167,22 @@ to plan or execute work.
 
 ## Checks
 
-Build with `dotnet build -m:1 -c Release -warnaserror` and run the
-portable and offline check suites. The authenticated loopback fixture
-uses synthetic CDP, desktop CLI, and model peers:
+Build with `dotnet build -m:1 -c Release -warnaserror`. The autonomous-control
+simulation matrix runs within the portable checks used by CI, or independently:
 
 ```sh
-python3 Checks/autonomous_control_host.py "$(command -v dotnet)" \
-  Host/bin/Release/net10.0/Host.dll
+dotnet run --no-build -c Release --project Checks -- --autonomous-sim
+```
+
+The matrix reports completed scenarios separately from portable assertions.
+Seeded lease traces report the seed and operation if they fail. The authenticated
+Host suites use the actual HTTP and WebSocket endpoints with local CDP, desktop,
+LLM, decision, and voice fixtures. On a Unix host with port 5248 available:
+
+```sh
+python3 Checks/autonomous_host_matrix.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
+python3 Checks/autonomous_control_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
+python3 Checks/sky_voice_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
 ```
 
 These checks do not validate a GUI session, a physical device,

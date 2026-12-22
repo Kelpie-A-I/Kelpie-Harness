@@ -103,6 +103,91 @@ internal static class AutonomousBrowserChecks
             "Agent Browser keeps equal-looking moved elements bound to their actual backend and retires their IDs on navigation");
     }
 
+    internal static async Task Matrix(Func<string, string, Func<Task>, Task> scenario)
+    {
+        (string Name, string Command, Func<Page, object> Reply)[] invalid =
+        [
+            ("target-type", "Target.getTargetInfo", _ => new { targetInfo = new { targetId = Page.Id, type = "worker", url = "http://127.0.0.1/" } }),
+            ("target-non-web-url", "Target.getTargetInfo", _ => new { targetInfo = new { targetId = Page.Id, type = "page", url = "about:blank" } }),
+            ("missing-target", "Target.getTargetInfo", _ => new { }),
+            ("scalar-frame-tree", "Page.getFrameTree", _ => new { frameTree = 17 }),
+            ("scalar-frame", "Page.getFrameTree", _ => new { frameTree = new { frame = "root" } }),
+            ("background-frame", "Page.getFrameTree", p => new { frameTree = new { frame = new { id = "main", parentId = "outer", loaderId = p.Loader, url = p.Url } } }),
+            ("missing-loader", "Page.getFrameTree", p => new { frameTree = new { frame = new { id = "main", url = p.Url } } }),
+            ("frame-non-web-url", "Page.getFrameTree", p => new { frameTree = new { frame = new { id = "main", loaderId = p.Loader, url = "data:text/plain,fixture" } } }),
+            ("missing-accessibility-nodes", "Accessibility.getFullAXTree", _ => new { }),
+            ("accessibility-nodes-not-array", "Accessibility.getFullAXTree", _ => new { nodes = "root" }),
+            ("accessibility-node-limit", "Accessibility.getFullAXTree", _ => new { nodes = new int[10001] }),
+        ];
+        foreach (var row in invalid)
+        {
+            await scenario("browser-transport", row.Name, async () =>
+            {
+                await using var peer = new Page();
+                peer.Override = (method, _) => method == row.Command ? row.Reply(peer) : null;
+                var browser = new CdpBrowserAdapter(peer.Endpoint, Page.Id);
+                if (!await Rejected<IOException>(() => browser.ObserveAsync(default)) || peer.Actions.Count != 0)
+                    throw new InvalidOperationException("Malformed CDP response was accepted.");
+                peer.Override = null;
+                var valid = await browser.ObserveAsync(default);
+                if (!valid.Elements.Any(e => e.Name == "Export")) throw new InvalidOperationException("Failed to recover after transport rejection.");
+            });
+        }
+
+        foreach (var (name, raw) in new (string, string?)[]
+        {
+            ("missing-capture", null), ("invalid-base64", "not-a-png"), ("empty-capture", ""),
+            ("short-png", Convert.ToBase64String(Page.Png[..23])), ("wrong-png-header", Convert.ToBase64String(new byte[64])),
+            ("wrong-png-first-chunk", Convert.ToBase64String(Page.Png[..12].Concat("tEXt"u8.ToArray()).Concat(Page.Png[16..]).ToArray())),
+        })
+        {
+            await scenario("browser-transport", name, async () =>
+            {
+                await using var peer = new Page
+                    { Override = (method, _) => method == "Page.captureScreenshot" ? new { data = raw } : null };
+                var browser = new CdpBrowserAdapter(peer.Endpoint, Page.Id, allowScreenshot: true);
+                if (!await Rejected<IOException>(() => browser.CaptureAsync(default)) || peer.Actions.Count != 0)
+                    throw new InvalidOperationException("Invalid screenshot was accepted.");
+                peer.Override = null;
+                var snapshot = await browser.CaptureAsync(default);
+                if (!snapshot.Bytes.SequenceEqual(Page.Png)) throw new InvalidOperationException("Capture could not recover.");
+            });
+        }
+
+        (string Name, string Command, object Reply)[] invalidAction =
+        [
+            ("world-id-missing", "Page.createIsolatedWorld", new { }),
+            ("world-id-zero", "Page.createIsolatedWorld", new { executionContextId = 0 }),
+            ("scalar-node-object", "DOM.resolveNode", new { @object = 1 }),
+            ("wrong-node-subtype", "DOM.resolveNode", new { @object = new { objectId = "fixture", subtype = "string" } }),
+            ("no-object-id", "DOM.resolveNode", new { @object = new { subtype = "node" } }),
+            ("evaluation-refused", "Runtime.callFunctionOn", new { result = new { type = "boolean", value = false } }),
+            ("evaluation-exception", "Runtime.callFunctionOn", new { exceptionDetails = new { text = "fixture unavailable" } }),
+            ("evaluation-missing", "Runtime.callFunctionOn", new { }),
+        ];
+        foreach (var row in invalidAction)
+        {
+            await scenario("browser-transport", row.Name, async () =>
+            {
+                await using var peer = new Page();
+                var browser = new CdpBrowserAdapter(peer.Endpoint, Page.Id);
+                var observed = await browser.ObserveAsync(default);
+                var selected = observed.Elements.Single(e => e.Name == "Export");
+                var action = new SurfaceAction(observed.Revision, selected.Id, ControlVerb.Activate);
+                peer.Override = (method, _) => method == row.Command ? row.Reply : null;
+                if (!await Rejected<IOException>(() => browser.ActAsync(action, default)) || peer.Actions.Count != 0)
+                    throw new InvalidOperationException("An unavailable CDP action was reported as delivered.");
+                peer.Override = null;
+                if (!await Rejected<IOException>(() => browser.ActAsync(action, default)))
+                    throw new InvalidOperationException("The old action must not be replayed after an uncertain delivery.");
+                var current = await browser.ObserveAsync(default);
+                await browser.ActAsync(action with { Revision = current.Revision }, default);
+                if (peer.Actions.Count != 1) throw new InvalidOperationException("Expected exactly one newly observed action.");
+            });
+        }
+    }
+
+
     private static bool RejectedAddress(Uri address)
     {
         try { _ = new CdpBrowserAdapter(address, Page.Id); return false; }
@@ -136,6 +221,7 @@ internal static class AutonomousBrowserChecks
         internal string Loader = "original-loader";
         internal string Url = "http://127.0.0.1/fixture";
         internal string ReportedTarget = Id;
+        internal Func<string, JsonElement, object?>? Override;
         internal volatile bool TwinButtons;
         internal volatile bool ReverseTwins;
         internal volatile bool PauseObservation;
@@ -225,7 +311,7 @@ internal static class AutonomousBrowserChecks
                 }
                 var id = command.GetProperty("id").GetInt32();
                 var args = command.GetProperty("params");
-                var reply = JsonSerializer.SerializeToUtf8Bytes(new { id, result = Reply(method, args) });
+                var reply = JsonSerializer.SerializeToUtf8Bytes(new { id, result = Override?.Invoke(method, args) ?? Reply(method, args) });
                 await browser.SendAsync(reply.AsMemory(), WebSocketMessageType.Text, true, stop.Token);
             }
         }

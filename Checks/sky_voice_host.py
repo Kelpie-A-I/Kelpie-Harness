@@ -88,6 +88,12 @@ class VoicePeer(Peer):
         if request["tools"]:
             return super().ollama(request)
         state = json.loads(messages[-1]["content"])
+        if state["transcript"] == "clica em Save draft" and len(state["controls"]) == 2 and all(
+            control["name"] == "Save draft" for control in state["controls"]
+        ):
+            self.model_calls.append(state["transcript"])
+            result = {"status": "selection", "id": state["controls"][0]["id"], "verb": "activate", "more": False}
+            return {"message": {"content": json.dumps(result)}, "done": True}
         if state["transcript"] != SEQ:
             return super().ollama(request)
         completed = state["completed"]
@@ -124,7 +130,7 @@ class VoiceFixture(FixtureHandler):
             assert data["format"] == {"type": "audio/pcm", "rate": 24000} and data["turn_detection"] is None
             assert data["transcription"]["model"] == "gpt-live-transcribe", data
             emit({"type": "session.updated"})
-            audio = b""
+            audio = bytearray()
             item_id = secrets.token_hex(6)
             while True:
                 item = receive_json(self.rfile, masked=True)
@@ -132,17 +138,35 @@ class VoiceFixture(FixtureHandler):
                     break
                 assert item["type"] == "input_audio_buffer.append"
                 frame_bytes = base64.b64decode(item["audio"], validate=True)
-                assert frame_bytes == PCM
-                audio += frame_bytes
-                if len(audio) == len(PCM):
+                assert 2 <= len(frame_bytes) <= 3840 and len(frame_bytes) % 2 == 0
+                audio.extend(frame_bytes)
+                if len(audio) == len(frame_bytes):
                     emit({"type": "conversation.item.input_audio_transcription.delta", "item_id": item_id, "delta": "test"})
-            assert audio == PCM * 6
-            self.server.peer.audios.append(audio)
-            transcript = self.server.peer.utterances.popleft()
-            emit({"type": "input_audio_buffer.committed", "item_id": item_id})
-            emit({"type": "conversation.item.input_audio_transcription.completed", "item_id": "foreign",
-                  "transcript": "para"})
-            emit({"type": "conversation.item.input_audio_transcription.completed", "item_id": item_id, "transcript": transcript})
+            assert 4800 <= len(audio) <= 960000
+            self.server.peer.audios.append(bytes(audio))
+            item = self.server.peer.utterances.popleft()
+            case, transcript = item if isinstance(item, tuple) else ("normal", item)
+            committed = {"type": "input_audio_buffer.committed", "item_id": item_id}
+            final = {"type": "conversation.item.input_audio_transcription.completed", "item_id": item_id,
+                     "transcript": transcript}
+            if case == "final-before-ack":
+                emit(final)
+                emit(committed)
+                return
+            emit(committed)
+            if case == "disconnect":
+                return
+            if case == "malformed":
+                frame(self.wfile, 1, b"{")
+                return
+            if case == "server-error":
+                emit({"type": "error", "error": {"message": "fixture did not transcribe"}})
+                return
+            if case == "turn-failed":
+                emit({"type": "conversation.item.input_audio_transcription.failed", "item_id": item_id})
+                return
+            emit(dict(final, item_id="foreign", transcript="para"))
+            emit(final)
         except (EOFError, BrokenPipeError, ConnectionResetError):
             pass
 
@@ -193,7 +217,9 @@ class Client:
             headers += f"Authorization: Bearer {token}\r\n"
         self.io.write((headers + "\r\n").encode())
         response = self.io.readline()
-        assert f" {expected} ".encode() in response, response
+        if f" {expected} ".encode() not in response:
+            self.close()
+            raise AssertionError(response)
         while self.io.readline().strip():
             pass
 
