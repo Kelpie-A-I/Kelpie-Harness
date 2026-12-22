@@ -6,6 +6,22 @@ public sealed class ControlLease
 {
     private sealed record Scene(string Revision, string? Context, ControlView View);
     private sealed record Epoch(long Id, CancellationToken Token, long? SkyId = null, CancellationToken SkyToken = default);
+    private sealed class SurfaceOperation(bool forSky, CancellationToken caller)
+    {
+        private readonly CancellationTokenSource cancellation = CancellationTokenSource.CreateLinkedTokenSource(caller);
+        private Task? callbacks;
+        internal bool ForSky { get; } = forSky;
+        internal CancellationToken Token => cancellation.Token;
+
+        internal void Cancel() => callbacks ??= FinishCancellationAsync(cancellation);
+
+        internal async Task RetireAsync()
+        {
+            if (callbacks != null) await callbacks;
+            cancellation.Dispose();
+        }
+    }
+
     private readonly object sync = new();
     private readonly ControlTarget target;
     private readonly ControlTargetInfo info;
@@ -24,6 +40,7 @@ public sealed class ControlLease
     private ControlReview? pending;
     private bool pendingSky;
     private bool actionInProgress;
+    private SurfaceOperation? activeSurface;
     private int observingSky;
     private int interpreting;
     private bool voiceAttached;
@@ -100,6 +117,7 @@ public sealed class ControlLease
                         skyVersion++;
                     }
                     previous = BeginEpoch();
+                    activeSurface?.Cancel();
                     retired = cursor;
                     retiredSky = skyCursor;
                     retired?.Retire();
@@ -135,6 +153,7 @@ public sealed class ControlLease
                 sky = new();
                 skyVersion++;
                 if (pendingSky) pending = null;
+                if (activeSurface is { ForSky: true }) activeSurface.Cancel();
                 retired = skyCursor;
                 retired?.Retire();
                 skyCursor = attached && phase == ControlPhase.Active
@@ -182,15 +201,18 @@ public sealed class ControlLease
         return previous;
     }
 
-    private static void Cancel(CancellationTokenSource source)
+    private static void Cancel(CancellationTokenSource source) => _ = CancelAndDisposeAsync(source);
+
+    private static async Task CancelAndDisposeAsync(CancellationTokenSource source)
     {
-        _ = FinishCancellation(source);
-        static async Task FinishCancellation(CancellationTokenSource source)
-        {
-            try { await source.CancelAsync(); }
-            catch (AggregateException) { }
-            finally { source.Dispose(); }
-        }
+        await FinishCancellationAsync(source);
+        source.Dispose();
+    }
+
+    private static async Task FinishCancellationAsync(CancellationTokenSource source)
+    {
+        try { await source.CancelAsync(); }
+        catch (AggregateException) { }
     }
 
     private Epoch Enter(bool sky = false)
@@ -219,17 +241,30 @@ public sealed class ControlLease
 
     private async Task<T> SurfaceCall<T>(Epoch epoch, Func<CancellationToken, Task<T>> execute, CancellationToken token)
     {
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, epoch.Token, epoch.SkyToken);
-        await surface.WaitAsync(linked.Token);
+        using (var queued = CancellationTokenSource.CreateLinkedTokenSource(token, epoch.Token, epoch.SkyToken))
+            await surface.WaitAsync(queued.Token);
+
+        SurfaceOperation? operation = null;
         try
         {
-            lock (sync) Verify(epoch);
-            var result = await execute(linked.Token);
-            linked.Token.ThrowIfCancellationRequested();
+            lock (sync)
+            {
+                Verify(epoch);
+                operation = activeSurface = new(epoch.SkyId.HasValue, token);
+            }
+            var adapterToken = operation.Token;
+            adapterToken.ThrowIfCancellationRequested();
+            var result = await execute(adapterToken);
+            adapterToken.ThrowIfCancellationRequested();
             lock (sync) Verify(epoch);
             return result;
         }
-        finally { surface.Release(); }
+        finally
+        {
+            lock (sync) activeSurface = null;
+            surface.Release();
+            if (operation != null) _ = operation.RetireAsync();
+        }
     }
 
     public Task<ControlView> ObserveAsync(CancellationToken token, bool sky = false) =>

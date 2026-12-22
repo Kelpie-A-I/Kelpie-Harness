@@ -53,6 +53,7 @@ internal static class AutonomousControlChecks
         {
             if (NextAction is { } hold)
             {
+                hold.Token = token;
                 hold.Entered.TrySetResult();
                 await hold.Release.Task;
             }
@@ -89,8 +90,28 @@ internal static class AutonomousControlChecks
 
     private sealed class Hold
     {
+        internal CancellationToken Token { get; set; }
         internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private sealed class CancellationHold(CancellationToken token) : IDisposable
+    {
+        private readonly Hold hold = new();
+        private CancellationTokenRegistration registration;
+        internal Task Entered => hold.Entered.Task;
+
+        internal void Register() => registration = token.Register(() =>
+        {
+            hold.Entered.TrySetResult();
+            hold.Release.Task.GetAwaiter().GetResult();
+        });
+
+        public void Dispose()
+        {
+            hold.Release.TrySetResult();
+            registration.Dispose();
+        }
     }
 
     private sealed class Clock : TimeProvider
@@ -121,6 +142,7 @@ internal static class AutonomousControlChecks
         await SkyInterruption(check);
         await IndependentVmAutomation(check);
         await SerializedEffectsAndDisposal(check);
+        await ScopedSurfaceCancellation(check);
     }
 
     private static async Task ScopeAndCapabilities(Action<bool, string> check)
@@ -429,37 +451,79 @@ internal static class AutonomousControlChecks
 
     private static async Task SerializedEffectsAndDisposal(Action<bool, string> check)
     {
-        var driver = new Adapter();
         var hold = new Hold();
-        driver.NextAction = hold;
-        var registry = new ControlRegistry(
+        var driver = new Adapter { NextAction = hold };
+        await using var registry = new ControlRegistry(
             [new("desktop", "owner", ControlTargetKind.PersonalDesktop, "window:1", driver, true)]);
         try
         {
-            var lease = registry.Open(new("desktop", "owner", true, AllowActions: true));
+            var lease = registry.Open(new("desktop", "owner", true, AllowActions: true, Sky: true));
             var view = await lease.ObserveAsync(default);
             var review = lease.Propose(new(view.Id, "submit", ControlVerb.Activate));
             var action = lease.ConfirmAsync(review.Id, true, default);
             await hold.Entered.Task.WaitAsync(Deadline);
-            var duplicate = await RejectAsync(() => lease.ConfirmAsync(review.Id, true, default));
+            using var delayedEpoch = new CancellationHold(lease.ActiveSkyToken());
+            delayedEpoch.Register();
+            using var delayedAdapter = new CancellationHold(hold.Token);
+            delayedAdapter.Register();
+
+            check(await RejectAsync(() => lease.ConfirmAsync(review.Id, true, default)),
+                "An admitted action cannot reuse its approval");
             var stop = await Task.Run(() => lease.Signal(ControlSignal.Stop)).WaitAsync(Deadline);
+            check(stop.Phase == ControlPhase.Stopped, "Stop returns without waiting for cancellation callbacks");
+            await delayedEpoch.Entered.WaitAsync(Deadline);
+
             var successor = registry.Open(new("desktop", "owner", true));
             var nextView = successor.ObserveAsync(default);
-            bool held = !nextView.IsCompleted && driver.Observed == 1;
+            check(!nextView.IsCompleted && driver.Observed == 1,
+                "A successor cannot touch the same target before admitted I/O drains");
             hold.Release.TrySetResult();
-            check(duplicate && stop.Phase == ControlPhase.Stopped && held &&
-                await RejectAsync(() => action) && (await nextView.WaitAsync(Deadline)).Elements.Length > 0 &&
-                driver.Actions.Length == 0 && driver.Observed == 2,
-                "Stop rejects a duplicate approval and a successor cannot touch the same target until prior I/O drains");
+            check(await RejectAsync(() => action) && driver.Actions.Length == 0,
+                "Stop cancels the admitted adapter token before epoch cancellation callbacks drain");
+            check((await nextView.WaitAsync(Deadline)).Elements.Length > 0 && driver.Observed == 2,
+                "The successor observes the same target once prior I/O drains");
+            await delayedAdapter.Entered.WaitAsync(Deadline);
             await registry.DisposeAsync();
             check(successor.Status.Phase == ControlPhase.Stopped && driver.Disposed == 1 &&
                 await RejectAsync(() => successor.ObserveAsync(default)),
                 "Disposal stops remaining leases and releases their adapter exactly once");
         }
-        finally
+        finally { hold.Release.TrySetResult(); }
+    }
+
+    private static async Task ScopedSurfaceCancellation(Action<bool, string> check)
+    {
+        foreach (var signal in new ControlSignal?[] { ControlSignal.Pause, ControlSignal.Takeover, null })
         {
-            hold.Release.TrySetResult();
-            await registry.DisposeAsync();
+            var hold = new Hold();
+            var driver = new Adapter { NextAction = hold };
+            await using var registry = new ControlRegistry(
+                [new("desktop", "owner", ControlTargetKind.PersonalDesktop, "window:1", driver, true, AllowVoice: true)]);
+            try
+            {
+                var lease = registry.Open(new("desktop", "owner", true, AllowActions: true, Sky: true));
+                using var voice = lease.AttachVoice();
+                var (_, proposal) = await lease.PlanSkyAsync((view, _) =>
+                    Task.FromResult((true, (ControlRequest?)new ControlRequest(view.Id, "submit", ControlVerb.Activate))),
+                    default);
+                var action = lease.ConfirmAsync(proposal!.Id, true, default);
+                await hold.Entered.Task.WaitAsync(Deadline);
+                using var delayed = new CancellationHold(signal.HasValue ? lease.ActiveSkyToken() : voice.Ended);
+                delayed.Register();
+
+                var status = await Task.Run(() => signal is { } transition ? lease.Signal(transition) : lease.SetSky(false))
+                    .WaitAsync(Deadline);
+                await delayed.Entered.WaitAsync(Deadline);
+                hold.Release.TrySetResult();
+                check(await RejectAsync(() => action) && driver.Actions.Length == 0 && status.Phase == (signal switch
+                    {
+                        ControlSignal.Pause => ControlPhase.Paused,
+                        ControlSignal.Takeover => ControlPhase.Manual,
+                        _ => ControlPhase.Active
+                    }) && status.SkyAttached == signal.HasValue,
+                    $"{signal?.ToString() ?? "Sky detach"} cancels admitted Sky I/O before session callbacks drain");
+            }
+            finally { hold.Release.TrySetResult(); }
         }
     }
 }
