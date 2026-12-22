@@ -15,6 +15,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     private readonly ConcurrentQueue<User> steering = new(), followUps = new();
     private Compaction compaction = new(archive);
     public Guid ArchiveId => compaction.Id;
+    internal string? LastModel { get; private set; }
     private Message[] history = [];
     private readonly PromptCacheManager cache = new();
     private DecisionLedger? currentLedger;
@@ -389,6 +390,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 profile.Provider is IToolChoiceProvider { SupportsSyntheticToolCalls: true } &&
                     profile.Cache.Strategy != CacheStrategy.Ephemeral;
             if (budget != null) profile = profile with { Provider = budget.Track(profile.Provider) };
+            LastModel = name;
             options = options with { Model = name };
             await EmitAsync(new("model", name));
             if (!options.EvaluationOnly && policy.Context?.Strategy is not ("local" or "generative") &&
