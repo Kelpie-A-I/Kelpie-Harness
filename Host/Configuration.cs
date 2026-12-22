@@ -2,7 +2,7 @@ using Kelpie;
 using Kelpie.Providers;
 using Kelpie.Runtime;
 
-public sealed class Configuration(HttpClient client, LocalCatalog catalog)
+public sealed class Configuration(HttpClient client)
 {
     internal Dictionary<string, TokenPrice> Prices { get; } =
         System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, TokenPrice>>(
@@ -47,7 +47,6 @@ public sealed class Configuration(HttpClient client, LocalCatalog catalog)
     public Dictionary<string, ModelProfile> Models()
     {
         Dictionary<string, ModelProfile> profiles = [];
-        if (catalog.Installed != null) profiles.Add("local", catalog.Installed);
         if (CanUseExternal)
             profiles.Add("external", new(new Chat(client, new Uri(url!), RemoteName!, key)));
         if (SubQ.SavantKey is string savantKey && SubQ.ChatModel != null)

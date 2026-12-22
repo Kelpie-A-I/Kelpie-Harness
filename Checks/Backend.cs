@@ -30,13 +30,13 @@ internal static class Backend
             return (await response.Content.ReadFromJsonAsync<T>(token))!;
         }
 
-        await Post<string>("install", new { });
+        var model = Environment.GetEnvironmentVariable("KELPIE_BACKEND_MODEL") ?? "local";
         var session = await Post<Created>("", new { project = "smoke" });
         var id = session.Id.ToString();
         var execution = Post<string>(id, new
         {
             kind = "send", text = "Read the resource named note using the read tool. When does the lighthouse open?",
-            options = new { model = "local" }
+            options = new { model }
         });
         var approved = false;
         using (var stream = await client.GetStreamAsync($"{id}/events", token))
@@ -71,9 +71,9 @@ internal static class Backend
         await Post<string>(branch.Id.ToString(), new
         {
             kind = "send", text = "Record this decision: use amber paint. Reply with just the paint color.",
-            options = new { model = "local", codeMode = "Off", maxTurns = 2 }
+            options = new { model, codeMode = "Off", maxTurns = 2 }
         });
-        var resumed = await Post<Created>($"{branch.Id}/return", new { model = "local", focus = "Paint color" });
+        var resumed = await Post<Created>($"{branch.Id}/return", new { model, focus = "Paint color" });
         using var result = await client.GetFromJsonAsync<JsonDocument>(resumed.Id.ToString(), token);
         if (result!.RootElement.GetProperty("parentId").GetGuid() != session.Id ||
             !result.RootElement.GetProperty("history").ToString().Contains(branch.Id.ToString()) ||
@@ -86,7 +86,7 @@ internal static class Backend
             var goal = await Post<Accepted>("goals", new
             {
                 project = "smoke", objective = "Read note and report when the lighthouse opens.",
-                options = new { model = "local" }, approval = 2,
+                options = new { model }, approval = 2,
                 checks = new[] { new { requirement = "The note must confirm sunrise.", resource = "note",
                     expected = expected ? "The lighthouse opens at sunrise." : "never" } }
             });

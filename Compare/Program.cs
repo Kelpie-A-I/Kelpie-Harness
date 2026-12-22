@@ -3,11 +3,18 @@ using System.Text.Json;
 using Kelpie;
 using Kelpie.Providers;
 
+var modelName = args.FirstOrDefault(a => !a.StartsWith("--", StringComparison.Ordinal))
+    ?? Environment.GetEnvironmentVariable("KELPIE_LOCAL_MODEL");
+if (string.IsNullOrWhiteSpace(modelName))
+{
+    Console.Error.WriteLine("Usage: dotnet run --project Compare -- <ollama-model> [--snap]");
+    Environment.ExitCode = 1;
+    return;
+}
 using var client = new HttpClient { Timeout = TimeSpan.FromMinutes(20) };
-using var catalog = new LocalCatalog(client, Path.GetFullPath(Environment.GetEnvironmentVariable("KELPIE_CACHE") ?? ".kelpie"));
 using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(20));
 var token = stop.Token;
-var local = await catalog.InstallAsync(Console.Error.WriteLine, token);
+var local = new ModelProfile(new Ollama(client, modelName), true);
 var models = new ModelCatalog("local", new Dictionary<string, ModelProfile> { ["local"] = local });
 var scenarios = new List<(string Name, IDecisionModel? Advisor)>
 {

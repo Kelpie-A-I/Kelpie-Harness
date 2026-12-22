@@ -42,13 +42,12 @@ internal static class SessionApi
         api.MapGet("/mcp/tools", async (HttpClient client, CancellationToken token) =>
             Results.Ok(await Bindings.DiscoverAsync(client, token)));
 
-        api.MapGet("/models", async (Configuration config, LocalCatalog catalog, bool? discover, CancellationToken token) =>
+        api.MapGet("/models", async (Configuration config, bool? discover, CancellationToken token) =>
         {
             var decisionModels = config.DecisionModels();
             var discovered = discover == true ? await config.DiscoverModelsAsync(token) : null;
             return Results.Ok(new
             {
-                local = new { name = LocalCatalog.Model, installed = catalog.Installed != null },
                 models = config.Models().Select(x => new { id = x.Key, x.Value.Automatic, x.Value.Efforts, x.Value.SupportsReasoning, x.Value.ThinkingBudgets, x.Value.SupportsImages, x.Value.ContextLimit, cacheStrategy = x.Value.Cache.Strategy }),
                 sandboxScopes = Enum.GetValues<SandboxScope>().Where(config.Allows),
                 providers = ProviderCatalog.Names,
@@ -159,12 +158,6 @@ internal static class SessionApi
             if (master.Find(id) is not { } job) return Results.NotFound();
             job.Cancel();
             return Results.NoContent();
-        });
-
-        api.MapPost("/install", async (LocalCatalog catalog, CancellationToken token) =>
-        {
-            await catalog.InstallAsync(_ => { }, token);
-            return Results.Ok(LocalCatalog.Model);
         });
 
         api.MapGet("/saved", (string project, Shared state) => Results.Ok(state.Saved(project).ToArray()));

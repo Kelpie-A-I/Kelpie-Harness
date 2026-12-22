@@ -4,7 +4,6 @@
 @using Microsoft.AspNetCore.Components.Web
 @implements IDisposable
 @inject Configuration Config
-@inject LocalCatalog Catalog
 @inject Shared State
 
 <main>
@@ -20,11 +19,6 @@
     }
     else
     {
-    <section>
-        <strong>@LocalCatalog.Model</strong>
-        <button disabled="@(busy || Catalog.Installed != null)" @onclick="Install">Install</button>
-        <small>@status</small>
-    </section>
     <section>
         <label>Model
             <select @bind="model" disabled="@busy">
@@ -109,7 +103,7 @@
 </main>
 
 @code {
-    string status = "Linux x64 · 634 MiB", prompt = "Read the resource note. When does the lighthouse open?";
+    string prompt = "Read the resource note. When does the lighthouse open?";
     string model = "", phase = "", stream = "", reply = "", error = "";
     bool busy, workerWrites;
     int agentLimit;
@@ -134,11 +128,6 @@
     CancellationTokenSource? operation, watch;
     List<(string Role, string Text)> transcript = [];
 
-    protected override void OnInitialized()
-    {
-        if (Catalog.Installed != null) status = "Ready";
-    }
-
     async Task Run(Func<CancellationToken, Task> action)
     {
         busy = true;
@@ -150,13 +139,6 @@
         catch (Exception ex) { error = $"Operation failed ({ex.GetType().Name})."; }
         finally { busy = false; pending = null; operation = null; }
     }
-
-    Task Install() => Run(async token =>
-    {
-        await Catalog.InstallAsync(text => _ = InvokeAsync(() => { status = text; StateHasChanged(); }), token);
-        status = "Ready";
-        Reset();
-    });
 
     Conversation Open()
     {

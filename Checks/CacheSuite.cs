@@ -14,10 +14,17 @@ internal sealed class CacheSuite : IDecisionModel
         const int turns = 24;
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(6));
         using var client = new HttpClient(new Live.Limited(turns));
-        using var download = new HttpClient();
-        using var catalog = new LocalCatalog(download, Path.GetFullPath(Environment.GetEnvironmentVariable("KELPIE_CACHE") ?? ".kelpie"));
-        var profile = local ? await catalog.InstallAsync(Console.Error.WriteLine, timeout.Token) :
-            SubQ.Profile(client, SubQ.SavantKey ?? throw new InvalidOperationException("Set SubQ credentials."));
+        ModelProfile profile;
+        if (local)
+        {
+            var modelName = Environment.GetEnvironmentVariable("KELPIE_LOCAL_MODEL")
+                ?? throw new InvalidOperationException("Set KELPIE_LOCAL_MODEL to run --cache-local against Ollama.");
+            profile = new(new Ollama(client, modelName), true) { Cache = new(CacheStrategy.Local) };
+        }
+        else
+        {
+            profile = SubQ.Profile(client, SubQ.SavantKey ?? throw new InvalidOperationException("Set SubQ credentials."));
+        }
         var grants = Enumerable.Range(0, turns).ToDictionary(i => $"route{i:00}",
             _ => new ReadGrant(_ => Task.FromResult("unused"), false));
         string alias = local ? "local" : "savant";

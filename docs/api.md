@@ -5,14 +5,12 @@ Use JSON request bodies. The host is single-user. A token authorizes every
 project on that host. Never forward the token to a model. All session routes
 are under `http://127.0.0.1:5248/sessions`.
 
-## Model installation and sessions
+## Model discovery and sessions
 
-1. Fetch `GET /sessions/models` to populate the model picker and Snap availability.
-2. On **Install**, issue `POST /sessions/install` and wait for success. Refresh
-   the picker. The service verifies inference before exposing the local model.
+1. Fetch `GET /sessions/models` (or `?discover=true`) to populate the model and decision provider pickers.
+2. Configure local (Ollama / OpenAI-compatible) or remote models through `KELPIE_PROFILES` and `KELPIE_DECISION_PROFILES`.
 3. Create a conversation with `POST /sessions/` and save its returned `id`.
-   Install the model before creating the conversation. Model and permission
-   catalogs are captured when the session opens.
+   Model and permission catalogs are captured when the session opens.
 
 ```json
 {"project":"demo","approval":0,"snap":false}

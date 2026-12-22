@@ -31,10 +31,6 @@ builder.Services.AddSingleton<Master>();
 builder.Services.AddSingleton<Configuration>();
 builder.Services.AddSingleton(_ => new HttpClient(new HttpClientHandler
     { AllowAutoRedirect = false, UseCookies = false }) { Timeout = TimeSpan.FromMinutes(20) });
-builder.Services.AddKeyedSingleton<HttpClient>("downloads", (_, _) =>
-    new HttpClient(new HttpClientHandler { UseCookies = false }) { Timeout = TimeSpan.FromMinutes(20) });
-builder.Services.AddSingleton(sp => new LocalCatalog(sp.GetRequiredKeyedService<HttpClient>("downloads"),
-    Path.GetFullPath(Environment.GetEnvironmentVariable("KELPIE_CACHE") ?? ".kelpie")));
 builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter()));
 var app = builder.Build();
