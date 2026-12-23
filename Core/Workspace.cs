@@ -11,6 +11,12 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     internal readonly CodeMode Scripts = new();
     internal Action<ScriptAttemptReport>? ObserveScripts { get; init; }
     public Sandbox Isolation { get; } = sandbox ?? new();
+    private volatile TaskDiffJournal? taskChanges;
+    private TaskDiffJournal? TaskChanges { get => taskChanges; set => taskChanges = value; }
+    internal void BeginDiffTask() => TaskChanges = new();
+    public WorkspaceDiff TaskDiff() => TaskChanges?.Read() ?? new("task", null, false, false, []);
+    public Task<WorkspaceDiff> GitDiffAsync(CancellationToken token = default) => GitWorkspaceDiff.ReadAsync(Isolation, token);
+
     public TodoBoard Todos { get; } = new();
     private readonly ScriptModel[] scriptModels = models?.ToArray() ?? [];
     public Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? AuthorizeScriptDecision { get; init; }
@@ -33,15 +39,21 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
         var version = DecisionCacheVersion == null ? "" : DecisionCacheVersion();
         return version is { Length: <= 1024 } ? new(ResourceScope, Volatile.Read(ref Epoch.Sequence), version) : null;
     }
-    internal Workspace ForSubagent(Sandbox? tree = null) => new(tree == null ? resources :
-        resources.Where(x => !x.Value.Mutates).ToDictionary(), mode, ask, recommend, clarify, tree ?? Isolation, scriptModels)
+    internal Workspace ForSubagent(Sandbox? tree = null)
+    {
+        bool separate = tree != null && tree.Root != Isolation.Root;
+        if (separate) TaskChanges?.Unknown();
+        return new(tree == null ? resources : resources.Where(x => !x.Value.Mutates).ToDictionary(),
+            mode, ask, recommend, clarify, tree ?? Isolation, scriptModels)
         {
             AuthorizeScriptDecision = AuthorizeScriptDecision, CanAuthorizeScriptDecisions = CanAuthorizeScriptDecisions,
             DecisionCacheVersion = DecisionCacheVersion,
-            ResourceScope = tree != null && tree.Root != Isolation.Root ? Guid.NewGuid() : ResourceScope,
-            Epoch = tree != null && tree.Root != Isolation.Root ? new() : Epoch
+            ResourceScope = separate ? Guid.NewGuid() : ResourceScope,
+            Epoch = separate ? new() : Epoch,
+            TaskChanges = separate ? null : TaskChanges
         };
-    public void Reset() { Scripts.Clear(); Todos.Clear(); }
+    }
+    public void Reset() { Scripts.Clear(); Todos.Clear(); TaskChanges = null; }
 
     public Dictionary<string, string> Tools(bool readOnly)
     {
@@ -341,7 +353,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             if (call.Name == "read" && resources.TryGetValue(call.Resource, out var bound)) grant = bound;
             else
             {
-                grant = Isolation.Bind(call, readOnly);
+                grant = Isolation.Bind(call, readOnly, TaskChanges);
                 workspaceSource = grant != null;
             }
         }
@@ -416,6 +428,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             started = replay.Start(ResourceScope, call, out bool mayExecute, goalAttempt, earlier);
             if (!mayExecute) return await VerifyEarlier(started);
         }
+        if (workspaceSource && grant.ShellCommand != null) TaskChanges?.Unknown();
         report?.Invoke(new("execute", call.Resource));
         try
         {

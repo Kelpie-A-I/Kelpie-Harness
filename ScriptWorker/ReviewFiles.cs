@@ -1,0 +1,112 @@
+using System.Runtime.InteropServices;
+using Kelpie;
+using Microsoft.Win32.SafeHandles;
+
+internal static class ReviewFiles
+{
+    private const int Missing = 2, Exists = 17;
+    private static bool Mac => OperatingSystem.IsMacOS();
+    private static int NoFollow => Mac ? 0x100 : 0x20000;
+    private static int DirectoryOnly => Mac ? 0x100000 : 0x10000;
+    private static int NonBlock => Mac ? 0x4 : 0x800;
+    private const int LinuxCreateExclusive = 0xC0;
+
+    [DllImport("libc", EntryPoint = "openat", SetLastError = true, CharSet = CharSet.Ansi)]
+    private static extern int OpenAt(int directory, string path, int flags, uint mode);
+
+    [DllImport("libc", EntryPoint = "mkdirat", SetLastError = true, CharSet = CharSet.Ansi)]
+    private static extern int MakeDirectoryAt(int directory, string path, uint mode);
+
+    [DllImport("libc", EntryPoint = "flock", SetLastError = true)]
+    private static extern int LockFile(int file, int flags);
+
+    internal static FileStream Open(string path, bool write, bool create, out bool created)
+    {
+        string relative = DiffImage.ReviewPath(path) ?? throw new IOException("Path is not available.");
+        if (OperatingSystem.IsWindows()) return OpenManaged(relative, write, create, out created);
+
+        created = false;
+        var segments = relative.Split('/');
+        using var root = Handle(OpenAt(Mac ? -2 : -100, ".", DirectoryOnly | NoFollow, 0));
+        var pinned = new Stack<SafeFileHandle>();
+        try
+        {
+            int directory = root.DangerousGetHandle().ToInt32();
+            foreach (string part in segments.Take(segments.Length - 1))
+            {
+                int child = OpenAt(directory, part, DirectoryOnly | NoFollow, 0);
+                if (child < 0 && create && Marshal.GetLastPInvokeError() == Missing)
+                {
+                    if (MakeDirectoryAt(directory, part, 493) != 0 && Marshal.GetLastPInvokeError() != Exists)
+                        throw new IOException("Cannot open workspace directory.");
+                    child = OpenAt(directory, part, DirectoryOnly | NoFollow, 0);
+                }
+                var parent = Handle(child);
+                pinned.Push(parent);
+                directory = parent.DangerousGetHandle().ToInt32();
+            }
+
+            string filename = segments[^1];
+            int flags = NoFollow | NonBlock | (write ? 2 : 0);
+            int file;
+            if (create && !Mac)
+            {
+                file = OpenAt(directory, filename, flags | LinuxCreateExclusive, 438);
+                if (file < 0 && Marshal.GetLastPInvokeError() != Exists)
+                    throw new IOException("Cannot create workspace file.");
+                created = file >= 0;
+                if (!created) file = OpenAt(directory, filename, flags, 0);
+            }
+            else
+            {
+                file = OpenAt(directory, filename, flags, 0);
+                if (file < 0 && create && Marshal.GetLastPInvokeError() == Missing)
+                {
+                    DiffImage.EnsureNoLinks(relative);
+                    try
+                    {
+                        var newFile = new FileStream(relative, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+                        created = true;
+                        return newFile;
+                    }
+                    catch (IOException) when (File.Exists(relative))
+                    { file = OpenAt(directory, filename, flags, 0); }
+                }
+            }
+            var handle = Handle(file);
+            try
+            {
+                if (LockFile(file, (write ? 2 : 1) | 4) != 0) throw new IOException("Workspace file is busy.");
+                var stream = new FileStream(handle, write ? FileAccess.ReadWrite : FileAccess.Read);
+                if (stream.CanSeek) return stream;
+                stream.Dispose();
+                throw new IOException("Workspace diff requires a regular file.");
+            }
+            catch { handle.Dispose(); throw; }
+        }
+        finally { while (pinned.TryPop(out var parent)) parent.Dispose(); }
+    }
+
+    private static SafeFileHandle Handle(int descriptor) =>
+        descriptor < 0 ? throw new IOException("Workspace path unavailable or unsafe.") : new(descriptor, ownsHandle: true);
+
+    private static FileStream OpenManaged(string path, bool write, bool create, out bool created)
+    {
+        DiffImage.EnsureNoLinks(path);
+        if (create)
+        {
+            if (Path.GetDirectoryName(path) is { Length: > 0 } parent) Directory.CreateDirectory(parent);
+            try
+            {
+                var stream = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+                created = true;
+                return stream;
+            }
+            catch (IOException) when (File.Exists(path)) { }
+        }
+
+        created = false;
+        return new FileStream(path, FileMode.Open, write ? FileAccess.ReadWrite : FileAccess.Read,
+            write ? FileShare.None : FileShare.Read);
+    }
+}
