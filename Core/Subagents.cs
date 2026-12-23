@@ -41,7 +41,8 @@ public sealed partial class Session
         catch (ObjectDisposedException) { return false; }
     }
 
-    private async Task<Result> DelegateAsync(ReadCall call, TurnOptions options, CancellationToken parent)
+    private async Task<Result> DelegateAsync(ReadCall call, TurnOptions options, CancellationToken parent,
+        Task? admitAfter = null, TaskCompletionSource? admitted = null)
     {
         Result Fail(string reason) => new(call.Id, false, reason);
         if (options.MaxSubagents == 0 || options.EvaluationOnly) return Fail("Delegation disabled.");
@@ -129,7 +130,17 @@ public sealed partial class Session
         if (resume != null && (resume.Role != role || resume.Model != selected))
             return Fail("A resumed agent must keep its role and model.");
         var owner = coordinator ?? this;
-        if (Interlocked.Increment(ref owner.delegated) > options.MaxSubagents) return Fail("Delegation limit reached.");
+        bool allowedSlot;
+        try
+        {
+            if (admitAfter != null) await admitAfter.WaitAsync(parent);
+            allowedSlot = Interlocked.Increment(ref owner.delegated) <= options.MaxSubagents;
+        }
+        finally
+        {
+            admitted?.TrySetResult();
+        }
+        if (!allowedSlot) return Fail("Delegation limit reached.");
 
         var id = Guid.NewGuid();
         var assignment = task.GetString()!;

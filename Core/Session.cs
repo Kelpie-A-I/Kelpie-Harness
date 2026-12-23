@@ -142,7 +142,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         }
     }
 
-    private async Task<Result> Dispatch(ReadCall call, TurnOptions options, CancellationToken token, bool nested = false)
+    private async Task<Result> Dispatch(ReadCall call, TurnOptions options, CancellationToken token, bool nested = false,
+        Task? admitAfter = null, TaskCompletionSource? admitted = null)
     {
         token.ThrowIfCancellationRequested();
         await EmitAsync(new("tool_execution_start", Call: call));
@@ -182,7 +183,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 options.MaxSubagents > 0 && call.Resource == "{}")
                 result = new(call.Id, true, ProfileList(options));
             else if (call.Name is "subagent" or "subagent_start")
-                result = await DelegateAsync(call, options, token);
+                result = await DelegateAsync(call, options, token, admitAfter, admitted);
             else if (call.Name == "skill" && options.Skills == null &&
                 skills.TryGetValue(call.Resource, out var skill))
                 result = new(call.Id, true, await skill.Load(token));
@@ -207,6 +208,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         }
         finally
         {
+            admitted?.TrySetResult();
             // A tool may change external state before returning an error or cancellation.
             if (affectsDecisions)
             {
@@ -583,7 +585,16 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 if (options.ParallelReads && calls.Count > 1 && (calls.All(workspace.CanRunInParallel) ||
                     !options.AllowSubagentWrites && calls.All(c => c.Name == "subagent")))
                 {
-                    var results = await Task.WhenAll(calls.Select(call => Dispatch(call, options, token)));
+                    bool orderedSubagents = calls.All(c => c.Name == "subagent");
+                    Task? previousAdmit = null;
+                    var pendingCalls = new Task<Result>[calls.Count];
+                    for (int i = 0; i < calls.Count; i++)
+                    {
+                        var slot = orderedSubagents ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+                        pendingCalls[i] = Dispatch(calls[i], options, token, admitAfter: previousAdmit, admitted: slot);
+                        previousAdmit = slot?.Task;
+                    }
+                    var results = await Task.WhenAll(pendingCalls);
                     foreach (var result in results) await AddResultAsync(result);
                 }
                 else
