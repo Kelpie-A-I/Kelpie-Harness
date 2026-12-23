@@ -2,7 +2,7 @@
 
 The authenticated Host exposes a read-only completed-task timeline and
 usage breakdown. The existing session event stream and history endpoints
-are unchanged. This backend has no UI, exporter, or external polling.
+are unchanged. This backend has no UI, exporter, or background polling.
 
 ## Read a session and a completed task
 
@@ -41,6 +41,58 @@ omits message contents, raw tool IDs, argument and result payloads,
 credentials, raw headers and exception messages. Use the separately
 authorized conversation history for original content. The new API
 sends no data to any provider and does not alter execution policy.
+
+## Build a timeline from recorded spans
+
+A task exposes wall duration, full-task `traceCounts`, usage rows and
+paged events. Counts survive event eviction. Tool counts include admitted
+broker dispatches, including nested calls; a supplemental MCP span is
+not another tool dispatch. Model and decision counts are separate.
+Reported and estimated costs, input/output/cache tokens and timings
+remain grouped by the actual provider/model/profile. A value with no
+provider report remains unknown.
+
+Each event has a sequence and a monotonic offset in milliseconds from
+task start. A span has an opaque `id`, optional `parentId`, start offset,
+duration and status. Start and finish events share the same ID; an
+inference record is emitted once with measured start and end. Display the
+final record for each span ID instead of summing both events. The parent
+link is causal, not an instruction to serialize the spans: asynchronous
+subagents can outlive the tool that launched them, and independent spans
+may overlap. Missing durations do not become zero-duration operations.
+`unpairedSpans`, dropped-event counts and the cursor gap distinguish an
+incomplete recorded trace from a complete one. A span may refer to a
+parent outside the current page or an evicted event.
+
+A Code Mode call is one outer `code_mode` span. Its brokered operations
+are nested tool spans; an actual MCP invocation is a child of the
+corresponding tool, not a second execution. Decision SDK calls and
+configured classifier/image requests follow the active script span.
+Approval spans start when the user interaction is published, end when
+answered or cancelled, and link to the corresponding tool. A worker
+handoff covers queue admission through execution start (or its terminal
+queue outcome). Worker spans carry the subagent, its parent and profile.
+Actual inference identity is recorded on each model span, independently
+of which model another worker or the coordinator used. An applied
+reasoning effort, where available, is metadata on that LLM call.
+
+For each physical decision call the trace records the mechanism, the
+specific hook or hooks, questions sent and well-formed answers received.
+A validated answer is not a claim that the Harness took the advice.
+Use related outcome events (for example `tool_routed`, `approval_automatic`)
+to show application and fallback. A cached or skipped decision is not
+a new inference request. Batch spans count once, not once per question.
+A named skill can be selected and fail to load; only a completed load
+means it was added to the request context or returned by the skill tool.
+Neither event claims the model followed it. MCP metadata contains the
+configured connector label and authorized operation name, never an
+endpoint, credential or decoded payload.
+
+Use these events for visual playback only. Reading or replaying a trace
+does not repeat any operation. Tool payloads, prompts, answers and raw
+provider metadata do not enter the trace; existing authorized history
+remains the source for any permitted output view. Traces restored from
+older checkpoints can lack the new span/count fields.
 
 ## Interpret usage
 
@@ -98,13 +150,73 @@ sends no data to any provider and does not alter execution policy.
   identity rather than retaining unbounded rows. Model usage outside
   these tracked tasks (for example branch handoff) is not in this view.
 
+## Subscription quota snapshots
+
+`GET /sessions/subscription-quotas` requires the same trust token as
+other Host reads and is not cached. This is distinct from API requests
+and tokens per minute. A host can register an `ISubscriptionQuotaSource`
+for an already-connected and user-authorized account transport.
+`CodexSubscriptionQuotaSource` accepts a trusted callback returning the
+JSON-RPC result of the official Codex app-server
+[`account/rateLimits/read` contract](https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/schema/json/v2/GetAccountRateLimitsResponse.json).
+The host must keep the transport scoped to the authorized account and
+supply an opaque local account alias; do not read credentials, spawn a
+login or route external endpoints through the callback.
+
+A snapshot contains provider, source, optional opaque account scope,
+observation time and metered windows. Five-hour (300 minutes) and
+weekly (10,080 minutes) windows are recognized by the reported duration,
+not by primary/secondary position. Other windows are kept separately.
+A zero percentage is distinct from an unknown percentage. Reset times
+are provider-reported and do not imply a new balance if stale. The
+standalone Host has no Codex app-server transport registered and
+reports `unavailable`; it does not reuse ChatGPT OAuth credentials or
+infer a subscription's limits from API headers.
+
+## Add trace coverage for a Harness feature
+
+1. Check whether the feature runs, delegates, authorizes, waits for or
+   changes an operation. If not, record why the trace is not applicable.
+2. Reuse `Session.Dispatch` for actual tools, including script and
+   retrieval children, `InferenceTelemetry` for a model request and
+   `DecisionEngine.Query`/`MeteredAdvisor` for decision dispatch, setting
+   an explicit hook label at its call site. A new execution boundary
+   outside these paths can use `ExecutionTrace.MeasureAsync` and the
+   normal activity callback. Keep its name a stable machine label.
+3. Carry the current parent in the existing trace scope; start timing
+   just before the real operation. Close exactly once for success,
+   failure or cancellation, including in asynchronous paths. Use
+   monotonic timestamps and do not synthesize outcomes after a loss.
+   Use nullable fields if data is unavailable, and report projection
+   gaps rather than presenting incomplete data as complete.
+4. Carry only validated configured identifiers and documented numeric
+   metadata. Never expose prompt text, raw arguments/results, secrets,
+   file paths, hidden reasoning, raw exceptions or provider payloads.
+5. Test the real session or broker entry point. Verify parent/owner
+   links, start/finish or an honest incomplete status, metrics without
+   duplicates, denial/cancel where applicable and no sensitive data.
+   Update this coverage matrix in the same change.
+
+| Operation | Trace source | Regression coverage |
+| --- | --- | --- |
+| LLM, Auto and reasoning | Logical stream, identity and selected effort; distinct timing sources | Portable timed fixtures and authenticated streaming Host smoke |
+| Decision hooks | Model, skills, reasoning, routing, context, approval, Goal, semantic retrieval, output screening, child report and Code Mode SDK at real dispatch | Portable task/decision fixtures; native SDK integration and authenticated Goal smoke |
+| Native/host tools and approval | Shared dispatch span and interaction wait | Portable task checks; approved, cancelled and redacted HTTP runs |
+| Nested Code/Code Mode | Outer execution span with broker, MCP, decision and configured script-model children | Portable nested broker test and platform-native worker test |
+| Skills / MCP | Selection, load completion and authorized connector invocation | Portable graph check and real loopback MCP/skill Host fixtures |
+| Worker and handoff | Queue, execution, hierarchy and profile; separate inference identity | Portable concurrent/nested workers and HTTP distinct child model |
+| Goal, retries and failures | Attempt and status markers; single usage receipt per logical request | Portable retries, failures and cancellation; authenticated Goal smoke |
+| Retention and recovery | Gaps, stable sequence, cumulative counts, encrypted checkpoint | Portable wide-task and restart checks plus Host restart |
+| Subscription and API limits | Opt-in Codex app-server port versus API header snapshots | Schema fixtures, retry fixture and authenticated no-transport HTTP response |
+
 ## Validate locally
 
 ```sh
 dotnet build -m:1 -c Release -warnaserror
 dotnet run --no-build -c Release --project Checks -- --task-observability
+dotnet run --no-build -c Release --project Checks -- --trace-native
 python3 Checks/task_observability_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
 ```
 
-The Host smoke requires port 5248 to be free, starts its own loopback
+The native test requires the platform's normal process isolation. The Host smoke requires port 5248 to be free, starts its own loopback
 fixture providers, and sends no requests to paid or real models.

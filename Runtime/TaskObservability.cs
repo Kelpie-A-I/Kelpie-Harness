@@ -1,15 +1,20 @@
-using System.Diagnostics;
-
 namespace Kelpie.Runtime;
 
+public sealed record TaskTraceCounts(long ModelCalls, long DecisionCalls, long ToolCalls, long Delegations,
+    long FailedOperations, long UnpairedSpans);
+public sealed record TaskSpan(Guid Id, string Kind, long? StartOffsetMs, long? DurationMs, string? Status,
+    Guid? ParentId, Guid? OwnerSubagentId, Guid? ParentSubagentId, string? OwnerProfile, ModelIdentity? Model,
+    string? Name = null, string? Source = null, McpToolIdentity? Mcp = null);
 public sealed record TaskSummary(Guid Id, ActionMode Mode, string Status, DateTimeOffset StartedAt,
-    DateTimeOffset? CompletedAt, long? DurationMs, int Attempts, long EventCount, long DroppedEvents);
+    DateTimeOffset? CompletedAt, long? DurationMs, int Attempts, long EventCount, long DroppedEvents,
+    TaskTraceCounts? TraceCounts = null);
 public sealed record TaskEvent(long Sequence, DateTimeOffset At, string Kind, int? Attempt = null, string? Role = null,
     string? Tool = null, Guid? CallId = null, Guid? InteractionId = null, Guid? SubagentId = null,
-    string? Status = null, long? DurationMs = null, InferenceMeasurement? Inference = null);
+    string? Status = null, long? DurationMs = null, InferenceMeasurement? Inference = null, long? OffsetMs = null,
+    TaskSpan? Span = null);
 public sealed record GenerationRateSummary(long Requests, long OutputTokens, double DurationMs)
 {
-    public double TokensPerSecond => OutputTokens * 1000d / DurationMs;
+    public double? TokensPerSecond => new GenerationRate(OutputTokens, DurationMs).TokensPerSecond;
 }
 public sealed record ResponseTimingSummary(long FirstTextRequests, double TotalTimeToFirstTextMs,
     GenerationRateSummary? ProviderGeneration, GenerationRateSummary? ObservedStream)
@@ -92,164 +97,6 @@ internal sealed class UsageTotals
         b > decimal.MaxValue - (a ?? 0) ? decimal.MaxValue : (a ?? 0) + b;
 }
 
-internal sealed class TaskTrace(Guid id, ActionMode mode)
-{
-    internal const int EventCapacity = 256;
-    private static readonly HashSet<string> KnownTools = new(StringComparer.Ordinal)
-    {
-        "read", "write", "edit", "verify_text", "ls", "grep", "find", "semantic_find", "bash", "powershell", "shell",
-        "codemode", "code", "question", "skill", "recall", "todo", "subagent", "subagent_start", "subagent_wait",
-        "subagent_send", "subagent_inbox", "subagent_report", "subagent_status", "subagent_profiles", "control_observe", "control_act"
-    };
-    private readonly long started = Stopwatch.GetTimestamp();
-    private readonly DateTimeOffset startedAt = DateTimeOffset.UtcNow;
-    private readonly Queue<TaskEvent> entries = new();
-    private readonly Dictionary<(Guid? Child, string RawId), (Guid Id, long Started, string? Tool)> calls = [];
-    private readonly Dictionary<Guid, long> interactions = [];
-    private readonly Dictionary<Guid, long> subagents = [];
-    private long sequence;
-    private int attempt;
-    private TaskObservation? finished;
-    internal Guid Id => id;
-    internal UsageTotals Usage { get; } = new();
-
-    internal TaskSummary Summary => finished?.Summary ??
-        new(id, mode, "running", startedAt, null, null, attempt, sequence, sequence - entries.Count);
-
-    internal void Add(Activity? activity, Interaction? interaction, InferenceMeasurement? inference)
-    {
-        if (finished != null) return;
-        if (interaction is { } prompt)
-        {
-            interactions[prompt.Id] = Stopwatch.GetTimestamp();
-            Append(prompt.Kind == "approval" ? "approval_requested" : "question_requested", tool: Tool(prompt.Tool),
-                interactionId: prompt.Id, child: prompt.SubagentId, callId: FindCall(prompt.SubagentId, prompt.TraceCall));
-            return;
-        }
-        if (activity == null) return;
-        var child = activity.SubagentId;
-        if (inference != null)
-        {
-            Usage.Add(inference);
-            Append("inference", child: child, status: inference.Status, elapsed: inference.DurationMs, inference: inference);
-            return;
-        }
-
-        switch (activity.Kind)
-        {
-            case "goal_attempt":
-                attempt++;
-                Append("goal_attempt");
-                break;
-            case "goal_evaluation":
-                Append("goal_evaluation");
-                break;
-            case "turn_start":
-            case "subagent_turn_start":
-            case "context_retry":
-            case "subagent_context_retry":
-            case "context_compacted":
-            case "decision_fallback":
-            case "subagent_decision_fallback":
-            case "tool_output_screened":
-            case "goal_operation_skipped":
-            case "goal_operation_conflict":
-            case "goal_operation_unknown":
-            case "subagent_queued":
-                Append(activity.Kind, child: child);
-                break;
-            case "approval_automatic":
-            case "subagent_approval_automatic":
-                var approved = activity.TraceCall ?? activity.Call;
-                Append("approval_automatic", tool: Tool(approved?.Name), child: child, status: "approved",
-                    callId: FindCall(child, approved));
-                break;
-            case "subagent_start" when child.HasValue:
-                subagents[child.Value] = Stopwatch.GetTimestamp();
-                Append("subagent_start", child: child);
-                break;
-            case "subagent_end" when child.HasValue:
-                Append("subagent_end", child: child, status: Status(activity.Detail),
-                    elapsed: subagents.Remove(child.Value, out var subagent) ? Elapsed(subagent) : null);
-                break;
-            case "message_end":
-            case "subagent_message_end":
-                var role = activity.TraceRole ?? (activity.Message switch { User => "user", Assistant => "assistant", _ => null });
-                if (role != null) Append("message", role: role, child: child);
-                break;
-            case "tool_execution_start":
-            case "subagent_tool_execution_start":
-            case "tool_execution_end":
-            case "subagent_tool_execution_end":
-                if ((activity.TraceCall ?? activity.Call) is { } call)
-                {
-                    var key = (child, call.Id);
-                    if (activity.Kind.EndsWith("_start", StringComparison.Ordinal))
-                    {
-                        var callId = Guid.NewGuid();
-                        if (calls.Count < EventCapacity) calls[key] = (callId, Stopwatch.GetTimestamp(), Tool(call.Name));
-                        Append("tool_started", tool: Tool(call.Name), callId: callId, child: child);
-                    }
-                    else
-                    {
-                        var found = calls.Remove(key, out var begun);
-                        var success = activity.TraceSuccess ?? (activity.Message as Result)?.Success;
-                        Append("tool_result", tool: Tool(call.Name), callId: found ? begun.Id : null, child: child,
-                            status: success == true ? "completed" : success == false ? "failed" : null,
-                            elapsed: found ? Elapsed(begun.Started) : null);
-                    }
-                }
-                break;
-        }
-    }
-
-    internal void InteractionEnded(Interaction prompt, string status)
-    {
-        if (finished != null) return;
-        Append(prompt.Kind == "approval" ? "approval_resolved" : "question_resolved", tool: Tool(prompt.Tool),
-            child: prompt.SubagentId, interactionId: prompt.Id, status: status,
-            callId: FindCall(prompt.SubagentId, prompt.TraceCall),
-            elapsed: interactions.Remove(prompt.Id, out var begun) ? Elapsed(begun) : null);
-    }
-
-    internal TaskObservation Finish(string status)
-    {
-        if (finished != null) return finished;
-        if (status is "failed" or "cancelled")
-        {
-            foreach (var (key, call) in calls)
-                Append("tool_result", tool: call.Tool, callId: call.Id, child: key.Child, status: "interrupted",
-                    elapsed: Elapsed(call.Started));
-            Append("task_" + status, status: status);
-        }
-        Append("task_finished", status: status, elapsed: Elapsed(started));
-        finished = new(new(id, mode, status, startedAt, DateTimeOffset.UtcNow, Elapsed(started), Math.Max(attempt, 1),
-            sequence, sequence - entries.Count), entries.ToArray(), Usage.Snapshot());
-        calls.Clear();
-        interactions.Clear();
-        subagents.Clear();
-        return finished;
-    }
-
-    internal void Append(string kind, string? role = null, string? tool = null, Guid? callId = null,
-        Guid? interactionId = null, Guid? child = null, string? status = null, long? elapsed = null,
-        InferenceMeasurement? inference = null)
-    {
-        if (entries.Count == EventCapacity) entries.Dequeue();
-        entries.Enqueue(new(++sequence, DateTimeOffset.UtcNow, kind, attempt == 0 ? null : attempt, role,
-            tool, callId, interactionId, child, status, elapsed, inference));
-    }
-
-    private Guid? FindCall(Guid? child, ReadCall? call) =>
-        call != null && calls.TryGetValue((child, call.Id), out var begun) ? begun.Id : null;
-
-    private static long Elapsed(long start) => (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-    private static string? Tool(string? name) => name == null ? null : KnownTools.Contains(name) ? name :
-        name.StartsWith("mcp__", StringComparison.Ordinal) ? "mcp" : "custom";
-    private static string? Status(string value) => value is "completed" or "complete" or "failed" or "cancelled" or
-        "interrupted" or "stalled" or "timeout" or "timed_out" ? value : null;
-}
-
 public sealed partial class Conversation
 {
     private const int RetainedTasks = 16;
@@ -318,7 +165,11 @@ public sealed partial class Conversation
     {
         var identity = measured.Kind == "decision" && decisionIdentity is { } configured &&
             (measured.Identity.Model == null || measured.Identity.Model == configured.Model) ? configured : measured.Identity;
-        var inference = measured with { Identity = new(Label(identity.Provider), Label(identity.Model), Label(identity.Profile)) };
+        var inference = measured with
+        {
+            Identity = new(TaskTrace.TraceLabel(identity.Provider), TaskTrace.TraceLabel(identity.Model), TaskTrace.TraceLabel(identity.Profile)),
+            ReasoningEffort = TaskTrace.TraceLabel(measured.ReasoningEffort)
+        };
         if (measured.Kind == "llm" && identity.Profile is { } profile &&
             telemetryPrices.TryGetValue(profile, out var price) &&
             measured.InputTokens is long input && measured.OutputTokens is long output)
@@ -335,11 +186,6 @@ public sealed partial class Conversation
         }
         return inference;
     }
-
-    private static string? Label(string? value) => value is { Length: > 0 and <= 160 } &&
-        value.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '/' or ':') &&
-        !value.StartsWith("sk-", StringComparison.OrdinalIgnoreCase) &&
-        !value.StartsWith("ghp_", StringComparison.OrdinalIgnoreCase) ? value : null;
 
     internal ObservabilityState CaptureObservability() => new(completedTasks.ToArray(), executionUsage.Snapshot());
 

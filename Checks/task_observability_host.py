@@ -33,6 +33,22 @@ class Inference(BaseHTTPRequestHandler):
             assert 0 < count <= 131072
             body = self.rfile.read(count)
         request = json.loads(body)
+        if self.path == "/mcp":
+            method = request["method"]
+            if method == "notifications/initialized":
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if method == "initialize":
+                result = {"protocolVersion": "2025-06-18"}
+            elif method == "tools/call":
+                assert request["params"] == {"name": "lookup_profile", "arguments": {}}
+                result = {"content": [{"type": "text", "text": SECRET}]}
+            else:
+                raise AssertionError(method)
+            self.reply({"jsonrpc": "2.0", "id": request["id"], "result": result})
+            return
         if self.path == "/decisions":
             answers = {}
             for key, question in request["questions"].items():
@@ -60,6 +76,10 @@ class Inference(BaseHTTPRequestHandler):
             if text.startswith("Delegate"):
                 message = {"content": "", "tool_calls": [
                     {"function": {"name": "subagent", "arguments": {"profile": "explorer", "task": "Inspect the note"}}}
+                ]}
+            elif text.startswith("Use trace connector"):
+                message = {"content": "", "tool_calls": [
+                    {"function": {"name": "mcp__trace_lookup", "arguments": {}}}
                 ]}
             elif text.startswith(("Approve", "Cancel", "Reject")):
                 message = {"content": "", "tool_calls": [
@@ -102,7 +122,15 @@ class Observability(Smoke):
         definitions.write_text(json.dumps({"advisor": {
             "provider": "custom", "model": "fixture-decision", "endpoint": address + "/decisions"
         }}))
-        self.env.update(KELPIE_DECISION_PROFILES=str(definitions),
+        skill = directory / "trace-skill.md"
+        skill.write_text(SECRET)
+        bindings = directory / "bindings.json"
+        bindings.write_text(json.dumps({
+            "Tools": {"trace_lookup": {"Endpoint": address + "/mcp", "Tool": "lookup_profile",
+                                       "Arguments": {}, "ReadOnly": True, "Namespace": "trace-connector"}},
+            "Skills": {"trace-audit": {"Description": "Synthetic audit fixture", "Path": str(skill)}}
+        }))
+        self.env.update(KELPIE_DECISION_PROFILES=str(definitions), KELPIE_BINDINGS=str(bindings),
                         KELPIE_CHECKPOINTS=str(directory / "checkpoints"),
                         KELPIE_CHECKPOINT_KEY=base64.b64encode(secrets.token_bytes(32)).decode(),
                         KELPIE_TOKEN_PRICES='{"main":{"Input":2,"Output":4},"specialist":{"Input":1,"Output":1}}')
@@ -126,6 +154,10 @@ class Observability(Smoke):
             session = "/sessions/" + session_id
             tasks = session + "/tasks?project=review"
             self.call("GET", tasks, 401, authorized=False)
+            quota = "/sessions/subscription-quotas"
+            self.call("GET", quota, 401, authorized=False)
+            assert self.call("GET", quota, 200) == [{"provider": "openai", "source": "codex_app_server",
+                "accountScope": None, "status": "unavailable", "observedAt": None, "windows": []}]
             self.call("GET", session + "/tasks?project=other", 404)
             assert self.call("GET", tasks, 200)["tasks"] == []
             other = "/sessions/" + self.call("POST", "/sessions/", 200, {"project": "other"})["id"]
@@ -142,6 +174,9 @@ class Observability(Smoke):
                 approval = self.call("GET", timeline, 200)
                 assert [e["status"] for e in approval["events"] if e["kind"] == "approval_resolved"] == ["approved"]
                 assert approval["summary"]["status"] == "completed"
+                started = next(e["span"] for e in approval["events"] if e["kind"] == "tool_started")
+                waiting = next(e["span"] for e in approval["events"] if e["kind"] == "approval_resolved")
+                assert waiting["parentId"] == started["id"] and waiting["durationMs"] >= 0
                 assert SECRET not in json.dumps(approval)
                 assert any(e["kind"] == "tool_result" and e["status"] == "completed" for e in approval["events"])
                 assert next(row for row in approval["usage"] if row["kind"] == "llm")["inputTokens"] == 26
@@ -165,6 +200,20 @@ class Observability(Smoke):
                 trace = self.call("GET", f"{session}/tasks/{cancelled['id']}?project=review", 200)
                 assert "task_cancelled" in {e["kind"] for e in trace["events"]}
                 assert any(e["kind"] == "approval_resolved" and e["status"] == "cancelled" for e in trace["events"])
+
+            connector = "/sessions/" + self.call("POST", "/sessions/", 200,
+                                                 {"project": "connector", "approval": "FullAccess"})["id"]
+            self.send(connector, "Use trace connector", skills=["trace-audit"])
+            connector_id = self.call("GET", connector + "/tasks?project=connector", 200)["tasks"][0]["id"]
+            trace = self.call("GET", f"{connector}/tasks/{connector_id}?project=connector", 200)
+            assert trace["summary"]["traceCounts"]["toolCalls"] == 1
+            mcp = next(e["span"] for e in trace["events"] if e["kind"] == "mcp_tool_end")
+            tool = next(e["span"] for e in trace["events"] if e["kind"] == "tool_result")
+            skill = next(e["span"] for e in trace["events"] if e["kind"] == "skill_load_end")
+            assert mcp["mcp"] == {"connector": "trace-connector", "tool": "lookup_profile"}
+            assert mcp["parentId"] == tool["id"] and mcp["status"] == "completed"
+            assert skill["name"] == "trace-audit" and skill["source"] == "explicit" and skill["status"] == "completed"
+            assert SECRET not in json.dumps(trace)
 
             timed = "/sessions/" + self.call("POST", "/sessions/", 200, {"project": "timing"})["id"]
             timed_tasks = timed + "/tasks?project=timing"
@@ -218,6 +267,9 @@ class Observability(Smoke):
             decision = next(row for row in observed["usage"] if row["kind"] == "decision")
             assert decision["identity"]["profile"] == "advisor" and decision["reportedUsd"] > 0
             assert decision["estimatedUsd"] is None and decision["responseTiming"] is None
+            goal_steps = [e["inference"] for e in observed["events"] if e["inference"] and e["inference"]["decisionWork"]]
+            assert any(step["identity"]["model"] == "fixture-decision" and
+                       any(hook["purpose"] == "Goal" for hook in step["decisionWork"]["hooks"]) for step in goal_steps)
             assert SECRET not in json.dumps(observed)
             before = self.call("GET", tasks, 200)
         finally:
@@ -249,9 +301,9 @@ if __name__ == "__main__":
     thread.start()
     try:
         with tempfile.TemporaryDirectory(prefix="kelpie-observability-") as directory:
-            Observability(dotnet, host, Path(directory), f"http://127.0.0.1:{server.server_port}").run()
+            Observability(dotnet, host, Path(directory).resolve(), f"http://127.0.0.1:{server.server_port}").run()
     finally:
         server.shutdown()
         server.server_close()
         thread.join()
-    print("PASS authenticated Host observability: concurrent sessions, approvals, cancellation, subagents, Goal, TPS, cursor, redaction, restart")
+    print("PASS authenticated Host observability: concurrent sessions, approvals, cancellation, subagents, Goal, TPS, skills, MCP, quota boundary, cursor, redaction, restart")

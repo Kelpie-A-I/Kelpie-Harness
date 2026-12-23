@@ -9,14 +9,25 @@ public sealed record ProviderRateLimits(DateTimeOffset ObservedAt, RateLimitWind
     RateLimitWindow? ProjectTokens = null);
 public sealed record GenerationRate(long OutputTokens, double DurationMs)
 {
-    public double TokensPerSecond => OutputTokens * 1000d / DurationMs;
+    public double? TokensPerSecond
+    {
+        get
+        {
+            if (OutputTokens <= 0 || DurationMs <= 0 || !double.IsFinite(DurationMs)) return null;
+            double rate = OutputTokens * 1000d / DurationMs;
+            return double.IsFinite(rate) ? rate : null;
+        }
+    }
 }
 public sealed record ResponseTiming(double? TimeToFirstTextMs, GenerationRate? ProviderGeneration,
     GenerationRate? ObservedStream);
+public sealed record DecisionHook(string Purpose, int Questions, int ValidAnswers);
+public sealed record DecisionWork(string Mechanism, DecisionHook[] Hooks);
 public sealed record InferenceMeasurement(string Kind, ModelIdentity Identity, string Status, long DurationMs,
     long? InputTokens, long? OutputTokens, long? CacheReadTokens = null, long? CacheWriteTokens = null,
     long? UnreportedCacheInput = null, decimal? ReportedUsd = null, decimal? EstimatedUsd = null,
-    ProviderRateLimits? RateLimits = null, ResponseTiming? ResponseTiming = null);
+    ProviderRateLimits? RateLimits = null, ResponseTiming? ResponseTiming = null, DecisionWork? DecisionWork = null,
+    string? Purpose = null, string? ReasoningEffort = null);
 
 public static class InferenceTelemetry
 {
@@ -26,11 +37,13 @@ public static class InferenceTelemetry
 
     internal static long? Count(long? value) => value is >= 0 ? value : null;
 
-    internal static InferenceMeasurement Decision(object provider, string status, long started, long? input,
-        long? output, decimal? cost, bool estimated) =>
-        new("decision", new(null, (provider as IBatchDecisionModel)?.DecisionModelId), status,
+    internal static Activity Decision(object provider, string status, long started, long? input,
+        long? output, decimal? cost, bool estimated, DecisionWork work) =>
+        new("inference", Inference: new("decision", new(null, (provider as IBatchDecisionModel)?.DecisionModelId), status,
             (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds, Count(input), Count(output),
-            ReportedUsd: !estimated && cost >= 0 ? cost : null, EstimatedUsd: estimated && cost >= 0 ? cost : null);
+            ReportedUsd: !estimated && cost >= 0 ? cost : null, EstimatedUsd: estimated && cost >= 0 ? cost : null,
+            DecisionWork: work))
+        { Trace = new(Guid.NewGuid(), ExecutionTrace.Current, started, Stopwatch.GetTimestamp()) };
 
     internal sealed class LanguageModel(ILanguageModel inner, ModelIdentity identity, Func<Activity, Task> report,
         TimeProvider? clock = null) : ILanguageModel
@@ -42,8 +55,11 @@ public static class InferenceTelemetry
         {
             var time = clock ?? TimeProvider.System;
             var started = time.GetTimestamp();
+            var trace = new ExecutionTrace(Guid.NewGuid(), ExecutionTrace.Current, Stopwatch.GetTimestamp());
+            List<string>? outputCalls = null;
             long? firstText = null, lastText = null;
             bool calledTool = false;
+            var instruction = history.OfType<Instructions>().FirstOrDefault();
             Usage? last = null;
             ProviderRateLimits? limits = null;
             var complete = false;
@@ -60,7 +76,12 @@ public static class InferenceTelemetry
                     if (!more) break;
                     var item = stream.Current;
                     if (item is Usage measured) last = measured;
-                    else if (item is Request) calledTool = true;
+                    else if (item is Request request)
+                    {
+                        calledTool = true;
+                        outputCalls ??= [];
+                        if (outputCalls.Count < 256 && request.Call?.Id is { Length: > 0 and <= 256 } id) outputCalls.Add(id);
+                    }
                     else if (item is Delta { Text.Length: > 0 })
                     {
                         lastText = time.GetTimestamp();
@@ -95,8 +116,10 @@ public static class InferenceTelemetry
                 var timing = first == null && generation == null && observed == null ? null : new ResponseTiming(first, generation, observed);
                 var measurement = new InferenceMeasurement("llm", identity, status,
                     (long)time.GetElapsedTime(started).TotalMilliseconds, input, output, read, written, unreported,
-                    RateLimits: limits, ResponseTiming: timing);
-                await report(new("inference", Inference: measurement));
+                    RateLimits: limits, ResponseTiming: timing, Purpose: instruction?.TracePurpose ?? "response",
+                    ReasoningEffort: instruction?.Effort);
+                await report(new("inference", Inference: measurement)
+                { Trace = trace with { Ended = Stopwatch.GetTimestamp(), OutputCalls = outputCalls } });
             }
         }
     }

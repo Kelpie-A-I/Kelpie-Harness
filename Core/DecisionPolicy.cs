@@ -1,7 +1,10 @@
 namespace Kelpie;
 
 public enum RoutingMode { Direct, Forced, Hint, None, Passthrough }
-public sealed record DecisionQuestion(string Id, string Prompt, string[]? Options = null);
+public sealed record DecisionQuestion(string Id, string Prompt, string[]? Options = null)
+{
+    internal string? TracePurpose { get; init; }
+}
 public sealed record DecisionAnswer(string Id, int? Index, double Confidence)
 {
     public string? Fallback { get; init; }

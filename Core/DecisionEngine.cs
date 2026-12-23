@@ -148,10 +148,13 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
     }
 
     internal async Task<DecisionAnswer[]> Query(string state, DecisionQuestion[] questions,
-        CancellationToken token, ScriptQuota? quota = null, bool reusable = false, string? cacheScope = "")
+        CancellationToken token, ScriptQuota? quota = null, bool reusable = false, string? cacheScope = "",
+        string? purpose = null)
     {
         token.ThrowIfCancellationRequested();
         ValidateBatch(state, questions);
+        if (purpose != null) questions = questions.Select(question => question with
+            { TracePurpose = question.TracePurpose ?? purpose }).ToArray();
         quota?.Questions(questions.Length);
         if (quota != null) await Event("decision_script_questions", questions.Length.ToString());
         var result = questions.Select(q => new DecisionAnswer(q.Id, null, 0) { Fallback = "inconclusive" }).ToArray();
@@ -289,13 +292,25 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
         {
             ledger.Finish(response?.InputTokens, response?.OutputTokens, response?.CostUsd, bound);
             quota?.Meter.Finish(response?.InputTokens, response?.OutputTokens, response?.CostUsd, null);
-            await report(new("inference", Inference: InferenceTelemetry.Decision(provider,
+            await report(InferenceTelemetry.Decision(provider,
                 token.IsCancellationRequested ? "cancelled" : response?.Answers == null ? "failed" : "completed",
                 started,
-                response?.InputTokens, response?.OutputTokens, response?.CostUsd, response?.CostIsEstimate == true)));
+                response?.InputTokens, response?.OutputTokens, response?.CostUsd, response?.CostIsEstimate == true,
+                Describe(source, batch, response?.Answers)));
         }
     }
 
+    private static DecisionWork Describe(string source, DecisionQuestion[] batch, DecisionAnswer[]? answers)
+    {
+        var unique = (answers ?? []).Where(answer => answer?.Id != null)
+            .GroupBy(answer => answer.Id, StringComparer.Ordinal).Where(group => group.Count() == 1)
+            .ToDictionary(group => group.Key, group => group.Single(), StringComparer.Ordinal);
+        return new(source == "subagent" ? "shareable_batch" : "batch",
+            batch.GroupBy(question => question.TracePurpose ?? "Decision").Select(group => new DecisionHook(group.Key,
+                group.Count(), group.Count(question => unique.GetValueOrDefault(question.Id) is
+                    { Index: int index, Confidence: >= 0 and <= 1 } && index >= 0 &&
+                    index < (question.Options?.Length ?? 2)))).ToArray());
+    }
 }
 
 internal sealed class ScriptQuota(ScriptDecisions limits)

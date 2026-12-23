@@ -1,0 +1,67 @@
+namespace Kelpie;
+
+internal sealed record ExecutionTrace(Guid? Id = null, Guid? ParentId = null, long? Started = null, long? Ended = null,
+    string? Status = null, Guid? ParentSubagent = null, string? Profile = null, string? ModelKey = null,
+    IReadOnlyList<string>? OutputCalls = null, string? Name = null, string? Source = null, McpToolIdentity? Mcp = null,
+    ModelIdentity? Model = null)
+{
+    private static readonly AsyncLocal<Guid?> Parent = new();
+    internal static Guid? Current => Parent.Value;
+
+    internal static IDisposable Enter(Guid id)
+    {
+        var scope = new Scope(Parent.Value);
+        Parent.Value = id;
+        return scope;
+    }
+
+    internal static async Task<string> LoadSkillAsync(string name, Skill skill, string selection,
+        Func<Activity, Task> report, CancellationToken token)
+    {
+        var trace = new ExecutionTrace(Guid.NewGuid(), Current, Name: name, Source: selection);
+        await report(new("skill_selected") { Trace = trace });
+        trace = trace with { Started = System.Diagnostics.Stopwatch.GetTimestamp() };
+        await report(new("skill_load_start") { Trace = trace });
+        string status = "failed";
+        try
+        {
+            var loaded = await skill.Load(token);
+            status = "completed";
+            return loaded;
+        }
+        catch (OperationCanceledException) { status = "cancelled"; throw; }
+        finally
+        {
+            await report(new("skill_load_end")
+            { Trace = trace with { Status = status, Ended = System.Diagnostics.Stopwatch.GetTimestamp() } });
+        }
+    }
+
+    internal static async Task<T> MeasureAsync<T>(string module, Func<CancellationToken, Task<T>> run,
+        Func<Activity, Task>? report, CancellationToken token, ModelIdentity? model = null)
+    {
+        if (report == null) return await run(token);
+        var id = Guid.NewGuid();
+        var trace = new ExecutionTrace(id, Current, System.Diagnostics.Stopwatch.GetTimestamp(), Name: module, Model: model);
+        using var scope = Enter(id);
+        await report(new("module_start") { Trace = trace });
+        string status = "failed";
+        try
+        {
+            var value = await run(token);
+            status = "completed";
+            return value;
+        }
+        catch (OperationCanceledException) { status = "cancelled"; throw; }
+        finally
+        {
+            await report(new("module_end")
+            { Trace = trace with { Status = status, Ended = System.Diagnostics.Stopwatch.GetTimestamp() } });
+        }
+    }
+
+    private sealed class Scope(Guid? previous) : IDisposable
+    {
+        public void Dispose() => Parent.Value = previous;
+    }
+}

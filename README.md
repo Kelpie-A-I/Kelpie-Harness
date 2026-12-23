@@ -41,7 +41,8 @@ dotnet run --project Host
 Keep the token private. Give it to the local client through a secure channel.
 The host listens on `http://127.0.0.1:5248`. Only the health check is public in
 API mode. See the [Kelpie Code integration guide](docs/api.md) for installation,
-streaming events, approvals, cancellation and goals.
+streaming events, approvals, cancellation and goals. See [task observability](docs/task-observability.md)
+for execution traces, provider metrics and coverage requirements.
 
 For a local smoke test without a client, set `KELPIE_DEV_CONSOLE=1` before
 starting Host and open the loopback address. The demo workspace contains one note. Without any provider credentials, bindings or

@@ -14,6 +14,7 @@ internal static class Native
             string root = Directory.CreateDirectory(Path.Combine(folder, "root")).FullName;
             File.WriteAllText(Path.Combine(folder, "outside"), "private");
             File.WriteAllText(Path.Combine(root, ".env"), "secret");
+            await ExecutionTraceChecks.Native(check, root, deadline.Token);
             var workspace = new Workspace(new Dictionary<string, ReadGrant>(), ApprovalMode.FullAccess,
                 sandbox: new Sandbox(root: root));
             Task<Result> Call(string name, string args) => workspace.ExecuteAsync(new("id", name, args), deadline.Token);

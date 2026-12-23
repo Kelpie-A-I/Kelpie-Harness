@@ -156,6 +156,9 @@ public sealed partial class Session
         if (options.SubagentTimeoutSeconds is int seconds) stop.CancelAfter(TimeSpan.FromSeconds(seconds));
         var gate = options.AllowSubagentWrites ? serial : readers;
         var previous = currentChild.Value;
+        var trace = new ExecutionTrace(id, ExecutionTrace.Current, ParentSubagent: previous,
+            Profile: profile?.Id ?? (role is "explore" or "review" or "worker" ? role : null), ModelKey: selected);
+        using var scope = ExecutionTrace.Enter(id);
         currentChild.Value = id;
         team?.Open(id.ToString());
         owner.children[id] = stop;
@@ -166,7 +169,8 @@ public sealed partial class Session
         try
         {
             if (call.Name == "subagent_start") await Task.Yield();
-            await EmitAsync(new("subagent_queued", role!, Call: call, SubagentId: id));
+            await EmitAsync(new("subagent_queued", role!, Call: call, SubagentId: id)
+            { Trace = trace with { Started = System.Diagnostics.Stopwatch.GetTimestamp() } });
             await gate.WaitAsync(stop.Token);
             entered = true;
             var currentCatalog = subagentProfiles?.Invoke();
@@ -174,7 +178,8 @@ public sealed partial class Session
                 (currentCatalog?.Find(profile.Id) is not { Enabled: true } current ||
                     current.Revision != profile.Revision || AuthorizedProfileModel(current, options) != selected))
                 return Fail("Subagent profile no longer available.");
-            await EmitAsync(new("subagent_start", role!, Call: call, SubagentId: id));
+            trace = trace with { Started = System.Diagnostics.Stopwatch.GetTimestamp() };
+            await EmitAsync(new("subagent_start", role!, Call: call, SubagentId: id) { Trace = trace });
             var readOnly = resume?.ReadOnly == true || call.Name == "subagent_start" || options.ReadOnly || !options.AllowSubagentWrites || !allowWrites;
             requireSource &=
                 (workspace.Isolation.Root != null || workspace.Catalog(true).Any());
@@ -238,14 +243,18 @@ public sealed partial class Session
                     retried = true;
                     child.FollowUp("No source was inspected. Use the authorized read or search tool now, then answer from its output.");
                 }
-                if (activity.Kind.StartsWith("decision_", StringComparison.Ordinal) || activity.Kind is "tool_routed" or "direct_tool_executed" or "tool_execution_start" or "tool_execution_end" or "usage" or "turn_start" or "context_retry" or "inference" or "message_end" or "approval_automatic")
+                if (activity.Kind.StartsWith("decision_", StringComparison.Ordinal) || activity.Kind is "tool_routed" or "direct_tool_executed" or "tool_execution_start" or "tool_execution_end" or "usage" or "turn_start" or "context_retry" or "inference" or "message_end" or "approval_automatic"
+                    or "skill_selected" or "skill_load_start" or "skill_load_end" or "mcp_tool_start" or "mcp_tool_end" or "module_start" or "module_end"
+                    or "tool_output_screened" or "context_compacted" or "direct_tool_proposed" or "goal_operation_skipped"
+                    or "goal_operation_conflict" or "goal_operation_unknown")
                     return new ValueTask(EmitAsync(new("subagent_" + activity.Kind,
                         activity.Call?.Name ?? activity.Detail, SubagentId: id,
                         ModelKey: activity.ModelKey, Measured: activity.Measured, Inference: activity.Inference)
                     {
                         TraceCall = activity.Call,
                         TraceRole = activity.Message is User ? "user" : activity.Message is Assistant ? "assistant" : null,
-                        TraceSuccess = activity.Message is Result result ? result.Success : null
+                        TraceSuccess = activity.Message is Result result ? result.Success : null,
+                        Trace = activity.Trace
                     }));
                 return ValueTask.CompletedTask;
             });
@@ -259,8 +268,8 @@ public sealed partial class Session
                 return Fail("Unverified investigation: no successful source inspection. Check the resource directly.");
             var overlaps = treeId is Guid key ? await workspace.Isolation.Trees!.OverlapAsync(key, stop.Token) : null;
             reports[id] = new(role, selected, child.Capture(), readOnly, tree, treeId, profile?.Id, profile?.Revision);
-            status = "completed";
             var report = await ProjectReport(final.Text, assignment, options, stop.Token);
+            status = "completed";
             return new(call.Id, true, JsonSerializer.Serialize(new
             {
                 id, role, profile = profile?.Id, model = selected, readOnly, treeId, overlaps, sources = evidence.Take(16).ToArray(), report,
@@ -290,7 +299,8 @@ public sealed partial class Session
             currentChild.Value = previous;
             owner.children.TryRemove(id, out _);
             if (entered) gate.Release();
-            await EmitAsync(new("subagent_end", status, Call: call, SubagentId: id));
+            await EmitAsync(new("subagent_end", status, Call: call, SubagentId: id)
+            { Trace = trace with { Ended = System.Diagnostics.Stopwatch.GetTimestamp() } });
         }
     }
     internal static async Task<string> ProjectReport(string report, string assignment, TurnOptions options, CancellationToken token)
@@ -324,7 +334,7 @@ public sealed partial class Session
             }
             if (questions.Count > 0)
             {
-                var picks = await engine.Query(assignment, questions.ToArray(), token);
+                var picks = await engine.Query(assignment, questions.ToArray(), token, purpose: "SubagentReport");
                 for (int i = 0; i < picks.Length; i++)
                     scores[i] = picks[i] switch
                     {

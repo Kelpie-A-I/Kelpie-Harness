@@ -110,7 +110,10 @@ internal static class TaskObservationChecks
     internal static async Task Run(Action<bool, string> check)
     {
         await ResponseTimingChecks.Run(check);
+        await ExecutionTraceChecks.Portable(check);
         var path = Directory.CreateTempSubdirectory("kelpie-task-observe-").FullName;
+        if (OperatingSystem.IsMacOS() && (path.StartsWith("/var/", StringComparison.Ordinal) ||
+            path.StartsWith("/tmp/", StringComparison.Ordinal))) path = "/private" + path;
         try
         {
             byte[] key = new byte[32];
@@ -144,6 +147,9 @@ internal static class TaskObservationChecks
             var approved = detail.Events.Single(x => x.Kind == "approval_resolved");
             check(started.CallId != null && started.Tool == "read" && result.CallId == started.CallId && result.Status == "completed" &&
                 result.DurationMs >= 0 && requested.InteractionId == approved.InteractionId && approved.Status == "approved" &&
+                requested.Span is { Kind: "approval" } wait && wait.ParentId == started.CallId &&
+                approved.Span is { Kind: "approval", DurationMs: >= 0 } settled && settled.Id == wait.Id &&
+                started.Span?.Id == result.Span?.Id &&
                 started.Sequence < requested.Sequence && requested.Sequence < approved.Sequence && approved.Sequence < result.Sequence &&
                 detail.Events.Any(x => x.Kind == "message" && x.Role == "user") && detail.Events[^1].Kind == "task_finished",
                 "Ordered timeline correlates tools, replies and message roles");
@@ -197,7 +203,8 @@ internal static class TaskObservationChecks
             var task = volatileState.ObserveSession("wide", wide.Id)!.Tasks.Single();
             var page = volatileState.ObserveTask("wide", wide.Id, task.Id, 0, 256)!;
             check(task.DroppedEvents > 0 && page.Events.Length == 256 && page.Gap && !page.HasMore &&
-                page.Events[^1].Sequence == task.EventCount && page.Usage.Single().InputTokens == 40,
+                page.Events[^1].Sequence == task.EventCount && page.Usage.Single().InputTokens == 40 &&
+                page.Summary.TraceCounts is { ToolCalls: 140, ModelCalls: 2 },
                 "Bounded task views report a gap without dropping usage totals");
             for (int i = 0; i < 18; i++) await wide.RunAsync("small", new());
             check(volatileState.ObserveSession("wide", wide.Id) is { Tasks.Length: 16 } limited &&

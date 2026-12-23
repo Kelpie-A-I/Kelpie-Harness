@@ -85,6 +85,7 @@ public sealed record Instructions(string Text, string? Effort = null,
     [System.Text.Json.Serialization.JsonIgnore]
     public string? ToolChoice { get; init; }
     internal string? SuggestedRoute { get; init; }
+    internal string? TracePurpose { get; init; }
 }
 public sealed record Activity(string Kind, string Detail = "", Message? Message = null, ReadCall? Call = null,
     IReadOnlyList<Result>? ToolResults = null, Guid? SubagentId = null, string? ModelKey = null, Usage? Measured = null,
@@ -93,6 +94,7 @@ public sealed record Activity(string Kind, string Detail = "", Message? Message 
     internal ReadCall? TraceCall { get; init; }
     internal string? TraceRole { get; init; }
     internal bool? TraceSuccess { get; init; }
+    internal ExecutionTrace? Trace { get; init; }
 }
 
 public sealed class ModelCatalog(string projectDefault, IReadOnlyDictionary<string, ModelProfile> models)

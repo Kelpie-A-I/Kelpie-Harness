@@ -6,6 +6,8 @@ namespace Kelpie.Runtime;
 public sealed record Interaction(Guid Id, string Kind, string Text, string? Tool = null, Guid? SubagentId = null)
 {
     internal ReadCall? TraceCall { get; init; }
+    internal Guid? TraceParent { get; init; }
+    internal long? TraceStarted { get; init; }
 }
 public sealed record Event(long Sequence, Activity? Activity, Interaction? Interaction);
 
@@ -142,7 +144,8 @@ public sealed partial class Conversation
         var id = Guid.NewGuid();
         var completion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         waiting[id] = completion;
-        prompts[id] = new(id, kind, text, tool, Session.CurrentSubagentId) { TraceCall = call };
+        prompts[id] = new(id, kind, text, tool, Session.CurrentSubagentId)
+        { TraceCall = call, TraceParent = ExecutionTrace.Current, TraceStarted = System.Diagnostics.Stopwatch.GetTimestamp() };
         Publish(null, prompts[id]);
         string status = "cancelled";
         try

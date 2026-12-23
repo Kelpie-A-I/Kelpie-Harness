@@ -125,7 +125,12 @@ internal static class SemanticRetrievalChecks
     {
         var advisor = new Advisor("allowed-provider");
         var model = new Model();
-        var judge = new SemanticJudge(new DecisionEngine(advisor, new(), new(), _ => Task.CompletedTask),
+        List<InferenceMeasurement> traced = [];
+        var judge = new SemanticJudge(new DecisionEngine(advisor, new(), new(), activity =>
+            {
+                if (activity.Inference is { } measured) traced.Add(measured);
+                return Task.CompletedTask;
+            }),
             model, 8000, _ => Task.CompletedTask);
         var sandbox = new Sandbox(SandboxScope.ReadOnly, root)
             { RetrievalDecisionProvider = allow ? "allowed-provider" : "other-provider" };
@@ -165,6 +170,9 @@ internal static class SemanticRetrievalChecks
                 ("read", prefix + "link.md"), ("read", prefix + "notes.md") }) &&
             advisor.Calls == (allow ? 1 : 0) && model.Calls == (allow ? 0 : 1),
             "Semantic search reads a canonical candidate once and respects broker failures, provenance, and provider authorization: " + allow);
+        check(traced.Count == (allow ? 1 : 0) && traced.All(eventRow => eventRow is
+            { Identity.Model: "allowed-provider", DecisionWork.Hooks: [{ Purpose: "SemanticRetrieval", Questions: 3 }] }),
+            "Semantic retrieval trace identifies the permitted physical model call, not a skipped decision: " + allow);
     }
 
     private static async Task NativeSessions(Action<bool, string> check, string root, CancellationToken token)

@@ -92,6 +92,11 @@ internal static class ToolScreeningChecks
                 projection.Text.EndsWith(Raw, StringComparison.Ordinal) &&
                 session.History.OfType<Result>().Last() is { Success: false },
                 "Screening preserves raw output, marks the model projection as data and cannot grant writes: " + scenario);
+            var judgments = events.Where(e => e.Inference?.DecisionWork?.Hooks.Any(h => h.Purpose == "ToolOutputScreening") == true).ToArray();
+            var fallback = events.Where(e => e.Inference?.Purpose == "ToolOutputScreening").ToArray();
+            check(judgments.Length == (decision ? 1 : 0) && fallback.Length == (decision || disabled ? 0 : 1) &&
+                judgments.All(e => e.Inference?.Identity.Model == "fixture"),
+                "Tool-output screening trace identifies authorized decision or actual LLM fallback: " + scenario);
             check((advisor?.Batches ?? 0) == (decision ? 1 : 0) && model.Screening == (decision || disabled ? 0 : 1) &&
                 (disabled ? original.OutputAssessment == null :
                     original.OutputAssessment?.Source == (decision ? "decision_model" :

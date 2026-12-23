@@ -145,7 +145,10 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     private async Task<Result> Dispatch(ReadCall call, TurnOptions options, CancellationToken token, bool nested = false)
     {
         token.ThrowIfCancellationRequested();
-        await EmitAsync(new("tool_execution_start", Call: call));
+        var id = Guid.NewGuid();
+        var trace = new ExecutionTrace(id, ExecutionTrace.Current, System.Diagnostics.Stopwatch.GetTimestamp());
+        using var scope = ExecutionTrace.Enter(id);
+        await EmitAsync(new("tool_execution_start", Call: call) { Trace = trace });
         var mutates = workspace.MayMutate(call);
         bool affectsDecisions = mutates || call.Name is "todo" or "subagent" or "subagent_start";
         if (affectsDecisions)
@@ -185,7 +188,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 result = await DelegateAsync(call, options, token);
             else if (call.Name == "skill" && options.Skills == null &&
                 skills.TryGetValue(call.Resource, out var skill))
-                result = new(call.Id, true, await skill.Load(token));
+                result = new(call.Id, true, await ExecutionTrace.LoadSkillAsync(call.Resource, skill, "tool", EmitAsync, token));
             else if (call.Name == "recall")
                 result = OutputDigest.Recall(call, history) with { OutputOrigin = "history" };
             else
@@ -205,6 +208,12 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         {
             result = new(call.Id, false, "Tool failed: " + ex.GetType().Name);
         }
+        catch (Exception ex) when (ex is OperationCanceledException || token.IsCancellationRequested)
+        {
+            await EmitAsync(new("tool_execution_end", Call: call)
+            { Trace = trace with { Ended = System.Diagnostics.Stopwatch.GetTimestamp(), Status = "cancelled" } });
+            throw;
+        }
         finally
         {
             // A tool may change external state before returning an error or cancellation.
@@ -215,7 +224,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             }
         }
         result = result with { Id = call.Id, Tool = call.Name };
-        await EmitAsync(new("tool_execution_end", Message: result, Call: call));
+        await EmitAsync(new("tool_execution_end", Message: result, Call: call)
+        { Trace = trace with { Ended = System.Diagnostics.Stopwatch.GetTimestamp() } });
         return result;
     }
 
@@ -409,7 +419,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             if (next != null && Compaction.Estimate([next]) > requestLimit)
                 throw new ContextOverflowException(ContextOverflowException.CannotFit);
             var selector = !options.EvaluationOnly && advisor is IContextSelector ? metered as IContextSelector : null;
-            var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, metered, profile, token, subagentProfiles != null);
+            var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, metered, profile, token, EmitAsync, subagentProfiles != null);
             await EmitAsync(new("mode", options.Mode.ToString()));
             guidance = guidance with { CacheId = cache.Identity(name) };
             var iterations = 0;
