@@ -60,6 +60,7 @@ static void Check(bool condition, string description)
     Console.WriteLine($"PASS {description}");
 }
 
+if (args is ["--task-observability"]) { await TaskObservationChecks.Run(Check); return; }
 if (args is ["--wsl-policy"]) { await WslPolicy.Run(Check); return; }
 if (args is ["--soak"]) { await Endurance.Soak(Check); return; }
 if (args is ["--endurance"]) { await Endurance.Run(Check, 1000); return; }
@@ -128,6 +129,7 @@ catch (OperationCanceledException)
 await DecisionContracts.Run(Check);
 await RoutingProtocols.Run(Check);
 await GoalAssessmentChecks.Run(Check);
+await TaskObservationChecks.Run(Check);
 await ToolScreeningChecks.Run(Check);
 await DecisionChecks.Run(Check, false);
 await Integration.Run(Check);

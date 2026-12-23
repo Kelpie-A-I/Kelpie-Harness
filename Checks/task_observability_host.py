@@ -1,0 +1,217 @@
+import base64
+import concurrent.futures
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import secrets
+import shutil
+import sys
+import tempfile
+from threading import Thread
+from time import monotonic, sleep
+
+from subagent_profiles_host import Smoke
+
+
+SECRET = "fixture-observability-sensitive-content"
+
+
+class Inference(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        if self.headers.get("Transfer-Encoding") == "chunked":
+            body = bytearray()
+            while count := int(self.rfile.readline(64).strip(), 16):
+                assert count <= 131072 - len(body)
+                body.extend(self.rfile.read(count))
+                assert self.rfile.read(2) == b"\r\n"
+            assert self.rfile.read(2) == b"\r\n"
+        else:
+            count = int(self.headers["Content-Length"])
+            assert 0 < count <= 131072
+            body = self.rfile.read(count)
+        request = json.loads(body)
+        if self.path == "/decisions":
+            answers = {}
+            for key, question in request["questions"].items():
+                if question["type"] == "choice":
+                    criteria = question["criteria"]
+                    selected = next((option for option, label in criteria.items() if label == "verified"), None)
+                    if selected:
+                        answers[key] = {"choice": selected, "confidence": 1}
+            self.reply({"answers": answers, "usage": {"input_tokens": 7, "output_tokens": 2, "cost": .0001}})
+            return
+        assert self.path == "/api/chat"
+        messages = request["messages"]
+        user_index = max(i for i, message in enumerate(messages) if message["role"] == "user")
+        recent = messages[user_index:]
+        text = recent[0]["content"]
+        tools_complete = any(message["role"] == "tool" for message in recent)
+        message = {"content": SECRET}
+        if request["model"] == "main" and not tools_complete:
+            if text.startswith("Delegate"):
+                message = {"content": "", "tool_calls": [
+                    {"function": {"name": "subagent", "arguments": {"profile": "explorer", "task": "Inspect the note"}}}
+                ]}
+            elif text.startswith(("Approve", "Cancel", "Reject")):
+                message = {"content": "", "tool_calls": [
+                    {"function": {"name": "read", "arguments": {"resource": "note"}}}
+                ]}
+        if request["model"] == "specialist" and not tools_complete:
+            message = {"content": "", "tool_calls": [
+                {"function": {"name": "read", "arguments": {"resource": "note"}}}
+            ]}
+        body = {"message": message, "done": True}
+        if not text.startswith("No usage"):
+            body.update(prompt_eval_count=13, eval_count=5)
+        self.reply(body, stream=True)
+
+    def reply(self, value, stream=False):
+        body = json.dumps(value).encode() + (b"\n" if stream else b"")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson" if stream else "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class Observability(Smoke):
+    def __init__(self, dotnet, host, directory, address):
+        super().__init__(dotnet, host, directory, address + "/api/chat")
+        definitions = directory / "decisions.json"
+        definitions.write_text(json.dumps({"advisor": {
+            "provider": "custom", "model": "fixture-decision", "endpoint": address + "/decisions"
+        }}))
+        self.env.update(KELPIE_DECISION_PROFILES=str(definitions),
+                        KELPIE_CHECKPOINTS=str(directory / "checkpoints"),
+                        KELPIE_CHECKPOINT_KEY=base64.b64encode(secrets.token_bytes(32)).decode(),
+                        KELPIE_TOKEN_PRICES='{"main":{"Input":2,"Output":4},"specialist":{"Input":1,"Output":1}}')
+
+    def wait_for(self, condition, delay=10):
+        until = monotonic() + delay
+        while monotonic() < until:
+            if result := condition():
+                return result
+            sleep(.01)
+        raise AssertionError("Expected fixture state did not arrive.")
+
+    def send(self, session, text, status=200, **options):
+        return self.call("POST", session, status, {"kind": "send", "text": text,
+                         "options": {"model": "main", "codeMode": "Off", **options}})
+
+    def run(self):
+        self.start()
+        try:
+            session_id = self.call("POST", "/sessions/", 200, {"project": "review", "decisionModel": "advisor"})["id"]
+            session = "/sessions/" + session_id
+            tasks = session + "/tasks?project=review"
+            self.call("GET", tasks, 401, authorized=False)
+            self.call("GET", session + "/tasks?project=other", 404)
+            assert self.call("GET", tasks, 200)["tasks"] == []
+            other = "/sessions/" + self.call("POST", "/sessions/", 200, {"project": "other"})["id"]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                future = pool.submit(self.send, session, "Approve " + SECRET)
+                prompt = self.wait_for(lambda: next(iter(self.call("GET", session, 200)["pendingInteractions"]), None))
+                running = self.call("GET", tasks, 200)["tasks"][0]
+                assert running["status"] == "running"
+                timeline = f"{session}/tasks/{running['id']}?project=review"
+                self.call("GET", timeline, 404)
+                assert self.send(other, "No usage " + SECRET) == SECRET
+                self.call("POST", session, 204, {"kind": "reply", "text": "approve", "interaction": prompt["id"]})
+                assert future.result(timeout=15) == SECRET
+                approval = self.call("GET", timeline, 200)
+                assert [e["status"] for e in approval["events"] if e["kind"] == "approval_resolved"] == ["approved"]
+                assert approval["summary"]["status"] == "completed"
+                assert SECRET not in json.dumps(approval)
+                assert any(e["kind"] == "tool_result" and e["status"] == "completed" for e in approval["events"])
+                assert next(row for row in approval["usage"] if row["kind"] == "llm")["inputTokens"] == 26
+                no_usage = self.call("GET", other + "/tasks?project=other", 200)["usage"][0]
+                assert no_usage["inputTokens"] is None and no_usage["unknownInputRequests"] == 1
+                assert no_usage["rateLimits"] is None
+                self.call("GET", timeline + "&limit=0", 400)
+                self.call("GET", timeline + "&after=-1", 400)
+                page = self.call("GET", timeline + "&limit=2", 200)
+                assert page["hasMore"] and not page["gap"] and len(page["events"]) == 2
+                second = self.call("GET", timeline + "&after=" + str(page["nextAfter"]), 200)
+                assert second["events"][0]["sequence"] == page["nextAfter"] + 1
+                self.call("GET", timeline.replace("project=review", "project=other"), 404)
+                self.call("GET", timeline.replace(session, other), 404)
+                failed = pool.submit(self.send, session, "Cancel " + SECRET, 499)
+                self.wait_for(lambda: self.call("GET", session, 200)["pendingInteractions"])
+                self.call("POST", session, 204, {"kind": "cancel"})
+                assert failed.result(timeout=15) is None
+                cancelled = self.call("GET", tasks, 200)["tasks"][0]
+                assert cancelled["status"] == "cancelled"
+                trace = self.call("GET", f"{session}/tasks/{cancelled['id']}?project=review", 200)
+                assert "task_cancelled" in {e["kind"] for e in trace["events"]}
+                assert any(e["kind"] == "approval_resolved" and e["status"] == "cancelled" for e in trace["events"])
+
+            delegate = "/sessions/" + self.call("POST", "/sessions/", 200,
+                                               {"project": "agent", "approval": "FullAccess"})["id"]
+            profile = self.call("GET", "/sessions/subagent-profiles/explorer", 200)
+            profile.update(model="specialist")
+            self.call("PUT", "/sessions/subagent-profiles/explorer", 200,
+                      {k: profile[k] for k in ("id", "name", "description", "instructions", "model", "allowWrites", "enabled")})
+            self.send(delegate, "Delegate " + SECRET, maxSubagents=1)
+            delegated = self.call("GET", delegate + "/tasks?project=agent", 200)
+            task = delegated["tasks"][0]["id"]
+            delegated = self.call("GET", f"{delegate}/tasks/{task}?project=agent", 200)
+            children = [event for event in delegated["events"] if event["subagentId"]]
+            assert any(event["kind"] == "subagent_start" for event in children)
+            assert any(event["kind"] == "tool_result" and event["status"] == "completed" for event in children)
+            assert any(event["kind"] == "subagent_end" and event["status"] == "completed" for event in children)
+            assert {row["identity"]["model"] for row in delegated["usage"]} == {"main", "specialist"}
+            assert SECRET not in json.dumps(delegated)
+
+            goal = self.call("POST", "/sessions/goals", 202, {
+                "project": "goal", "objective": "Check the fixture", "decisionModel": "advisor", "approval": "FullAccess",
+                "checks": [{"requirement": "Independent note evidence", "resource": "note",
+                            "expected": "The lighthouse opens at sunrise."}]
+            })
+            goal_session = "/sessions/" + goal["session"]
+            goal_timeline = f"{goal_session}/tasks/{goal['id']}?project=goal"
+            self.wait_for(lambda: self.call("GET", "/sessions/goals/" + goal["id"], 200).get("evaluation"))
+            observed = self.call("GET", goal_timeline, 200)
+            assert observed["summary"]["attempts"] == 1
+            assert observed["summary"]["status"] == "completed"
+            decision = next(row for row in observed["usage"] if row["kind"] == "decision")
+            assert decision["identity"]["profile"] == "advisor" and decision["reportedUsd"] > 0
+            assert decision["estimatedUsd"] is None
+            assert SECRET not in json.dumps(observed)
+            before = self.call("GET", tasks, 200)
+        finally:
+            self.stop()
+        self.start()
+        try:
+            assert self.call("GET", tasks, 200) == before
+            assert self.call("GET", timeline, 200) == approval
+            recovered = self.call("POST", "/sessions/?recover=" + session_id, 200,
+                                  {"project": "review", "decisionModel": "advisor"})
+            assert recovered["id"] == session_id
+            assert self.call("GET", timeline, 200) == approval
+            if self.call("GET", session, 200)["reviewRequired"]:
+                self.call("POST", session, 204, {"kind": "acknowledge_recovery"})
+            self.send(session, "No usage")
+            rows = self.call("GET", tasks, 200)
+            assert len(rows["tasks"]) == len(before["tasks"]) + 1
+            assert next(row for row in rows["usage"] if row["kind"] == "llm")["unknownInputRequests"] == 1
+        finally:
+            self.stop()
+
+
+if __name__ == "__main__":
+    dotnet = sys.argv[1] if len(sys.argv) > 1 else shutil.which("dotnet")
+    host = str(Path(sys.argv[2] if len(sys.argv) > 2 else "Host/bin/Release/net10.0/Host.dll").resolve())
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Inference)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="kelpie-observability-") as directory:
+            Observability(dotnet, host, Path(directory), f"http://127.0.0.1:{server.server_port}").run()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+    print("PASS authenticated Host observability: concurrent sessions, approvals, cancellation, subagents, Goal, cursor, redaction, restart")

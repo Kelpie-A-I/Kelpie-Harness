@@ -612,3 +612,8 @@ Explicitly select a compatible model when switching across modalities.
 - [Goal evidence](goal-evidence.md): per-requirement and per-claim verification with same-subject evidence.
 - [Tool output screening](tool-output-screening.md): advisory screening with explicitly scoped decision model disclosure.
 - [Semantic retrieval](semantic-retrieval.md): bounded workspace file search and a reusable candidate API.
+
+## Task observability
+
+See [task observability](task-observability.md) for the authenticated task
+list, retained timeline, and per-task/session provider usage endpoints.
