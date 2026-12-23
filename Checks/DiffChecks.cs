@@ -128,8 +128,14 @@ internal static class DiffChecks
         check(edit.Success && File.ReadAllText(file) == "existing user line\nagent edit\n",
             "Native broker edits the authorized file with a receipt");
         var write = await workspace.ExecuteAsync(new("write", "write", """{"path":"new.md","content":"fixture"}"""), token);
-        check(write.Success && File.ReadAllText(Path.Combine(disk, "new.md")) == "fixture",
+        string createdPath = Path.Combine(disk, "new.md");
+        if (OperatingSystem.IsMacOS() && (!write.Success || !File.Exists(createdPath)))
+            await DiagnoseMacCreation(disk, token);
+        check(write.Success && File.Exists(createdPath) && File.ReadAllText(createdPath) == "fixture",
             "Native broker creates the authorized file with a receipt");
+        if (!OperatingSystem.IsWindows())
+            check(File.GetUnixFileMode(createdPath) == File.GetUnixFileMode(file),
+                "Native diff creation uses the default file mode subject to umask");
         var captured = workspace.TaskDiff().Files.ToDictionary(file => file.Path);
         check(captured.Count == 2 &&
             captured["existing.md"].Hunks.Single().Lines.Select(line => (line.Kind, line.Text))
@@ -139,6 +145,17 @@ internal static class DiffChecks
             "Native broker captures actual edit and write receipts without returning old content to the tool");
         check((await workspace.Isolation.ReadDiffImageAsync("new.md", token)).Text == "fixture",
             "Native diff reads the authorized file through the broker");
+        var nested = await workspace.ExecuteAsync(new("nested", "write",
+            """{"path":"subdir/child.md","content":"nested fixture"}"""), token);
+        check(nested.Success && workspace.TaskDiff().Files.SingleOrDefault(file => file.Path == "subdir/child.md") is
+            { Change: "added" } && (await workspace.Isolation.ReadDiffImageAsync("subdir/child.md", token)).Text == "nested fixture",
+            "Native diff creates a nested file and captures its addition");
+        var overwrite = await workspace.ExecuteAsync(new("overwrite", "write",
+            """{"path":"subdir/child.md","content":"overwrite fixture"}"""), token);
+        check(overwrite.Success && workspace.TaskDiff().Files.SingleOrDefault(file => file.Path == "subdir/child.md") is
+            { Change: "added", Hunks: [{ Lines: [{ Kind: "add", Text: "overwrite fixture" }] }] } &&
+            (await workspace.Isolation.ReadDiffImageAsync("subdir/child.md", token)).Text == "overwrite fixture",
+            "Native diff composes a nested creation with a later overwrite");
         var denied = await workspace.ExecuteAsync(new("denied", "edit",
             """{"path":"existing.md","oldText":"agent edit","newText":"not authorized"}"""), token, readOnly: true);
         check(!denied.Success && File.ReadAllText(file) == "existing user line\nagent edit\n",
@@ -149,6 +166,35 @@ internal static class DiffChecks
             check((await workspace.Isolation.ReadDiffImageAsync("alias.md", token)).Kind == "unavailable",
                 "Native diff does not follow a workspace symlink even with file-lock authorization");
         }
+    }
+
+    private static async Task DiagnoseMacCreation(string root, CancellationToken token)
+    {
+        var start = new ProcessStartInfo
+        {
+            UseShellExecute = false, RedirectStandardInput = true,
+            RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        MacRunner.Configure(start, root, true,
+            "/dotnet/dotnet", "/worker/ScriptWorker.dll", "--diff-write", "./create-diagnostic.md");
+        using var process = Process.Start(start)!;
+        var stdout = process.StandardOutput.ReadToEndAsync(token);
+        var stderr = process.StandardError.ReadToEndAsync(token);
+        try
+        {
+            try
+            {
+                await process.StandardInput.WriteAsync("""["synthetic diagnostic", ""]""".AsMemory(), token);
+                process.StandardInput.Close();
+            }
+            catch (IOException) { }
+            await process.WaitForExitAsync(token);
+            _ = await stdout;
+            string? error = (await stderr).Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                .FirstOrDefault();
+            Console.WriteLine($"macOS diff creation worker exited {process.ExitCode}: {error ?? "no stderr"}");
+        }
+        finally { if (!process.HasExited) process.Kill(true); }
     }
 
     private static async Task WorkerReceipts(Action<bool, string> check)
@@ -162,13 +208,18 @@ internal static class DiffChecks
             var file = Path.Combine(directory.FullName, "draft.md");
             File.WriteAllText(file, "user edit\nold\n");
             var (code, edited) = await Run("--diff-edit", "draft.md", ["old", "updated"]);
-            var (createdCode, created) = await Run("--diff-write", "new.md", ["added\n", ""]);
-            check(code == 0 && createdCode == 0 &&
+            var (createdCode, created) = await Run("--diff-write", "nested/new.md", ["added\n", ""]);
+            var (overwrittenCode, overwritten) = await Run("--diff-write", "nested/new.md", ["second\n", ""]);
+            check(code == 0 && createdCode == 0 && overwrittenCode == 0 &&
                 edited.GetProperty("Capture").GetProperty("Before").GetProperty("Text").GetString() == "user edit\nold\n" &&
                 edited.GetProperty("Capture").GetProperty("After").GetProperty("Text").GetString() == "user edit\nupdated\n" &&
                 created.GetProperty("Capture").GetProperty("Before").GetProperty("Kind").GetString() == "missing" &&
+                created.GetProperty("Capture").GetProperty("After").GetProperty("Text").GetString() == "added\n" &&
+                overwritten.GetProperty("Capture").GetProperty("Before").GetProperty("Text").GetString() == "added\n" &&
+                overwritten.GetProperty("Capture").GetProperty("After").GetProperty("Text").GetString() == "second\n" &&
+                File.ReadAllText(Path.Combine(directory.FullName, "nested", "new.md")) == "second\n" &&
                 File.ReadAllText(file) == "user edit\nupdated\n",
-                "Trusted worker reports exact before and after images of its committed edit or write");
+                "Trusted worker reports exact before and after images of edits, nested creation, and overwrite");
 
             if (!OperatingSystem.IsWindows())
             {
