@@ -28,6 +28,7 @@ internal static class ReviewFiles
 
     internal static FileStream Open(string path, bool write, bool create, out bool created, bool lockFile = true)
     {
+        if (!lockFile && (write || create)) throw new IOException("Workspace observation is read-only.");
         string relative = DiffImage.ReviewPath(path) ?? throw new IOException("Path is not available.");
         if (OperatingSystem.IsWindows()) return OpenManaged(relative, write, create, out created);
 

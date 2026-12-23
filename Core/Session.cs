@@ -612,8 +612,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         {
             try
             {
-                try { await DrainAsync(finished, stop); }
-                finally { if (review != null) await review.FinishAsync(workspace.Isolation); }
+                await FinishWorkspaceReviewAsync(finished, stop, review);
                 if (advisor != null) await EmitAsync(new("decision_usage", System.Text.Json.JsonSerializer.Serialize(ledger.Usage)));
                 if (budget != null) await EmitAsync(new("tokens_spent", budget.Spent.ToString()));
                 var status = token.IsCancellationRequested ? "cancelled" : finished ? "complete" : "interrupted";
@@ -631,5 +630,11 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 }
             }
         }
+    }
+
+    private async Task FinishWorkspaceReviewAsync(bool finished, CancellationTokenSource stop, TaskDiffJournal? review)
+    {
+        try { await DrainAsync(finished, stop); }
+        finally { if (review != null) await review.FinishAsync(workspace.Isolation); }
     }
 }
