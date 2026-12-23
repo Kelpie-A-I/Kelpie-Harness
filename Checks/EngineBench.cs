@@ -8,8 +8,9 @@ internal static class EngineBench
     // Synthetic fixtures only. Hard cap on requests across all variants, including retries.
     public static async Task<int> Run(int rounds)
     {
-        if (SubQ.SavantKey is not string savant || SubQ.SnapKey is not string snap ||
+        if (SubQ.ApiKey is not string savant ||
             SubQ.ChatModel == null || SubQ.DecisionModel == null) return 2;
+        var snap = savant;
         using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(15));
         var ct = stop.Token;
         var limit = new Live.Limited(250);

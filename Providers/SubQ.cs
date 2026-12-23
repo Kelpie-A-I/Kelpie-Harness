@@ -8,11 +8,7 @@ public static class SubQ
     public static string SnapModel => DecisionModel ?? throw new InvalidOperationException("Set SUBQ_DECISION_MODEL (or SUBQ_SNAP_MODEL).");
     public static readonly Uri ChatEndpoint = new("https://api.subq.ai/v1/chat/completions");
     public static readonly Uri ModelsEndpoint = new("https://api.subq.ai/v1/models");
-    public static string? SavantKey => Get("SUBQ_SAVANT_API_KEY");
-    public static string? SnapKey => Get("SUBQ_SNAP_API_KEY");
-
-    private static string? Get(string variable) =>
-        Environment.GetEnvironmentVariable(variable) ?? Environment.GetEnvironmentVariable("SUBQ_API_KEY");
+    public static string? ApiKey => Env("SUBQ_API_KEY");
 
     private static string? Env(string variable) =>
         Environment.GetEnvironmentVariable(variable) is { Length: > 0 } value && !string.IsNullOrWhiteSpace(value)

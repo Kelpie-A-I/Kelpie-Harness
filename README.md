@@ -56,8 +56,7 @@ disables the session API. Use a trusted single-user computer.
   explicitly or opt it into automatic routing with `KELPIE_AUTO_SAVANT=1`.
   The supported efforts are low, high and max. The provider controls temperature.
 - **Snap** uses `subq-snap-1.3` on the Decisions API. Enable it per session.
-  Configure `SUBQ_API_KEY` in a secret manager or use separate
-  `SUBQ_SAVANT_API_KEY` and `SUBQ_SNAP_API_KEY` overrides. A credential alone
+  Configure `SUBQ_API_KEY` in a secret manager. A credential alone
   does not enable Snap. Decisions can send prompts, resource names, skill
   descriptions and evidence to SubQ. Remote chat receives conversation context
   including tool results. Both can incur charges.

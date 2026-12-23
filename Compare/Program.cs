@@ -22,7 +22,7 @@ var scenarios = new List<(string Name, IDecisionModel? Advisor)>
 };
 if (args.Contains("--snap"))
 {
-    var key = SubQ.SnapKey ?? throw new InvalidOperationException("Missing SUBQ_API_KEY");
+    var key = SubQ.ApiKey ?? throw new InvalidOperationException("Missing SUBQ_API_KEY");
     scenarios.Add(("snap", new Snap(client, key)));
 }
 foreach (var scenario in scenarios)

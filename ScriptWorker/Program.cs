@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using Kelpie;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using static ScriptApi;
@@ -18,6 +19,57 @@ if (args is ["--edit", var path])
     var updated = encoding.GetBytes(current.Replace(pair[0], pair[1], StringComparison.Ordinal));
     await File.WriteAllBytesAsync(path, updated);
     Console.WriteLine(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(updated)));
+    return;
+}
+if (args is ["--diff-observe"])
+{
+    var observed = await WorkspaceObservation.ReadAsync(Directory.GetCurrentDirectory(),
+        ReviewFiles.PinSnapshotDirectory,
+        path => ReviewFiles.Open(path, write: false, create: false, out _, lockFile: false), CancellationToken.None);
+    Console.WriteLine(JsonSerializer.Serialize(observed));
+    return;
+}
+if (args is ["--diff-read", var reviewPath])
+{
+    using var file = ReviewFiles.Open(reviewPath, write: false, create: false, out _);
+    var image = await DiffImage.ReadAsync(file);
+    Console.WriteLine(JsonSerializer.Serialize(image));
+    return;
+}
+if (args is [("--diff-write" or "--diff-edit") and var change, var reviewChangePath])
+{
+    var pair = JsonSerializer.Deserialize<string[]>(Console.In.ReadToEnd())!;
+    var stream = ReviewFiles.Open(reviewChangePath, write: true, create: change == "--diff-write", out bool created);
+    using (stream)
+    {
+        var prior = created ? DiffImage.Missing : await DiffImage.ReadAsync(stream);
+        var encoding = new UTF8Encoding(false, true);
+        string replacement = pair[0];
+        if (change == "--diff-edit")
+        {
+            if (stream.Length > 8 * 1024 * 1024) throw new IOException("File too large.");
+            stream.Position = 0;
+            byte[] content = new byte[(int)stream.Length];
+            await stream.ReadExactlyAsync(content);
+            var current = encoding.GetString(content);
+            int first = current.IndexOf(pair[0], StringComparison.Ordinal);
+            if (first < 0 || current.LastIndexOf(pair[0], StringComparison.Ordinal) != first)
+                throw new InvalidOperationException("Expected exactly one match.");
+            replacement = current.Replace(pair[0], pair[1], StringComparison.Ordinal);
+            if (prior.Kind == "text" && !string.Equals(prior.Text, current, StringComparison.Ordinal))
+                prior = DiffImage.Unavailable;
+        }
+        var bytes = encoding.GetBytes(replacement);
+        stream.Position = 0;
+        stream.SetLength(0);
+        await stream.WriteAsync(bytes);
+        await stream.FlushAsync();
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            Capture = new DiffCapture(prior, DiffImage.FromBytes(bytes)),
+            Version = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))
+        }));
+    }
     return;
 }
 if (args is ["--file-version", var versionPath])

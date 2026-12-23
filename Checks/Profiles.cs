@@ -87,7 +87,7 @@ internal sealed class Profiles : HttpMessageHandler
             {
                 await File.WriteAllTextAsync(decisionFile, """
                     {
-                      "snap": { "provider": "subq", "model": "subq-snap-preview", "keyVariable": "SUBQ_SNAP_API_KEY" },
+                      "snap": { "provider": "subq", "model": "subq-snap-preview", "keyVariable": "SUBQ_API_KEY" },
                       "router-jev": { "provider": "openrouter", "model": "typesafe/jev-latest", "keyVariable": "OPENROUTER_API_KEY" },
                       "skipped": { "provider": "typesafe", "model": "jev-latest", "keyVariable": "MISSING_API_KEY" },
                       "custom-sys1": { "provider": "custom", "endpoint": "https://fixture.invalid/v1/systemone", "model": "model-latest", "keyVariable": "CUSTOM_API_KEY", "maxQuestions": 32 }

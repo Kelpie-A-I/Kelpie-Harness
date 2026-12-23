@@ -23,7 +23,7 @@ internal sealed class CacheSuite : IDecisionModel
         }
         else
         {
-            profile = SubQ.Profile(client, SubQ.SavantKey ?? throw new InvalidOperationException("Set SubQ credentials."));
+            profile = SubQ.Profile(client, SubQ.ApiKey ?? throw new InvalidOperationException("Set SUBQ_API_KEY and SUBQ_CHAT_MODEL."));
         }
         var grants = Enumerable.Range(0, turns).ToDictionary(i => $"route{i:00}",
             _ => new ReadGrant(_ => Task.FromResult("unused"), false));

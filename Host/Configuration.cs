@@ -35,7 +35,7 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
     public string? RemoteName { get; } = Environment.GetEnvironmentVariable("KELPIE_MODEL");
     private readonly string? key = Environment.GetEnvironmentVariable("KELPIE_API_KEY");
     private readonly string? url = Environment.GetEnvironmentVariable("KELPIE_CHAT_URL");
-    private readonly string? snapKey = SubQ.SnapKey;
+    private readonly string? snapKey = SubQ.ApiKey;
     private readonly string? jevKey = Environment.GetEnvironmentVariable("TYPESAFE_API_KEY");
     private readonly string? commandKey = Environment.GetEnvironmentVariable("CMD_API_KEY");
     private readonly string? goKey = Environment.GetEnvironmentVariable("OPENCODE_API_KEY");
@@ -49,8 +49,8 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
         Dictionary<string, ModelProfile> profiles = [];
         if (CanUseExternal)
             profiles.Add("external", new(new Chat(client, new Uri(url!), RemoteName!, key)));
-        if (SubQ.SavantKey is string savantKey && SubQ.ChatModel != null)
-            profiles.Add("savant", SubQ.Profile(client, savantKey,
+        if (SubQ.ApiKey is string subqKey && SubQ.ChatModel != null)
+            profiles.Add("savant", SubQ.Profile(client, subqKey,
                 Environment.GetEnvironmentVariable("KELPIE_AUTO_SAVANT") == "1"));
         foreach (var (alias, profile) in profiles.ToArray())
             profiles[alias] = profile with { Cache = profile.Cache with { Rates = Rates(alias) } };
@@ -82,7 +82,7 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
     public async Task<ProviderDiscovery[]> DiscoverModelsAsync(CancellationToken token)
     {
         var targets = new Dictionary<string, (Uri Endpoint, string? Key)>(StringComparer.Ordinal);
-        if ((SubQ.SavantKey ?? SubQ.SnapKey) is string subqKey)
+        if (SubQ.ApiKey is string subqKey)
             targets["subq"] = (SubQ.ModelsEndpoint, subqKey);
         if (CanUseExternal && ProviderCatalog.ModelsEndpoint("custom", url) is Uri extEndpoint)
             targets["external"] = (extEndpoint, key);
