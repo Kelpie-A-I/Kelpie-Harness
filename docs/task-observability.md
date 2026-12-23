@@ -55,6 +55,32 @@ sends no data to any provider and does not alter execution policy.
   concurrently. HTTP-level retry attempts within one adapter call do
   not inflate the logical request count; actual model context retries
   and each physical decision dispatch are accounted separately.
+- A streamed LLM request records `responseTiming.timeToFirstTextMs`
+  from the logical request start to its first nonempty text delta,
+  including setup and any HTTP retry wait. This measures when the
+  Harness received text, not when the server generated its first token.
+  A buffered response can have first-text latency but no measured
+  streaming rate. A partial response can preserve this latency in its
+  inference event without producing a throughput sample.
+- `responseTiming.providerGeneration` uses the provider's output
+  token count and native generation duration, currently Ollama's
+  documented [`eval_count` and `eval_duration`](https://docs.ollama.com/api/chat).
+  It reflects the model's reported output, not necessarily only
+  user-visible text. It excludes prompt evaluation and response transit.
+- `responseTiming.observedStream` is a client-side delivery rate for
+  completed text-only streams with a positive span from the first to
+  the last text delta and a compatible provider-reported text token
+  count. The Chat Completions adapter reads
+  [`completion_tokens_details.text_tokens`](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+  when supplied. This estimates display throughput, not server decode
+  speed: chunks can be batched, and provider total output tokens can include
+  hidden reasoning or framing. Missing timing or compatible counts,
+  single chunks and nonstreaming decision calls yield no rate.
+- Both rates expose `outputTokens`, `durationMs` and
+  `tokensPerSecond`. Task/session usage rows retain separate
+  duration-weighted rates and sample counts, alongside mean first-text
+  latency for completed requests with text. A rate sample counts as
+  one logical request, and samples with different sources are not mixed.
 - Provider-reported USD and USD estimated from configured token rates
   are separate. The estimated amount for input with unknown cache
   accounting uses the regular input rate for that portion. Unpriced

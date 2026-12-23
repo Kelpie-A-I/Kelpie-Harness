@@ -66,6 +66,10 @@ public sealed record Usage(long InputTokens, long OutputTokens, long CachedToken
 {
     public long CacheWriteTokens { get; init; }
     public long UnreportedCacheInput { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public long? GenerationNanoseconds { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public long? StreamedTextTokens { get; init; }
     public double? CacheHitRate => InputTokens > UnreportedCacheInput
         ? (double)CachedTokens / (InputTokens - UnreportedCacheInput) : null;
 }

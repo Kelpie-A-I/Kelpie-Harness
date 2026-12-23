@@ -7,10 +7,20 @@ public sealed record TaskSummary(Guid Id, ActionMode Mode, string Status, DateTi
 public sealed record TaskEvent(long Sequence, DateTimeOffset At, string Kind, int? Attempt = null, string? Role = null,
     string? Tool = null, Guid? CallId = null, Guid? InteractionId = null, Guid? SubagentId = null,
     string? Status = null, long? DurationMs = null, InferenceMeasurement? Inference = null);
+public sealed record GenerationRateSummary(long Requests, long OutputTokens, double DurationMs)
+{
+    public double TokensPerSecond => OutputTokens * 1000d / DurationMs;
+}
+public sealed record ResponseTimingSummary(long FirstTextRequests, double TotalTimeToFirstTextMs,
+    GenerationRateSummary? ProviderGeneration, GenerationRateSummary? ObservedStream)
+{
+    public double? AverageTimeToFirstTextMs => FirstTextRequests > 0 ? TotalTimeToFirstTextMs / FirstTextRequests : null;
+}
 public sealed record InferenceUsage(string Kind, ModelIdentity Identity, long Requests, long FailedRequests,
     long CancelledRequests, long? InputTokens, long? OutputTokens, long UnknownInputRequests, long UnknownOutputRequests,
     long? CacheReadTokens, long? CacheWriteTokens, long? UnreportedCacheInput, long DurationMs,
-    decimal? ReportedUsd, decimal? EstimatedUsd, long UnpricedRequests, ProviderRateLimits? RateLimits);
+    decimal? ReportedUsd, decimal? EstimatedUsd, long UnpricedRequests, ProviderRateLimits? RateLimits,
+    ResponseTimingSummary? ResponseTiming = null);
 public sealed record TaskObservation(TaskSummary Summary, TaskEvent[] Events, InferenceUsage[] Usage);
 public sealed record ObservabilityState(TaskObservation[] Tasks, InferenceUsage[] Usage);
 public sealed record SessionObservation(Guid Session, TaskSummary[] Tasks, InferenceUsage[] Usage);
@@ -45,6 +55,7 @@ internal sealed class UsageTotals
             ReportedUsd = Money(old.ReportedUsd, item.ReportedUsd),
             EstimatedUsd = Money(old.EstimatedUsd, item.EstimatedUsd),
             UnpricedRequests = Add(old.UnpricedRequests, item.ReportedUsd == null && item.EstimatedUsd == null ? 1 : 0),
+            ResponseTiming = AddTiming(old.ResponseTiming, item.Status == "completed" ? item.ResponseTiming : null),
             RateLimits = key.Item2 == Other ? null :
                 item.RateLimits is { } fresh && (old.RateLimits == null || fresh.ObservedAt >= old.RateLimits.ObservedAt)
                     ? fresh : old.RateLimits
@@ -60,6 +71,20 @@ internal sealed class UsageTotals
     internal InferenceUsage[] Snapshot() => totals.Values.OrderBy(item => item.Kind, StringComparer.Ordinal)
         .ThenBy(item => item.Identity.Profile, StringComparer.Ordinal).ThenBy(item => item.Identity.Provider, StringComparer.Ordinal)
         .ThenBy(item => item.Identity.Model, StringComparer.Ordinal).ToArray();
+
+    private static ResponseTimingSummary? AddTiming(ResponseTimingSummary? summary, ResponseTiming? sample)
+    {
+        if (sample == null) return summary;
+        summary ??= new(0, 0, null, null);
+        return new(Add(summary.FirstTextRequests, sample.TimeToFirstTextMs.HasValue ? 1 : 0),
+            summary.TotalTimeToFirstTextMs + (sample.TimeToFirstTextMs ?? 0),
+            AddRate(summary.ProviderGeneration, sample.ProviderGeneration),
+            AddRate(summary.ObservedStream, sample.ObservedStream));
+    }
+
+    private static GenerationRateSummary? AddRate(GenerationRateSummary? summary, GenerationRate? sample) =>
+        sample == null ? summary : new(Add(summary?.Requests ?? 0, 1), Add(summary?.OutputTokens ?? 0, sample.OutputTokens),
+            (summary?.DurationMs ?? 0) + sample.DurationMs);
 
     private static long Add(long a, long b) => b > long.MaxValue - a ? long.MaxValue : a + b;
     private static long? Sum(long? a, long? b) => b.HasValue ? Add(a ?? 0, b.Value) : a;

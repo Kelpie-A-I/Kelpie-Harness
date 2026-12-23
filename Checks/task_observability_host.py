@@ -48,6 +48,12 @@ class Inference(BaseHTTPRequestHandler):
         user_index = max(i for i, message in enumerate(messages) if message["role"] == "user")
         recent = messages[user_index:]
         text = recent[0]["content"]
+        if text.startswith("Measure throughput"):
+            slower = text.endswith("second")
+            self.stream({"message": {"content": SECRET[:10]}, "done": False},
+                        {"message": {"content": SECRET[10:]}, "done": True, "prompt_eval_count": 13,
+                         "eval_count": 15 if slower else 5, "eval_duration": 500_000_000 if slower else 250_000_000})
+            return
         tools_complete = any(message["role"] == "tool" for message in recent)
         message = {"content": SECRET}
         if request["model"] == "main" and not tools_complete:
@@ -67,6 +73,18 @@ class Inference(BaseHTTPRequestHandler):
         if not text.startswith("No usage"):
             body.update(prompt_eval_count=13, eval_count=5)
         self.reply(body, stream=True)
+
+    def stream(self, first, final):
+        before, after = [json.dumps(value).encode() + b"\n" for value in (first, final)]
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header("Content-Length", str(len(before) + len(after)))
+        self.end_headers()
+        sleep(.05)
+        self.wfile.write(before)
+        self.wfile.flush()
+        sleep(.02)
+        self.wfile.write(after)
 
     def reply(self, value, stream=False):
         body = json.dumps(value).encode() + (b"\n" if stream else b"")
@@ -148,6 +166,27 @@ class Observability(Smoke):
                 assert "task_cancelled" in {e["kind"] for e in trace["events"]}
                 assert any(e["kind"] == "approval_resolved" and e["status"] == "cancelled" for e in trace["events"])
 
+            timed = "/sessions/" + self.call("POST", "/sessions/", 200, {"project": "timing"})["id"]
+            timed_tasks = timed + "/tasks?project=timing"
+            assert self.send(timed, "Measure throughput first") == SECRET
+            assert self.send(timed, "Measure throughput second") == SECRET
+            assert self.send(timed, "No usage") == SECRET
+            timed_view = self.call("GET", timed_tasks, 200)
+            row = timed_view["usage"][0]
+            assert row["requests"] == 3 and row["outputTokens"] == 20 and row["unknownOutputRequests"] == 1
+            rate = row["responseTiming"]
+            assert rate["firstTextRequests"] == 3 and rate["averageTimeToFirstTextMs"] > 0
+            assert rate["providerGeneration"]["requests"] == 2
+            assert rate["providerGeneration"]["durationMs"] == 750
+            assert abs(rate["providerGeneration"]["tokensPerSecond"] - 20 / .75) < 1e-8
+            assert rate["observedStream"] is None
+            timed_task_id = timed_view["tasks"][-1]["id"]
+            timed_task = self.call("GET", f"{timed}/tasks/{timed_task_id}?project=timing", 200)
+            inference = next(event["inference"] for event in timed_task["events"] if event["kind"] == "inference")
+            assert inference["responseTiming"]["timeToFirstTextMs"] >= 40
+            assert inference["responseTiming"]["providerGeneration"]["tokensPerSecond"] == 20
+            assert SECRET not in json.dumps(timed_task)
+
             delegate = "/sessions/" + self.call("POST", "/sessions/", 200,
                                                {"project": "agent", "approval": "FullAccess"})["id"]
             profile = self.call("GET", "/sessions/subagent-profiles/explorer", 200)
@@ -178,7 +217,7 @@ class Observability(Smoke):
             assert observed["summary"]["status"] == "completed"
             decision = next(row for row in observed["usage"] if row["kind"] == "decision")
             assert decision["identity"]["profile"] == "advisor" and decision["reportedUsd"] > 0
-            assert decision["estimatedUsd"] is None
+            assert decision["estimatedUsd"] is None and decision["responseTiming"] is None
             assert SECRET not in json.dumps(observed)
             before = self.call("GET", tasks, 200)
         finally:
@@ -186,6 +225,7 @@ class Observability(Smoke):
         self.start()
         try:
             assert self.call("GET", tasks, 200) == before
+            assert self.call("GET", timed_tasks, 200) == timed_view
             assert self.call("GET", timeline, 200) == approval
             recovered = self.call("POST", "/sessions/?recover=" + session_id, 200,
                                   {"project": "review", "decisionModel": "advisor"})
@@ -214,4 +254,4 @@ if __name__ == "__main__":
         server.shutdown()
         server.server_close()
         thread.join()
-    print("PASS authenticated Host observability: concurrent sessions, approvals, cancellation, subagents, Goal, cursor, redaction, restart")
+    print("PASS authenticated Host observability: concurrent sessions, approvals, cancellation, subagents, Goal, TPS, cursor, redaction, restart")

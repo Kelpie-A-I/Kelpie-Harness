@@ -109,6 +109,7 @@ internal static class TaskObservationChecks
 
     internal static async Task Run(Action<bool, string> check)
     {
+        await ResponseTimingChecks.Run(check);
         var path = Directory.CreateTempSubdirectory("kelpie-task-observe-").FullName;
         try
         {
