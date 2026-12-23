@@ -6,8 +6,9 @@ internal static class ReviewFiles
 {
     private const int Missing = 2, Exists = 17;
     private static bool Mac => OperatingSystem.IsMacOS();
-    private static int NoFollow => Mac ? 0x100 : 0x20000;
-    private static int DirectoryOnly => Mac ? 0x100000 : 0x10000;
+    private static bool Arm => RuntimeInformation.ProcessArchitecture is Architecture.Arm or Architecture.Arm64;
+    private static int NoFollow => Mac ? 0x100 : Arm ? 0x8000 : 0x20000;
+    private static int DirectoryOnly => Mac ? 0x100000 : Arm ? 0x4000 : 0x10000;
     private static int NonBlock => Mac ? 0x4 : 0x800;
     private const int LinuxCreateExclusive = 0xC0;
 
