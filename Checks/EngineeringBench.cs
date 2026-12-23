@@ -9,8 +9,9 @@ internal static class EngineeringBench
     // Only the synthetic temporary tree is visible. Compilation and execution use the isolated worker.
     public static async Task<int> Run()
     {
-        if (SubQ.SavantKey is not string savant || SubQ.SnapKey is not string snap ||
+        if (SubQ.ApiKey is not string savant ||
             SubQ.ChatModel == null || SubQ.DecisionModel == null) return 2;
+        var snap = savant;
         if (!ExecutionRunner.CanIsolateCodeMode())
         {
             Console.Error.WriteLine("Code Mode isolation unavailable on this host.");

@@ -57,7 +57,7 @@ profile uses another variable.
 | `command-code-jev` | `CMD_API_KEY` | `CMD_DECISION_MODEL` (alias: `CMD_JEV_MODEL`) |
 | `opencode-go-jev` | `OPENCODE_API_KEY` | `OPENCODE_DECISION_MODEL` (alias: `OPENCODE_JEV_MODEL`) |
 | `jev` | `TYPESAFE_API_KEY` | `TYPESAFE_DECISION_MODEL` (alias: `TYPESAFE_JEV_MODEL`) |
-| `snap` | `SUBQ_SNAP_API_KEY` | `SUBQ_DECISION_MODEL` (alias: `SUBQ_SNAP_MODEL`) |
+| `snap` | `SUBQ_API_KEY` | `SUBQ_DECISION_MODEL` (alias: `SUBQ_SNAP_MODEL`) |
 
 Remote model names are not hardcoded in code. Configure the chat and decision
 model IDs explicitly via environment variables (`SUBQ_CHAT_MODEL` /

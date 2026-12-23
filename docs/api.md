@@ -214,7 +214,7 @@ See [provider configuration](providers.md) for `command-code-jev` and `opencode-
 
 Pass `"decisionModel":"jev"` or `"decisionModel":"snap"` when opening a session
 or starting a goal. Set `TYPESAFE_API_KEY` for TypeSafe Jev and
-`SUBQ_SNAP_API_KEY` for SubQ Snap. The models endpoint reports availability
+`SUBQ_API_KEY` for SubQ Snap. The models endpoint reports availability
 as `jev` and `snap`. The legacy `"snap":true` remains supported. Conflicting
 selections and unavailable providers are rejected. Omitting both fields keeps
 decisions local to the harness. Provider keys are never interchangeable.

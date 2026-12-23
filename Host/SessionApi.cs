@@ -74,6 +74,20 @@ internal static class SessionApi
                 session.ParentId, session.Agent.ActiveSubagents, session.Agent.RetainedSubagents, session.Agent.TokensSpent, archiveId = session.Agent.ArchiveId, todos = session.Permissions.Todos.Snapshot });
         });
 
+        api.MapGet("/{id:guid}/diff", async Task<IResult> (Guid id, string? scope, Shared state,
+            HttpContext context, CancellationToken token) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            if (!state.TryGet(id, out var session)) return Results.NotFound();
+            if (scope is null or "task") return Results.Ok(session.Permissions.TaskDiff());
+            if (scope != "git") return Results.BadRequest("Expected task or git.");
+            try { return Results.Ok(await session.Permissions.GitDiffAsync(token)); }
+            catch (InvalidOperationException) { return Results.Conflict("No Git worktree is available."); }
+            catch (OperationCanceledException) { return Results.StatusCode(token.IsCancellationRequested ? 499 : 504); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+            { return Results.UnprocessableEntity("Git diff unavailable or exceeds review limits."); }
+        });
+
         api.MapPost("/{id:guid}/subagents/{child:guid}/cancel", (Guid id, Guid child, Shared state) =>
         {
             if (!state.TryGet(id, out var session) || !session.Agent.CancelSubagent(child))

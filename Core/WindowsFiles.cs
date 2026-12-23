@@ -38,6 +38,11 @@ internal static class WindowsFiles
 
     private static SafeFileHandle Open(string path, bool directory, bool write = false, bool create = false)
     {
+        return Open(path, directory, write, create, out _);
+    }
+
+    private static SafeFileHandle Open(string path, bool directory, bool write, bool create, out bool created)
+    {
         if (!Path.IsPathFullyQualified(path) || Path.GetPathRoot(path)?.Length != 3)
             throw new IOException("A local drive is required.");
         var full = @"\\?\" + path;
@@ -45,6 +50,7 @@ internal static class WindowsFiles
         var handle = CreateFileW(full, directory ? 0x80u : write ? 0xc0000000u : 0x80000000u,
             directory ? 1u : write ? 0u : 1u, 0, create ? 4u : 3u,
             openReparsePoint | (directory ? backupSemantics : 0), 0);
+        created = create && !handle.IsInvalid && Marshal.GetLastPInvokeError() != 183;
         var actual = new StringBuilder(32768);
         if (!handle.IsInvalid && GetFileInformationByHandle(handle, out var info) &&
             (info.Attributes & FileAttributes.ReparsePoint) == 0 &&
@@ -58,7 +64,8 @@ internal static class WindowsFiles
     }
 
     public static async Task<string> Run(string root, string name, string path, string text, string replacement,
-        int offset, int count, CancellationToken token, Action<string>? recordWrittenVersion = null)
+        int offset, int count, CancellationToken token, Action<string>? recordWrittenVersion = null,
+        Action<DiffCapture>? recordDiff = null)
     {
         var segments = path.Split('/').Where(s => s != ".").ToArray();
         bool listing = name is "ls" or "grep" or "find";
@@ -79,8 +86,11 @@ internal static class WindowsFiles
             if (listing) return await List(current, name, text, token);
             var target = Path.Combine(current, segments[^1]);
             bool write = name is "write" or "edit";
-            using var handle = Open(target, false, write, name == "write");
+            using var handle = Open(target, false, write, name == "write", out bool created);
             using var file = new FileStream(handle, write ? FileAccess.ReadWrite : FileAccess.Read);
+            if (name == "diff_read") return System.Text.Json.JsonSerializer.Serialize(await DiffImage.ReadAsync(file, token));
+            var before = recordDiff == null ? null : created ? DiffImage.Missing : await DiffImage.ReadAsync(file, token);
+            if (before != null) file.Position = 0;
             var encoding = new UTF8Encoding(false, true);
             if (name == "file_version")
             {
@@ -118,6 +128,7 @@ internal static class WindowsFiles
             file.Position = 0;
             file.SetLength(0);
             await file.WriteAsync(bytes, CancellationToken.None);
+            if (before != null) recordDiff!(new(before, DiffImage.FromBytes(bytes)));
             if (recordWrittenVersion != null)
                 recordWrittenVersion(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)));
             return "Updated " + path;
@@ -157,6 +168,10 @@ internal static class WindowsFiles
         }
         Visit(root, destination, 0);
     }
+
+    internal static Task<WorkspaceObservation> ObserveAsync(string root, CancellationToken token) =>
+        WorkspaceObservation.ReadAsync(root, path => Open(path == "." ? root : Path.Combine(root, path.Replace('/', '\\')), true),
+            path => new FileStream(Open(Path.Combine(root, path.Replace('/', '\\')), false), FileAccess.Read), token);
 
     private static async Task<string> List(string root, string name, string pattern, CancellationToken token)
     {

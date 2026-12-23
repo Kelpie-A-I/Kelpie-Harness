@@ -58,7 +58,7 @@ prompt can still cost more than a smaller uncached request.
 
 Run from the repository root with the .NET 10 SDK. Each Savant command
 uses up to 24 paid requests with synthetic data and requires
-`SUBQ_SAVANT_API_KEY` or `SUBQ_API_KEY`. The local command can download
+`SUBQ_API_KEY`. The local command can download
 the pinned model and runtime. Standard output contains JSON lines and
 standard error includes aggregate metrics. The checks fail on incorrect
 answers or missing cache measurements.

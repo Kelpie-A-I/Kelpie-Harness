@@ -44,7 +44,9 @@ public sealed class Sandbox
         }
     }
 
-    public ReadGrant? Bind(ReadCall call, bool readOnly)
+    public ReadGrant? Bind(ReadCall call, bool readOnly) => Bind(call, readOnly, null);
+
+    internal ReadGrant? Bind(ReadCall call, bool readOnly, TaskDiffJournal? changes)
     {
         readOnly |= Scope == SandboxScope.ReadOnly;
         if (Root == null || !Files.Contains(call.Name) || readOnly && Changes(call.Name)) return null;
@@ -90,8 +92,25 @@ public sealed class Sandbox
         // Literal writes have a postcondition known from the original operation itself.
         string? expectedVersion = call.Name == "write" ?
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text))) : null;
-        return new(token => Run(call.Name, "./" + path, text, replacement, offset, count, timeout, token,
-                call.Name == "edit" ? version => expectedVersion = version : null),
+        bool changedFile = call.Name is "write" or "edit";
+        string? reviewPath = changes != null && changedFile ? DiffImage.ReviewPath(path) : null;
+        async Task<string> Execute(CancellationToken token)
+        {
+            try
+            {
+                var value = await Run(call.Name, "./" + path, text, replacement, offset, count, timeout, token,
+                    call.Name == "edit" ? version => expectedVersion = version : null,
+                    reviewPath == null ? null : receipt => changes!.Record(reviewPath, receipt));
+                if (changedFile && reviewPath == null) changes?.Unknown();
+                return value;
+            }
+            catch
+            {
+                if (changedFile) changes?.Unknown();
+                throw;
+            }
+        }
+        return new(Execute,
             RequiresApproval: Changes(call.Name), Mutates: Changes(call.Name))
         {
             ShellCommand = call.Name is "bash" or "powershell" or "shell" ? text : null,
@@ -104,11 +123,44 @@ public sealed class Sandbox
         };
     }
 
+    internal async Task<DiffImage> ReadDiffImageAsync(string path, CancellationToken token)
+    {
+        var allowed = DiffImage.ReviewPath(path);
+        if (Root == null || allowed == null) return DiffImage.Unavailable;
+        try
+        {
+            return JsonSerializer.Deserialize<DiffImage>(await Run("diff_read", "./" + allowed, "", "", 1, 1, 3, token))
+                ?? DiffImage.Unavailable;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or System.ComponentModel.Win32Exception)
+        { return DiffImage.Unavailable; }
+    }
+
+    internal async Task<WorkspaceObservation> ObserveDiffAsync(CancellationToken token)
+    {
+        if (Root == null) return WorkspaceObservation.Unavailable;
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+        limit.CancelAfter(TimeSpan.FromSeconds(4));
+        try
+        {
+            if (WindowsFiles.Enabled) return await WindowsFiles.ObserveAsync(Root, limit.Token);
+            return JsonSerializer.Deserialize<WorkspaceObservation>(await Run("diff_observe", ".", "", "", 1, 1, 4, limit.Token))
+                ?? WorkspaceObservation.Unavailable;
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        { return WorkspaceObservation.Unavailable; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or System.ComponentModel.Win32Exception)
+        { return WorkspaceObservation.Unavailable; }
+    }
+
     internal static string VerificationResult(int exitCode) =>
         JsonSerializer.Serialize(new { matches = exitCode == 0, exit_code = exitCode });
 
+    private sealed record ChangeReceipt(DiffCapture Capture, string Version);
+
     private async Task<string> Run(string name, string path, string text, string replacement,
-        int offset, int count, int timeout, CancellationToken token, Action<string>? recordWrittenVersion = null)
+        int offset, int count, int timeout, CancellationToken token, Action<string>? recordWrittenVersion = null,
+        Action<DiffCapture>? recordDiff = null)
     {
         if (name == "shell") name = DefaultShell;
         if (name is "powershell" or "cmd" || name == "bash" && OperatingSystem.IsWindows() && !WslRunner.Enabled && Scope != SandboxScope.FullAccess)
@@ -128,14 +180,19 @@ public sealed class Sandbox
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
             limit.CancelAfter(TimeSpan.FromSeconds(timeout));
             return await WindowsFiles.Run(Root!, name, path, text, replacement, offset, count, limit.Token,
-                recordWrittenVersion);
+                recordWrittenVersion, recordDiff);
         }
+        bool tracked = recordDiff != null;
         string[] command = name switch
         {
             "read" => ["/usr/bin/sed", "-n", $"{offset},{(long)offset + count - 1}p", path],
             "ls" => ["/usr/bin/ls", "-A", path],
             "find" => ["/usr/bin/find", path, "-name", text, "-print"],
             "grep" => ["/usr/bin/grep", "-rnE", "-e", text, path],
+            "diff_read" => ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--diff-read", path],
+            "diff_observe" => ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--diff-observe"],
+            "write" when tracked => ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--diff-write", path],
+            "edit" when tracked => ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--diff-edit", path],
             "write" => ["/bin/bash", "-c", "set -e; mkdir -p -- \"$(dirname -- \"$1\")\"; cat > \"$1\"", "write", path],
             "edit" => ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--edit", path],
             "file_version" => ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--file-version", path],
@@ -178,7 +235,7 @@ public sealed class Sandbox
                 if (Directory.Exists(target)) Add("--tmpfs", "/workspace/" + item, "--remount-ro", "/workspace/" + item);
                 else if (File.Exists(target)) Add("--ro-bind", "/dev/null", "/workspace/" + item);
             }
-            if (name is "edit" or "file_version" or "verify_text")
+            if (command[0] == "/dotnet/dotnet")
             {
                 var runtime = new DirectoryInfo(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory());
                 var dotnet = runtime.Parent!.Parent!.Parent!.FullName;
@@ -201,28 +258,34 @@ public sealed class Sandbox
             try { if (!process.HasExited) process.Kill(true); }
             catch (InvalidOperationException) { }
         });
-        static async Task<string> Drain(StreamReader stream)
+        static async Task<string> Drain(StreamReader stream, int bound = 1048577)
         {
             var buffer = new char[4096];
             var output = new StringBuilder();
             int n;
             while ((n = await stream.ReadAsync(buffer)) > 0)
-                output.Append(buffer, 0, Math.Min(n, 1048577 - output.Length));
+                output.Append(buffer, 0, Math.Min(n, bound - output.Length));
             return output.ToString();
         }
-        var stdout = Drain(process.StandardOutput);
+        var stdout = Drain(process.StandardOutput, name == "diff_observe" ? WorkspaceObservation.MaxOutput + 1 : 1048577);
         var stderr = Drain(process.StandardError);
         try
         {
-            if (name == "edit") await process.StandardInput.WriteAsync(
+            if (name == "edit" || tracked) await process.StandardInput.WriteAsync(
                 JsonSerializer.Serialize(new[] { text, replacement }).AsMemory(), deadline.Token);
-            if (name == "write") await process.StandardInput.WriteAsync(text.AsMemory(), deadline.Token);
+            if (name == "write" && !tracked) await process.StandardInput.WriteAsync(text.AsMemory(), deadline.Token);
             if (name == "verify_text") await process.StandardInput.WriteAsync(
                 JsonSerializer.Serialize(text).AsMemory(), deadline.Token);
             process.StandardInput.Close();
             await process.WaitForExitAsync(deadline.Token);
             var output = await stdout.WaitAsync(deadline.Token);
             var diagnostics = await stderr.WaitAsync(deadline.Token);
+            if (name == "diff_observe")
+            {
+                if (process.ExitCode != 0 || output.Length > WorkspaceObservation.MaxOutput)
+                    throw new IOException("Workspace observation unavailable.");
+                return output;
+            }
             if (name == "bash") output += diagnostics;
             deadline.Token.ThrowIfCancellationRequested();
             bool truncated = output.Length > 1048576;
@@ -237,7 +300,16 @@ public sealed class Sandbox
                 return VerificationResult(process.ExitCode);
             }
             if (process.ExitCode != 0 && !(name == "grep" && process.ExitCode == 1)) throw new IOException();
-            if (name is "edit" or "file_version")
+            if (tracked)
+            {
+                var receipt = JsonSerializer.Deserialize<ChangeReceipt>(output) ?? throw new IOException("File receipt unavailable.");
+                if (receipt.Capture?.Before == null || receipt.Capture.After == null ||
+                    receipt.Version is not { Length: 64 } || !receipt.Version.All(char.IsAsciiHexDigit))
+                    throw new IOException("File version unavailable.");
+                recordWrittenVersion?.Invoke(receipt.Version);
+                recordDiff!(receipt.Capture);
+            }
+            else if (name is "edit" or "file_version")
             {
                 var version = output.TrimEnd('\r', '\n');
                 if (version.Length != 64 || !version.All(char.IsAsciiHexDigit)) throw new IOException("File version unavailable.");

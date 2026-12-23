@@ -6,9 +6,10 @@ internal static class Switch
 {
     public static async Task RunAsync()
     {
-        if (SubQ.SavantKey is not string savant || SubQ.SnapKey is not string snap ||
+        if (SubQ.ApiKey is not string savant ||
             SubQ.ChatModel == null || SubQ.DecisionModel == null)
-            throw new InvalidOperationException("SubQ credentials and SUBQ_CHAT_MODEL / SUBQ_DECISION_MODEL required.");
+            throw new InvalidOperationException("SUBQ_API_KEY and SUBQ_CHAT_MODEL / SUBQ_DECISION_MODEL required.");
+        var snap = savant;
         var localModel = Environment.GetEnvironmentVariable("KELPIE_LOCAL_MODEL")
             ?? throw new InvalidOperationException("Set KELPIE_LOCAL_MODEL for --switch.");
 
