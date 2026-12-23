@@ -21,6 +21,7 @@ internal static class Native
             check(write.Success && (await Call("read", "test")).Text == "sample", "Native worker writes and reads");
             check((await Call("edit", """{"path":"test","oldText":"sample","newText":"updated"}""")).Success &&
                 File.ReadAllText(Path.Combine(root, "test")) == "updated", "Native worker edits a unique match");
+            await DiffChecks.Native(check, root, deadline.Token);
             var replayJournal = new GoalReplayJournal();
             async Task<Result> LiteralEffect(string id, string name, string args, int attempt) =>
                 await workspace.ExecuteCoreAsync(new(id, name, args), deadline.Token, false, null, null,

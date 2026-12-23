@@ -1,0 +1,153 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using Kelpie;
+
+internal static class DiffChecks
+{
+    internal static async Task Portable(Action<bool, string> check)
+    {
+        static DiffImage Image(string text) => DiffImage.FromBytes(Encoding.UTF8.GetBytes(text));
+        var journal = new TaskDiffJournal();
+        var initial = Image("user line already changed\nkeep\nold\n");
+        var edited = Image("user line already changed\nkeep\nnew\n");
+        journal.Record("draft.md", new(initial, edited));
+        journal.Record("draft.md", new(edited, Image("user line already changed\nkeep\nlatest")));
+        var sheet = journal.Read();
+        var patch = sheet.Files.Single().Hunks.Single();
+        check(sheet.Task == journal.Id && !sheet.UnattributedChanges && patch is
+            { OldStart: 1, OldCount: 3, NewStart: 1, NewCount: 3 } &&
+            patch.Lines.First() is { Kind: "context", Text: "user line already changed" } &&
+            patch.Lines[^2] is { Kind: "remove", Text: "old", OldLine: 3, NewLine: null } &&
+            patch.Lines[^1] is { Kind: "add", Text: "latest", OldLine: null, NewLine: 3, HasNewline: false },
+            "Task diff composes only matching receipts and keeps existing edits as unchanged context");
+
+        journal.Record("draft.md", new(Image("concurrent user change"), Image("new agent effect")));
+        check(journal.Read() is { UnattributedChanges: true, Files: [{ Content: "interleaved", Hunks.Count: 0 }] },
+            "Task diff refuses to attribute an externally changed intermediate version");
+
+        var added = DiffText.Render("added", "task", "added", DiffImage.Missing, Image("new\n"));
+        var removed = DiffText.Render("removed", "staged", "deleted", Image("old"), DiffImage.Missing);
+        check(added?.Hunks.Single() is { OldStart: 0, OldCount: 0, NewStart: 1, NewCount: 1 } &&
+            removed?.Hunks.Single() is { OldStart: 1, OldCount: 1, NewStart: 0, NewCount: 0 } &&
+            removed.Hunks[0].Lines[0] is { Kind: "remove", HasNewline: false },
+            "Diff hunks preserve empty sides and missing final newlines");
+
+        var lines = Enumerable.Range(1, 22).Select(i => "line-" + i).ToArray();
+        var old = Image(string.Join('\n', lines));
+        lines[1] = "new-2";
+        lines[18] = "new-19";
+        var separated = DiffText.Render("notes.md", "git", "modified", old, Image(string.Join('\n', lines)));
+        check(separated?.Hunks is [{ OldStart: 1 }, { OldStart: 16 }],
+            "Distant edits have independent contextual hunks");
+
+        var secret = DiffText.Render("notes.md", "git", "modified", Image("safe\n"),
+            Image("api_key = 'synthetic-secret'\nAuthorization: Bearer fixture-value\n"));
+        check(secret?.Hunks.Single().Lines.Where(line => line.Kind == "add").Select(line => line.Text)
+            .SequenceEqual(["[redacted]", "[redacted]"]) == true &&
+            DiffImage.ReviewPath("./notes.md") == "notes.md" &&
+            new[] { "../notes", "a/.git/HEAD", "a/.ENV.local", "/secret", "a\\b", "C:/note", "secret.pem" }
+                .All(path => DiffImage.ReviewPath(path) == null),
+            "Diff redacts recognizable credentials and rejects protected or unsafe paths");
+
+        var binary = DiffText.Render("art", "git", "added", DiffImage.Missing, DiffImage.FromBytes([0, 2]));
+        var large = DiffText.Render("large", "git", "added", DiffImage.Missing, Image(new string('x', DiffImage.MaxBytes + 1)));
+        check(binary is { Content: "binary", Hunks.Count: 0 } && large is { Content: "large", Hunks.Count: 0 },
+            "Binary or oversized files have no textual hunks");
+
+        var limited = new TaskDiffJournal();
+        for (int i = 0; i <= TaskDiffJournal.MaxFiles; i++) limited.Record(i.ToString(), new(DiffImage.Missing, initial));
+        check(limited.Read() is { Truncated: true, Files.Count: TaskDiffJournal.MaxFiles },
+            "Task diffs cap the retained review set");
+
+        var workspace = new Workspace(new Dictionary<string, ReadGrant>());
+        workspace.BeginDiffTask();
+        var id = workspace.TaskDiff().Task;
+        var child = workspace.ForSubagent();
+        workspace.BeginDiffTask();
+        check(id != null && child.TaskDiff().Task == id && workspace.TaskDiff().Task != id &&
+            new Workspace(new Dictionary<string, ReadGrant>()).TaskDiff().Task == null,
+            "Task review scopes to the current workspace task, not sibling sessions");
+
+        await WorkerReceipts(check);
+    }
+
+    internal static async Task Native(Action<bool, string> check, string root, CancellationToken token)
+    {
+        var disk = Path.Combine(root, "diff-native");
+        Directory.CreateDirectory(disk);
+        string file = Path.Combine(disk, "existing.md");
+        File.WriteAllText(file, "existing user line\nold\n");
+        var workspace = new Workspace(new Dictionary<string, ReadGrant>(), ApprovalMode.FullAccess, sandbox: new Sandbox(root: disk));
+        workspace.BeginDiffTask();
+        var editCall = new ReadCall("edit", "edit", """{"path":"existing.md","oldText":"old","newText":"agent edit"}""");
+        var edit = await workspace.ExecuteAsync(editCall, token);
+        var write = await workspace.ExecuteAsync(new("write", "write", """{"path":"new.md","content":"fixture"}"""), token);
+        var captured = workspace.TaskDiff().Files.ToDictionary(file => file.Path);
+        check(edit.Success && write.Success && captured.Count == 2 &&
+            captured["existing.md"].Hunks.Single().Lines.Select(line => (line.Kind, line.Text))
+                .SequenceEqual([("context", "existing user line"), ("remove", "old"), ("add", "agent edit")]) &&
+            captured["new.md"] is { Change: "added" } && !edit.Text.Contains("existing user line") &&
+            File.ReadAllText(file) == "existing user line\nagent edit\n",
+            "Native broker captures actual edit and write receipts without returning old content to the tool");
+        check(!(await workspace.ExecuteAsync(editCall, token, readOnly: true)).Success &&
+            (await workspace.Isolation.ReadDiffImageAsync("new.md", token)).Text == "fixture",
+            "Native diff reads without granting mutations to read-only callers");
+    }
+
+    private static async Task WorkerReceipts(Action<bool, string> check)
+    {
+        var directory = Directory.CreateTempSubdirectory("kelpie-diff-fixture-");
+        try
+        {
+            var worker = Path.Combine(AppContext.BaseDirectory, "ScriptWorker", "ScriptWorker.dll");
+            var dotnet = new DirectoryInfo(RuntimeEnvironment.GetRuntimeDirectory()).Parent!.Parent!.Parent!.FullName;
+            var name = OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
+            var file = Path.Combine(directory.FullName, "draft.md");
+            File.WriteAllText(file, "user edit\nold\n");
+            var (code, edited) = await Run("--diff-edit", "draft.md", ["old", "updated"]);
+            var (createdCode, created) = await Run("--diff-write", "new.md", ["added\n", ""]);
+            check(code == 0 && createdCode == 0 &&
+                edited.GetProperty("Capture").GetProperty("Before").GetProperty("Text").GetString() == "user edit\nold\n" &&
+                edited.GetProperty("Capture").GetProperty("After").GetProperty("Text").GetString() == "user edit\nupdated\n" &&
+                created.GetProperty("Capture").GetProperty("Before").GetProperty("Kind").GetString() == "missing" &&
+                File.ReadAllText(file) == "user edit\nupdated\n",
+                "Trusted worker reports exact before and after images of its committed edit or write");
+
+            if (!OperatingSystem.IsWindows())
+            {
+                File.CreateSymbolicLink(Path.Combine(directory.FullName, "alias.md"), file);
+                var (linked, _) = await Run("--diff-read", "alias.md", []);
+                check(linked != 0, "Diff worker refuses symlink reads");
+            }
+
+            async Task<(int Code, JsonElement Receipt)> Run(string operation, string path, string[] input)
+            {
+                var start = new ProcessStartInfo(Path.Combine(dotnet, name))
+                {
+                    WorkingDirectory = directory.FullName, UseShellExecute = false,
+                    RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
+                };
+                foreach (var arg in new[] { worker, operation, path }) start.ArgumentList.Add(arg);
+                using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+                using var process = Process.Start(start)!;
+                var stdout = process.StandardOutput.ReadToEndAsync(stop.Token);
+                var stderr = process.StandardError.ReadToEndAsync(stop.Token);
+                try
+                {
+                    if (operation != "--diff-read")
+                        await process.StandardInput.WriteAsync(JsonSerializer.Serialize(input).AsMemory(), stop.Token);
+                    process.StandardInput.Close();
+                    await process.WaitForExitAsync(stop.Token);
+                    _ = await stderr;
+                    if (process.ExitCode != 0) return (process.ExitCode, default);
+                    using var doc = JsonDocument.Parse(await stdout);
+                    return (0, doc.RootElement.Clone());
+                }
+                finally { if (!process.HasExited) process.Kill(true); }
+            }
+        }
+        finally { directory.Delete(true); }
+    }
+}
