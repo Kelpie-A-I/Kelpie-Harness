@@ -55,25 +55,18 @@ internal static class ReviewFiles
             string filename = segments[^1];
             int flags = NoFollow | NonBlock | (write ? 2 : 0);
             int file;
-            if (create && !Mac)
+            if (create)
             {
-                file = OpenAt(directory, filename, flags | LinuxCreateExclusive, DefaultFileMode);
-                if (file < 0 && Marshal.GetLastPInvokeError() != Exists)
-                    throw new IOException("Cannot create workspace file.");
+                file = Mac
+                    ? CreateMacFileAt(directory, filename, flags)
+                    : OpenAt(directory, filename, flags | LinuxCreateExclusive, DefaultFileMode);
+                int error = Marshal.GetLastPInvokeError();
+                if (file < 0 && error != Exists)
+                    throw new IOException($"Cannot create workspace file (errno {error}).");
                 created = file >= 0;
                 if (!created) file = OpenAt(directory, filename, flags, 0);
             }
-            else
-            {
-                file = OpenAt(directory, filename, flags, 0);
-                if (file < 0 && create && Marshal.GetLastPInvokeError() == Missing)
-                {
-                    file = CreateMacFileAt(directory, filename, flags);
-                    created = file >= 0;
-                    if (!created && Marshal.GetLastPInvokeError() == Exists)
-                        file = OpenAt(directory, filename, flags, 0);
-                }
-            }
+            else file = OpenAt(directory, filename, flags, 0);
             var handle = Handle(file);
             try
             {

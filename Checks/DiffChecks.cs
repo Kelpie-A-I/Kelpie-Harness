@@ -190,9 +190,14 @@ internal static class DiffChecks
             catch (IOException) { }
             await process.WaitForExitAsync(token);
             _ = await stdout;
-            string? error = (await stderr).Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
-                .FirstOrDefault();
-            Console.WriteLine($"macOS diff creation worker exited {process.ExitCode}: {error ?? "no stderr"}");
+            string error = await stderr;
+            string stage = error.Contains("Cannot create workspace file", StringComparison.Ordinal) ? "create"
+                : error.Contains("Cannot lock workspace file", StringComparison.Ordinal) ? "lock"
+                : error.Contains("Workspace path unavailable or unsafe", StringComparison.Ordinal) ? "path"
+                : error.Contains("sandbox-exec:", StringComparison.Ordinal) ? "sandbox"
+                : "unknown";
+            var errno = System.Text.RegularExpressions.Regex.Match(error, @"\(errno ([0-9]{1,3})\)").Groups[1].Value;
+            Console.WriteLine($"macOS synthetic diff creation: exit={process.ExitCode}, stage={stage}, errno={errno}");
         }
         finally { if (!process.HasExited) process.Kill(true); }
     }
