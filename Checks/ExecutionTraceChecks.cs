@@ -281,5 +281,58 @@ internal static class ExecutionTraceChecks
         var empty = await new CodexSubscriptionQuotaSource("fixture_alias", (_, _) => Task.FromResult(missing.RootElement)).ReadAsync(default);
         check(empty is { Status: "unavailable", Windows.Length: 0 },
             "Subscription limits remain unavailable rather than fabricated when no window is reported");
+        await CodexStdioTransport(check);
+    }
+
+    private static async Task CodexStdioTransport(Action<bool, string> check)
+    {
+        var dotnet = new DirectoryInfo(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory()).Parent!.Parent!.Parent!.FullName;
+        var exe = Path.Combine(dotnet, OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet");
+        var dll = Path.Combine(AppContext.BaseDirectory, "Checks.dll");
+        var source = new CodexAppServerQuotaSource("local_codex", exe, [dll, "--codex-quota-fixture", "ok"]);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var snap = await source.ReadAsync(stop.Token);
+        check(snap is { Provider: "openai", Source: "codex_app_server", AccountScope: "local_codex", Status: "available", Windows.Length: 2 } &&
+            snap.Windows.Any(w => w.Period == "five_hour" && w.UsedPercent == 3 && w.RemainingPercent == 97) &&
+            snap.Windows.Any(w => w.Period == "weekly" && w.UsedPercent == 97 && w.RemainingPercent == 3) &&
+            !JsonSerializer.Serialize(snap).Contains("private-fixture-account", StringComparison.Ordinal),
+            "Codex app-server stdio transport performs initialize handshake, skips notifications, and strips account IDs");
+        bool failed = false;
+        try
+        {
+            await new CodexAppServerQuotaSource("local_codex", exe, [dll, "--codex-quota-fixture", "error"]).ReadAsync(stop.Token);
+        }
+        catch (IOException e) { failed = !e.Message.Contains("secret-stderr-marker", StringComparison.Ordinal); }
+        check(failed, "Codex app-server stdio transport fails cleanly without leaking stderr or provider error payloads");
+    }
+
+    internal static async Task CodexQuotaFixture(string mode)
+    {
+        while (await Console.In.ReadLineAsync() is string line)
+        {
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            string method = root.GetProperty("method").GetString()!;
+            if (method == "initialize")
+            {
+                Console.WriteLine("""{"jsonrpc":"2.0","id":1,"result":{"userAgent":"fixture"}}""");
+                Console.Out.Flush();
+            }
+            else if (method == "account/rateLimits/read")
+            {
+                if (mode == "error")
+                {
+                    await Console.Error.WriteLineAsync("secret-stderr-marker");
+                    Console.WriteLine("""{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"secret-stderr-marker"}}""");
+                }
+                else
+                {
+                    Console.WriteLine("""{"jsonrpc":"2.0","method":"account/rateLimits/updated","params":{}}""");
+                    Console.WriteLine("""{"jsonrpc":"2.0","id":2,"result":{"accountId":"private-fixture-account","rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":3,"windowDurationMins":300,"resetsAt":1798078939},"secondary":{"usedPercent":97,"windowDurationMins":10080,"resetsAt":1798335037}}}}}""");
+                }
+                Console.Out.Flush();
+                return;
+            }
+        }
     }
 }

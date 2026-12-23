@@ -168,10 +168,17 @@ observation time and metered windows. Five-hour (300 minutes) and
 weekly (10,080 minutes) windows are recognized by the reported duration,
 not by primary/secondary position. Other windows are kept separately.
 A zero percentage is distinct from an unknown percentage. Reset times
-are provider-reported and do not imply a new balance if stale. The
-standalone Host has no Codex app-server transport registered and
-reports `unavailable`; it does not reuse ChatGPT OAuth credentials or
-infer a subscription's limits from API headers.
+are provider-reported and do not imply a new balance if stale. By default
+the standalone Host registers no Codex app-server transport and reports
+`unavailable`. To opt in with an already authenticated local Codex CLI,
+set both `KELPIE_CODEX_QUOTA_ACCOUNT` (opaque local alias) and
+`KELPIE_CODEX_QUOTA_BINARY` (absolute path to the trusted `codex`
+executable). `CodexAppServerQuotaSource` performs a bounded stdio
+`initialize` → `initialized` → `account/rateLimits/read` handshake from a
+temporary working directory, discards stderr and raw account fields, and
+never reads credentials, spawns a login, or infers subscription limits
+from API headers. Reading subscription quotas is a read-only Host query
+and records no completed-task execution trace.
 
 ## Add trace coverage for a Harness feature
 
@@ -207,7 +214,7 @@ infer a subscription's limits from API headers.
 | Worker and handoff | Queue, execution, hierarchy and profile; separate inference identity | Portable concurrent/nested workers and HTTP distinct child model |
 | Goal, retries and failures | Attempt and status markers; single usage receipt per logical request | Portable retries, failures and cancellation; authenticated Goal smoke |
 | Retention and recovery | Gaps, stable sequence, cumulative counts, encrypted checkpoint | Portable wide-task and restart checks plus Host restart |
-| Subscription and API limits | Opt-in Codex app-server port versus API header snapshots | Schema fixtures, retry fixture and authenticated no-transport HTTP response |
+| Subscription and API limits | Opt-in Codex app-server stdio transport versus API header snapshots (read-only Host query; no task trace) | Schema fixtures, stdio subprocess fixture, retry fixture and authenticated default/opt-in HTTP responses |
 
 ## Validate locally
 
