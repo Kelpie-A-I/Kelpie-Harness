@@ -19,6 +19,7 @@ internal static class InferenceHttp
             foreach (var header in request.Content.Headers)
                 copy.Content.Headers.TryAddWithoutValidation(header.Key, header.Value);
             var response = await client.SendAsync(copy, HttpCompletionOption.ResponseHeadersRead, token);
+            RateLimitHeaders.Record(response);
             if (attempt == 2 || response.StatusCode is not (HttpStatusCode.TooManyRequests or
                 HttpStatusCode.ServiceUnavailable or HttpStatusCode.BadGateway or HttpStatusCode.GatewayTimeout))
                 return response;

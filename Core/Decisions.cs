@@ -49,6 +49,7 @@ public sealed record ModelProfile(ILanguageModel Provider, bool Automatic = fals
     IReadOnlyDictionary<string, int>? ThinkingBudgets = null)
 {
     public CachePolicy Cache { get; init; } = new();
+    public ModelIdentity? Identity { get; init; }
     public bool? SupportsImages { get; init; }
     public int? ContextLimit { get; init; }
 }
@@ -86,7 +87,13 @@ public sealed record Instructions(string Text, string? Effort = null,
     internal string? SuggestedRoute { get; init; }
 }
 public sealed record Activity(string Kind, string Detail = "", Message? Message = null, ReadCall? Call = null,
-    IReadOnlyList<Result>? ToolResults = null, Guid? SubagentId = null, string? ModelKey = null, Usage? Measured = null);
+    IReadOnlyList<Result>? ToolResults = null, Guid? SubagentId = null, string? ModelKey = null, Usage? Measured = null,
+    InferenceMeasurement? Inference = null)
+{
+    internal ReadCall? TraceCall { get; init; }
+    internal string? TraceRole { get; init; }
+    internal bool? TraceSuccess { get; init; }
+}
 
 public sealed class ModelCatalog(string projectDefault, IReadOnlyDictionary<string, ModelProfile> models)
 {

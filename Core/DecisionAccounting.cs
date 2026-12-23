@@ -3,10 +3,10 @@ namespace Kelpie;
 // Provider-side observations are local to the current async request, including parallel choices.
 public static class DecisionAccounting
 {
-    internal static readonly AsyncLocal<Action<long?,long?,decimal?>?> Observer = new();
+    internal static readonly AsyncLocal<Action<long?,long?,decimal?,bool>?> Observer = new();
     public static bool IsMetered => Observer.Value != null;
-    public static void Report(long? input, long? output, decimal? usd = null) =>
-        Observer.Value?.Invoke(input, output, usd);
+    public static void Report(long? input, long? output, decimal? usd = null, bool estimated = false) =>
+        Observer.Value?.Invoke(input, output, usd, estimated);
 }
 
 internal class MeteredAdvisor(IDecisionModel inner, DecisionLedger ledger, DecisionPolicy policy,
@@ -35,7 +35,9 @@ internal class MeteredAdvisor(IDecisionModel inner, DecisionLedger ledger, Decis
         var previous = DecisionAccounting.Observer.Value;
         long? input = null, output = null;
         decimal? price = null;
-        DecisionAccounting.Observer.Value = (i, o, usd) => (input, output, price) = (i, o, usd);
+        bool estimate = false, finished = false;
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        DecisionAccounting.Observer.Value = (i, o, usd, estimated) => (input, output, price, estimate) = (i, o, usd, estimated);
         try
         {
             await notify(new("decision_started", point));
@@ -44,6 +46,7 @@ internal class MeteredAdvisor(IDecisionModel inner, DecisionLedger ledger, Decis
             var result = await run(deadline.Token).WaitAsync(deadline.Token);
             token.ThrowIfCancellationRequested();
             await notify(new("decision_completed", point));
+            finished = true;
             return result;
         }
         catch
@@ -55,6 +58,9 @@ internal class MeteredAdvisor(IDecisionModel inner, DecisionLedger ledger, Decis
         {
             DecisionAccounting.Observer.Value = previous;
             ledger.Finish(input, output, price, bound);
+            await notify(new("inference", Inference: InferenceTelemetry.Decision(inner,
+                token.IsCancellationRequested ? "cancelled" : finished ? "completed" : "failed",
+                started, input, output, price, estimate)));
         }
     }
 

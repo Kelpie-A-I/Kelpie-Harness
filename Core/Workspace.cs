@@ -396,6 +396,12 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
                     : await advisor.Suggest(Decision.Approval, call.Resource, ["ask", "approve"], token) == "approve";
             }
             token.ThrowIfCancellationRequested();
+            if (approved)
+            {
+                var activity = new Activity("approval_automatic", Call: requestedCall);
+                if (progress != null) await progress(activity);
+                else report?.Invoke(activity);
+            }
             if (!approved && (ask == null || !await ask(call, token)))
                 return new(call.Id, false, "Approval denied.");
         }

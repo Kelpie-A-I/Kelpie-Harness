@@ -394,6 +394,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 profile.Provider is IToolChoiceProvider { SupportsSyntheticToolCalls: true } &&
                     profile.Cache.Strategy != CacheStrategy.Ephemeral;
             if (budget != null) profile = profile with { Provider = budget.Track(profile.Provider) };
+            var modelIdentity = (profile.Identity ?? new(null, null)) with { Profile = name };
+            profile = profile with { Provider = new InferenceTelemetry.LanguageModel(profile.Provider, modelIdentity, EmitAsync) };
             LastModel = name;
             options = options with { Model = name };
             await EmitAsync(new("model", name));

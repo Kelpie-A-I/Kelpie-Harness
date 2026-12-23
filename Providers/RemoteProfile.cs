@@ -60,6 +60,7 @@ public sealed record RemoteProfile(string Provider, string Model, string? KeyVar
             profiles.Add(name, new(provider, definition.Automatic, efforts is { Length: > 0 }, efforts)
             {
                 Cache = cache,
+                Identity = new(definition.Provider, definition.Model),
                 SupportsImages = definition.SupportsImages,
                 ContextLimit = definition.ContextLimit
             });

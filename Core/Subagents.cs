@@ -238,10 +238,15 @@ public sealed partial class Session
                     retried = true;
                     child.FollowUp("No source was inspected. Use the authorized read or search tool now, then answer from its output.");
                 }
-                if (activity.Kind.StartsWith("decision_", StringComparison.Ordinal) || activity.Kind is "tool_routed" or "direct_tool_executed" or "tool_execution_start" or "tool_execution_end" or "usage" or "turn_start" or "context_retry")
+                if (activity.Kind.StartsWith("decision_", StringComparison.Ordinal) || activity.Kind is "tool_routed" or "direct_tool_executed" or "tool_execution_start" or "tool_execution_end" or "usage" or "turn_start" or "context_retry" or "inference" or "message_end" or "approval_automatic")
                     return new ValueTask(EmitAsync(new("subagent_" + activity.Kind,
                         activity.Call?.Name ?? activity.Detail, SubagentId: id,
-                        ModelKey: activity.ModelKey, Measured: activity.Measured)));
+                        ModelKey: activity.ModelKey, Measured: activity.Measured, Inference: activity.Inference)
+                    {
+                        TraceCall = activity.Call,
+                        TraceRole = activity.Message is User ? "user" : activity.Message is Assistant ? "assistant" : null,
+                        TraceSuccess = activity.Message is Result result ? result.Success : null
+                    }));
                 return ValueTask.CompletedTask;
             });
             if (requireSource)

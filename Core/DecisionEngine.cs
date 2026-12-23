@@ -267,6 +267,7 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
         quota?.Meter.Reserve(PolicyForCounters, batch.Length, null);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         stop.CancelAfter(TimeSpan.FromSeconds(10));
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var timer = System.Diagnostics.Stopwatch.StartNew();
         DecisionBatch? response = null;
         try
@@ -288,6 +289,10 @@ internal sealed class DecisionEngine(IBatchDecisionModel provider, DecisionPolic
         {
             ledger.Finish(response?.InputTokens, response?.OutputTokens, response?.CostUsd, bound);
             quota?.Meter.Finish(response?.InputTokens, response?.OutputTokens, response?.CostUsd, null);
+            await report(new("inference", Inference: InferenceTelemetry.Decision(provider,
+                token.IsCancellationRequested ? "cancelled" : response?.Answers == null ? "failed" : "completed",
+                started,
+                response?.InputTokens, response?.OutputTokens, response?.CostUsd, response?.CostIsEstimate == true)));
         }
     }
 

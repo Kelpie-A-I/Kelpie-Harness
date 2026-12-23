@@ -26,7 +26,10 @@ public sealed record DecisionCapabilities(
     public bool Supports(DecisionOperation operation) => (Operations & operation) == operation;
 }
 public sealed record ScriptDecisionRequest(string Provider, string State, IReadOnlyList<DecisionQuestion> Questions);
-public sealed record DecisionBatch(DecisionAnswer[] Answers, long? InputTokens = null, long? OutputTokens = null, decimal? CostUsd = null);
+public sealed record DecisionBatch(DecisionAnswer[] Answers, long? InputTokens = null, long? OutputTokens = null, decimal? CostUsd = null)
+{
+    public bool CostIsEstimate { get; init; }
+}
 public sealed record DecisionRouteHistory(int Attempts = 0, int DirectProposals = 0, double LatencyMs = 0);
 public sealed record DecisionUsage(int Requests, int Questions, long Tokens, int UnknownUsage, int Hits, decimal? CostUsd)
 {

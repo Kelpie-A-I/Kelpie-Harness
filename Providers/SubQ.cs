@@ -21,5 +21,5 @@ public static class SubQ
     public static ModelProfile Profile(HttpClient client, string key, bool automatic = false, string? model = null)
         => new(new Chat(client, ChatEndpoint, model ?? Savant, key, useCacheId: true, acceptForcedStop: true),
             automatic, true, ["low", "high", "max"])
-            { Cache = new(CacheStrategy.SessionKey) };
+            { Cache = new(CacheStrategy.SessionKey), Identity = new("subq", model ?? Savant) };
 }
