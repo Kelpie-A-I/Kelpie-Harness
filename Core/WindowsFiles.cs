@@ -169,6 +169,10 @@ internal static class WindowsFiles
         Visit(root, destination, 0);
     }
 
+    internal static Task<WorkspaceObservation> ObserveAsync(string root, CancellationToken token) =>
+        WorkspaceObservation.ReadAsync(root, path => Open(path == "." ? root : Path.Combine(root, path.Replace('/', '\\')), true),
+            path => new FileStream(Open(Path.Combine(root, path.Replace('/', '\\')), false), FileAccess.Read), token);
+
     private static async Task<string> List(string root, string name, string pattern, CancellationToken token)
     {
         var output = new StringBuilder();

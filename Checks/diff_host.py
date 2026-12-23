@@ -21,8 +21,13 @@ class Model(BaseHTTPRequestHandler):
         latest = max(i for i, row in enumerate(messages) if row["role"] == "user")
         prompt = messages[latest]["content"]
         tool = any(row["role"] == "tool" for row in messages[latest + 1:])
-        if tool or prompt not in ("Edit fixture.", "Create fixture."):
+        if tool or prompt not in ("Edit fixture.", "Create fixture.", "Shell fixture."):
             message = {"content": "fixture returned"}
+        elif prompt == "Shell fixture.":
+            name, command = ("powershell", "[IO.File]::WriteAllText('shell.md','disposable')") if os.name == "nt" and os.getenv("KELPIE_RUNNER") != "wsl" else (
+                "shell", "mv 'new file.md' shell.md"
+            )
+            message = {"content": "", "tool_calls": [{"function": {"name": name, "arguments": {"command": command}}}]}
         else:
             args = {"path": "draft.txt", "oldText": "staged", "newText": "agent edit"} if prompt.startswith("Edit") else {
                 "path": "new file.md", "content": "new file content\n"
@@ -113,7 +118,20 @@ def audit(smoke, workspace, require_native):
     created = smoke.call("GET", session + "/diff", 200)
     assert created["task"] != result["task"] and [file["path"] for file in created["files"]] == ["new file.md"]
     assert created["files"][0]["change"] == "added" and (workspace / "new file.md").read_text() == "new file content\n"
+    assert created["workspaceObservation"] == "complete"
+    smoke.call("POST", session, 200, {"kind": "send", "text": "Shell fixture.", "options": options})
+    observed = smoke.call("GET", session + "/diff", 200)
+    assert observed["workspaceObservation"] == "complete"
+    if os.name == "nt" and os.getenv("KELPIE_RUNNER") != "wsl":
+        assert observed["files"] == [] and not (workspace / "shell.md").exists()
+    else:
+        assert observed["unattributedChanges"]
+        assert {(item["path"], item["layer"], item["change"]) for item in observed["files"]} == {
+            ("new file.md", "observed", "deleted"), ("shell.md", "observed", "added")
+        }
+        assert (workspace / "shell.md").read_text() == "new file content\n"
     print("PASS authenticated native Task Diff: edit and create, unrelated user edits, task reset, sibling/fork scope and read-only denial")
+    print("PASS authenticated native Task Diff: persisted shell rename or disposable Windows shell")
 
 
 def main():

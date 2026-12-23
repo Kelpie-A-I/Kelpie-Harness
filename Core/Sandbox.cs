@@ -136,6 +136,23 @@ public sealed class Sandbox
         { return DiffImage.Unavailable; }
     }
 
+    internal async Task<WorkspaceObservation> ObserveDiffAsync(CancellationToken token)
+    {
+        if (Root == null) return WorkspaceObservation.Unavailable;
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+        limit.CancelAfter(TimeSpan.FromSeconds(4));
+        try
+        {
+            if (WindowsFiles.Enabled) return await WindowsFiles.ObserveAsync(Root, limit.Token);
+            return JsonSerializer.Deserialize<WorkspaceObservation>(await Run("diff_observe", ".", "", "", 1, 1, 4, limit.Token))
+                ?? WorkspaceObservation.Unavailable;
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        { return WorkspaceObservation.Unavailable; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or System.ComponentModel.Win32Exception)
+        { return WorkspaceObservation.Unavailable; }
+    }
+
     internal static string VerificationResult(int exitCode) =>
         JsonSerializer.Serialize(new { matches = exitCode == 0, exit_code = exitCode });
 
@@ -173,6 +190,7 @@ public sealed class Sandbox
             "find" => ["/usr/bin/find", path, "-name", text, "-print"],
             "grep" => ["/usr/bin/grep", "-rnE", "-e", text, path],
             "diff_read" => ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--diff-read", path],
+            "diff_observe" => ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--diff-observe"],
             "write" when tracked => ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--diff-write", path],
             "edit" when tracked => ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--diff-edit", path],
             "write" => ["/bin/bash", "-c", "set -e; mkdir -p -- \"$(dirname -- \"$1\")\"; cat > \"$1\"", "write", path],
@@ -240,16 +258,16 @@ public sealed class Sandbox
             try { if (!process.HasExited) process.Kill(true); }
             catch (InvalidOperationException) { }
         });
-        static async Task<string> Drain(StreamReader stream)
+        static async Task<string> Drain(StreamReader stream, int bound = 1048577)
         {
             var buffer = new char[4096];
             var output = new StringBuilder();
             int n;
             while ((n = await stream.ReadAsync(buffer)) > 0)
-                output.Append(buffer, 0, Math.Min(n, 1048577 - output.Length));
+                output.Append(buffer, 0, Math.Min(n, bound - output.Length));
             return output.ToString();
         }
-        var stdout = Drain(process.StandardOutput);
+        var stdout = Drain(process.StandardOutput, name == "diff_observe" ? WorkspaceObservation.MaxOutput + 1 : 1048577);
         var stderr = Drain(process.StandardError);
         try
         {
@@ -262,6 +280,12 @@ public sealed class Sandbox
             await process.WaitForExitAsync(deadline.Token);
             var output = await stdout.WaitAsync(deadline.Token);
             var diagnostics = await stderr.WaitAsync(deadline.Token);
+            if (name == "diff_observe")
+            {
+                if (process.ExitCode != 0 || output.Length > WorkspaceObservation.MaxOutput)
+                    throw new IOException("Workspace observation unavailable.");
+                return output;
+            }
             if (name == "bash") output += diagnostics;
             deadline.Token.ThrowIfCancellationRequested();
             bool truncated = output.Length > 1048576;

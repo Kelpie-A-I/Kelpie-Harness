@@ -358,6 +358,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         token = stop.Token;
 
         bool finished = false;
+        TaskDiffJournal? review = null;
         var pending = new List<Message>();
         async Task AddAsync(Message message)
         {
@@ -371,6 +372,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             token.ThrowIfCancellationRequested();
             if (input == null && history.LastOrDefault() is not Result)
                 throw new InvalidOperationException("Continuation requires completed tool results.");
+            review = await workspace.BeginDiffRunAsync(input != null && options.GoalAttempt <= 1, options.ReadOnly, token);
             var prompt = input ?? history.OfType<User>().Last().Text;
             await EmitAsync(new("agent_start"));
             if (next != null && Compaction.Estimate([next]) > options.ContextTokenBudget - options.ReserveTokens)
@@ -610,7 +612,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         {
             try
             {
-                await DrainAsync(finished, stop);
+                try { await DrainAsync(finished, stop); }
+                finally { if (review != null) await review.FinishAsync(workspace.Isolation); }
                 if (advisor != null) await EmitAsync(new("decision_usage", System.Text.Json.JsonSerializer.Serialize(ledger.Usage)));
                 if (budget != null) await EmitAsync(new("tokens_spent", budget.Spent.ToString()));
                 var status = token.IsCancellationRequested ? "cancelled" : finished ? "complete" : "interrupted";

@@ -21,7 +21,7 @@ internal static class ReviewFiles
     [DllImport("libc", EntryPoint = "flock", SetLastError = true)]
     private static extern int LockFile(int file, int flags);
 
-    internal static FileStream Open(string path, bool write, bool create, out bool created)
+    internal static FileStream Open(string path, bool write, bool create, out bool created, bool lockFile = true)
     {
         string relative = DiffImage.ReviewPath(path) ?? throw new IOException("Path is not available.");
         if (OperatingSystem.IsWindows()) return OpenManaged(relative, write, create, out created);
@@ -77,7 +77,7 @@ internal static class ReviewFiles
             var handle = Handle(file);
             try
             {
-                if (LockFile(file, (write ? 2 : 1) | 4) != 0) throw new IOException("Workspace file is busy.");
+                if (lockFile && LockFile(file, (write ? 2 : 1) | 4) != 0) throw new IOException("Workspace file is busy.");
                 var stream = new FileStream(handle, write ? FileAccess.ReadWrite : FileAccess.Read);
                 if (stream.CanSeek) return stream;
                 stream.Dispose();
@@ -90,6 +90,24 @@ internal static class ReviewFiles
 
     private static SafeFileHandle Handle(int descriptor) =>
         descriptor < 0 ? throw new IOException("Workspace path unavailable or unsafe.") : new(descriptor, ownsHandle: true);
+
+    internal static SafeFileHandle PinSnapshotDirectory(string path)
+    {
+        var handle = Handle(OpenAt(Mac ? -2 : -100, ".", DirectoryOnly | NoFollow, 0));
+        try
+        {
+            if (path == ".") return handle;
+            string relative = DiffImage.ReviewPath(path) ?? throw new IOException("Path is not available.");
+            foreach (var part in relative.Split('/'))
+            {
+                var next = Handle(OpenAt(handle.DangerousGetHandle().ToInt32(), part, DirectoryOnly | NoFollow, 0));
+                handle.Dispose();
+                handle = next;
+            }
+            return handle;
+        }
+        catch { handle.Dispose(); throw; }
+    }
 
     private static FileStream OpenManaged(string path, bool write, bool create, out bool created)
     {

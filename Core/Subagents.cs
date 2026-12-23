@@ -198,7 +198,7 @@ public sealed partial class Session
                 treeId = id;
                 await EmitAsync(new("subagent_worktree", id.ToString("N"), SubagentId: id));
             }
-            var child = new Session(models, workspace.ForSubagent(tree), advisor, skills, hooks: hooks, archive: archive,
+            var child = new Session(models, workspace.ForSubagent(tree, treeId), advisor, skills, hooks: hooks, archive: archive,
                 subagentProfiles: subagentProfiles)
                 { inheritedBudget = budget, team = team, identity = id.ToString(), coordinator = owner };
             CopyDecisionPoliciesTo(child);

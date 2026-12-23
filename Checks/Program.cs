@@ -135,6 +135,7 @@ await WindowChecks.Run(Check);
 await SubagentChecks.Run(Check);
 await SubagentProfileChecks.Run(Check);
 await DiffChecks.Portable(Check);
+await DiffObservationChecks.Portable(Check);
 await Workflows.Recovery(Check);
 await Profiles.Run(Check);
 await Subscriptions.Run(Check);

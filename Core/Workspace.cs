@@ -13,7 +13,18 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     public Sandbox Isolation { get; } = sandbox ?? new();
     private volatile TaskDiffJournal? taskChanges;
     private TaskDiffJournal? TaskChanges { get => taskChanges; set => taskChanges = value; }
+    private bool DelegateWorkspace { get; init; }
+    private bool IsolatedWorktree { get; init; }
     internal void BeginDiffTask() => TaskChanges = new();
+    internal async Task<TaskDiffJournal?> BeginDiffRunAsync(bool newTask, bool readOnly, CancellationToken token)
+    {
+        if (newTask && !DelegateWorkspace) BeginDiffTask();
+        var journal = TaskChanges;
+        if (readOnly || Isolation.Root == null || journal == null || DelegateWorkspace && !IsolatedWorktree)
+            return null;
+        await journal.StartAsync(Isolation, token);
+        return journal;
+    }
     public WorkspaceDiff TaskDiff() => TaskChanges?.Read() ?? new("task", null, false, false, []);
     public Task<WorkspaceDiff> GitDiffAsync(CancellationToken token = default) => GitWorkspaceDiff.ReadAsync(Isolation, token);
 
@@ -39,10 +50,9 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
         var version = DecisionCacheVersion == null ? "" : DecisionCacheVersion();
         return version is { Length: <= 1024 } ? new(ResourceScope, Volatile.Read(ref Epoch.Sequence), version) : null;
     }
-    internal Workspace ForSubagent(Sandbox? tree = null)
+    internal Workspace ForSubagent(Sandbox? tree = null, Guid? worktreeId = null)
     {
         bool separate = tree != null && tree.Root != Isolation.Root;
-        if (separate) TaskChanges?.Unknown();
         return new(tree == null ? resources : resources.Where(x => !x.Value.Mutates).ToDictionary(),
             mode, ask, recommend, clarify, tree ?? Isolation, scriptModels)
         {
@@ -50,10 +60,12 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             DecisionCacheVersion = DecisionCacheVersion,
             ResourceScope = separate ? Guid.NewGuid() : ResourceScope,
             Epoch = separate ? new() : Epoch,
-            TaskChanges = separate ? null : TaskChanges
+            DelegateWorkspace = true,
+            IsolatedWorktree = separate,
+            TaskChanges = separate ? worktreeId is Guid id ? TaskChanges?.ForWorktree(id) : null : TaskChanges
         };
     }
-    public void Reset() { Scripts.Clear(); Todos.Clear(); TaskChanges = null; }
+    public void Reset() { Scripts.Clear(); Todos.Clear(); if (!DelegateWorkspace) TaskChanges = null; }
 
     public Dictionary<string, string> Tools(bool readOnly)
     {
@@ -428,7 +440,6 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             started = replay.Start(ResourceScope, call, out bool mayExecute, goalAttempt, earlier);
             if (!mayExecute) return await VerifyEarlier(started);
         }
-        if (workspaceSource && grant.ShellCommand != null) TaskChanges?.Unknown();
         report?.Invoke(new("execute", call.Resource));
         try
         {

@@ -4,9 +4,15 @@ namespace Kelpie;
 
 public sealed record DiffLine(string Kind, string Text, int? OldLine, int? NewLine, bool HasNewline);
 public sealed record DiffHunk(int OldStart, int OldCount, int NewStart, int NewCount, IReadOnlyList<DiffLine> Lines);
-public sealed record DiffFile(string Path, string Layer, string Change, string Content, IReadOnlyList<DiffHunk> Hunks);
+public sealed record DiffFile(string Path, string Layer, string Change, string Content, IReadOnlyList<DiffHunk> Hunks)
+{
+    public Guid? Worktree { get; init; }
+}
 public sealed record WorkspaceDiff(string Scope, Guid? Task, bool Truncated, bool UnattributedChanges,
-    IReadOnlyList<DiffFile> Files);
+    IReadOnlyList<DiffFile> Files)
+{
+    public string WorkspaceObservation { get; init; } = "not-applicable";
+}
 
 internal static partial class DiffText
 {
@@ -80,15 +86,54 @@ internal static partial class DiffText
     }
 }
 
-internal sealed class TaskDiffJournal
+internal sealed class TaskDiffJournal(Guid? worktree = null)
 {
     internal const int MaxFiles = 32;
+    private const int MaxWorktrees = 4;
+    private static readonly StringComparer Paths = OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     private sealed record Change(DiffImage Before, DiffImage After, bool Interleaved = false);
     private readonly object sync = new();
-    private readonly Dictionary<string, Change> files = new(OperatingSystem.IsWindows()
-        ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-    private bool truncated, unknown;
+    private readonly Dictionary<string, Change> files = new(Paths);
+    private readonly Dictionary<Guid, TaskDiffJournal> trees = [];
+    private WorkspaceObservation? baseline, observed;
+    private bool truncated, unknown, observing;
     internal Guid Id { get; } = Guid.NewGuid();
+
+    internal TaskDiffJournal? ForWorktree(Guid id)
+    {
+        lock (sync)
+        {
+            if (trees.TryGetValue(id, out var existing)) return existing;
+            if (trees.Count == MaxWorktrees) { truncated = unknown = true; return null; }
+            var journal = new TaskDiffJournal(id);
+            trees.Add(id, journal);
+            return journal;
+        }
+    }
+
+    internal async Task StartAsync(Sandbox sandbox, CancellationToken token)
+    {
+        if (!Start()) return;
+        try { SetBaseline(await sandbox.ObserveDiffAsync(token)); }
+        catch (OperationCanceledException) { Finish(WorkspaceObservation.Unavailable); throw; }
+    }
+
+    internal bool Start()
+    {
+        lock (sync)
+        {
+            observing = true;
+            observed = null;
+            return baseline == null;
+        }
+    }
+
+    internal void SetBaseline(WorkspaceObservation image) { lock (sync) baseline ??= image; }
+
+    internal async Task FinishAsync(Sandbox sandbox) => Finish(await sandbox.ObserveDiffAsync(CancellationToken.None));
+
+    internal void Finish(WorkspaceObservation image) { lock (sync) { observed = image; observing = false; } }
 
     internal void Unknown()
     {
@@ -115,15 +160,85 @@ internal sealed class TaskDiffJournal
 
     internal WorkspaceDiff Read()
     {
-        KeyValuePair<string, Change>[] captured;
-        bool limited, unattributed;
-        lock (sync) { captured = files.ToArray(); limited = truncated; unattributed = unknown; }
-        var rendered = captured.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair =>
+        Dictionary<string, Change> captured;
+        TaskDiffJournal[] children;
+        WorkspaceObservation? start, end;
+        bool limited, unattributed, pending;
+        lock (sync)
         {
-            var (before, after, interleaved) = pair.Value;
-            return interleaved ? DiffText.Metadata(pair.Key, "task", "modified", "interleaved") :
-                DiffText.Render(pair.Key, "task", before.Kind == "missing" ? "added" : "modified", before, after);
-        }).OfType<DiffFile>().ToArray();
-        return new("task", Id, limited, unattributed, rendered);
+            captured = new(files, Paths);
+            children = trees.Values.ToArray();
+            (start, end) = (baseline, observed);
+            (limited, unattributed, pending) = (truncated, unknown, observing);
+        }
+        var deltas = new List<(string Path, string Layer, string Kind, DiffImage Before, DiffImage After, string? Details)>();
+        string observation = pending ? "pending" : end != null && start == null ? "partial" : "not-applicable";
+        if (start != null && end != null)
+        {
+            bool incomplete = !start.Complete || !end.Complete || start.Limited || end.Limited;
+            if (!pending) observation = incomplete ? "partial" : "complete";
+            limited |= start.Limited || end.Limited;
+            var previous = Index(start);
+            var current = Index(end);
+            foreach (var path in previous.Keys.Union(current.Keys, Paths))
+            {
+                var left = previous.GetValueOrDefault(path);
+                var right = current.GetValueOrDefault(path);
+                if (left == null && !start.Complete || right == null && !end.Complete) continue;
+                var before = left?.Image ?? DiffImage.Missing;
+                var after = right?.Image ?? DiffImage.Missing;
+                var receipt = captured.GetValueOrDefault(path);
+                bool unchanged = left != null && right != null && left.SameContent(right);
+                if (!unchanged && receipt is { Interleaved: false } && SameImage(receipt.Before, left) &&
+                    SameImage(receipt.After, right) && (left == null || right == null || left.Mode == right.Mode))
+                    continue;
+                if (unchanged && (receipt is not { Interleaved: false } || receipt.Before == receipt.After)) continue;
+                if (receipt != null)
+                {
+                    if (before.Kind == "unavailable" || after.Kind == "unavailable") continue;
+                    captured.Remove(path);
+                }
+                unattributed = true;
+                var change = left == null ? "added" : right == null ? "deleted" : "modified";
+                deltas.Add((path, "observed", change, before, after, unchanged ? "interleaved" : null));
+            }
+        }
+        foreach (var (path, change) in captured)
+        {
+            var (before, after, interleaved) = change;
+            if (!interleaved && before.Kind is ("text" or "missing") && before == after) continue;
+            deltas.Add((path, "task", before.Kind == "missing" ? "added" : "modified", before, after,
+                interleaved ? "interleaved" : null));
+        }
+        var ordered = deltas.OrderBy(file => file.Layer == "task" ? 0 : 1).ThenBy(file => file.Path, StringComparer.Ordinal)
+            .Take(MaxFiles).Select(file =>
+                ((file.Details == null ? DiffText.Render(file.Path, file.Layer, file.Kind, file.Before, file.After) : null)
+                    ?? DiffText.Metadata(file.Path, file.Layer, file.Kind, file.Details ?? "metadata")))
+            .Select(file => file with { Worktree = worktree }).ToList();
+        limited |= deltas.Count > MaxFiles;
+        foreach (var child in children)
+        {
+            var result = child.Read();
+            ordered.AddRange(result.Files);
+            unattributed |= result.UnattributedChanges;
+            limited |= result.Truncated;
+            if (observation != "pending" && result.WorkspaceObservation is "partial" or "pending")
+                observation = result.WorkspaceObservation;
+        }
+        return new("task", Id, limited || ordered.Count > MaxFiles, unattributed, ordered.Take(MaxFiles).ToArray())
+        { WorkspaceObservation = observation };
+
+        static Dictionary<string, ObservedFile> Index(WorkspaceObservation image)
+        {
+            var index = new Dictionary<string, ObservedFile>(Paths);
+            foreach (var file in image.Files) index.TryAdd(file.Path, file);
+            return index;
+        }
+
+        static bool SameImage(DiffImage receipt, ObservedFile? file) =>
+            file == null ? receipt.Kind == "missing" :
+            receipt.Kind == "text" && (receipt == file.Image ||
+                file.Digest != null && Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                    System.Text.Encoding.UTF8.GetBytes(receipt.Text!))) == file.Digest);
     }
 }

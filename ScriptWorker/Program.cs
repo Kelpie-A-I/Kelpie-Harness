@@ -21,6 +21,14 @@ if (args is ["--edit", var path])
     Console.WriteLine(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(updated)));
     return;
 }
+if (args is ["--diff-observe"])
+{
+    var observed = await WorkspaceObservation.ReadAsync(Directory.GetCurrentDirectory(),
+        ReviewFiles.PinSnapshotDirectory,
+        path => ReviewFiles.Open(path, write: false, create: false, out _, lockFile: false), CancellationToken.None);
+    Console.WriteLine(JsonSerializer.Serialize(observed));
+    return;
+}
 if (args is ["--diff-read", var reviewPath])
 {
     using var file = ReviewFiles.Open(reviewPath, write: false, create: false, out _);

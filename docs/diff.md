@@ -24,11 +24,34 @@ Redaction is not a replacement for keeping secrets out of source files.
 Task attribution comes from successful native `write` and `edit` receipts,
 including calls routed through Code Mode. The prior image is the file
 observed when the broker opens it, not HEAD. Prior edits by the user therefore
-remain context. If two receipts do not join exactly, the file is reported as
-`interleaved` without a combined patch. Shell operations and uncaptured
-effects may set `unattributedChanges`; unmerged isolated worktree changes
-are not attributed to the parent task. There is no native task delete
-operation; deletions seen by Git are shown in Git Diff.
+remain context. If two receipts do not join exactly, the journal does not
+claim a combined agent-authored patch.
+
+For writable tasks with a workspace, the Harness also takes read-only
+observations before execution and after the turn and its delegates end. This
+works without Git and covers persistent changes made through shell commands,
+Code Mode, local effects of MCP calls, and same-workspace delegates. The
+`observed` layer shows the net creation, modification or deletion, including
+rename as deletion plus creation. Where an exact receipt already describes the
+net change, there is only a `task` entry. Otherwise the observed patch is
+not proof of authorship: a concurrent user or process could also have made
+changes. Entries from isolated writable delegates carry a `worktree` UUID and
+are not changes applied to the parent checkout. A disposable shell copy that
+was never written back is not a workspace change.
+
+`workspaceObservation` is `pending` during execution, `complete` when the
+bounded scan finished, `partial` when the scanner could not inspect all
+eligible files, or `not-applicable` when no writable workspace was scanned.
+Receipts remain available while scanning and if a snapshot fails. An
+incomplete inventory does not turn missing observations into deletions.
+Effects outside the configured roots, remote-only effects, transient changes
+reverted before the final snapshot, protected paths and empty directories
+are outside this file review. The scanner never reads a symlink's target.
+
+Each observation is limited to 4 seconds, 4,096 directory entries, 1 MiB of
+retained text, and 32 MiB of file hashing. Large files and exhausted hashing
+budgets fall back to size and timestamp, so these scans are marked partial.
+At most four isolated worktrees and 32 total entries are retained for review.
 
 Git metadata uses standard status and object commands with optional locks,
 hooks, filesystem monitors, and external filters disabled. Worktree text

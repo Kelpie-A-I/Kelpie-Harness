@@ -183,7 +183,6 @@ public sealed partial class Conversation
                 options = interrupted with { Model = options.Model ?? interrupted.Model };
             if (Mode is ActionMode.Ask or ActionMode.Plan)
                 options = options with { Mode = Mode, ReadOnly = true };
-            if (prompt != null && options.GoalAttempt <= 1) Permissions.BeginDiffTask();
             interrupted = options;
             current = stop;
         }
