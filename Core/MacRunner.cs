@@ -43,6 +43,14 @@ internal static class MacRunner
                 (literal "/private/etc/localtime"))
             (allow file-read* file-write-data (literal "/dev/null"))
             """;
+        if (root != null &&
+            command is ["/dotnet/dotnet", "/worker/ScriptWorker.dll", var operation, var path] &&
+            (operation == "--diff-read" || write && operation is ("--diff-write" or "--diff-edit")))
+        {
+            string reviewPath = DiffImage.ReviewPath(path) ?? throw new IOException("Invalid diff path.");
+            Parameter("DIFF_FILE", Path.Combine(root, reviewPath));
+            policy += "\n(allow file-lock (literal (param \"DIFF_FILE\")))";
+        }
         if (command[0] == "/dotnet/dotnet")
         {
             Parameter("DOTNET", dotnet);

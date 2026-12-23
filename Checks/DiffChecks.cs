@@ -70,7 +70,49 @@ internal static class DiffChecks
             new Workspace(new Dictionary<string, ReadGrant>()).TaskDiff().Task == null,
             "Task review scopes to the current workspace task, not sibling sessions");
 
+        CheckMacLockPolicy(check);
         await WorkerReceipts(check);
+    }
+
+    private static void CheckMacLockPolicy(Action<bool, string> check)
+    {
+        var directory = Directory.CreateTempSubdirectory("kelpie-review-policy-");
+        string root = directory.FullName;
+        try
+        {
+            const string grant = """(allow file-lock (literal (param "DIFF_FILE")))""";
+            foreach (var (operation, write) in new[] { ("--diff-read", false), ("--diff-edit", true), ("--diff-write", true) })
+            {
+                var profile = Configure(write, ["/dotnet/dotnet", "/worker/ScriptWorker.dll", operation, "./nested/target.txt"]);
+                check(profile.Contains("DIFF_FILE=" + Path.Combine(root, "nested/target.txt")) &&
+                    profile.Count(arg => arg.Contains(grant, StringComparison.Ordinal)) == 1 &&
+                    (write || !profile.Any(arg => arg.Contains("allow file-write* (subpath", StringComparison.Ordinal))),
+                    $"macOS {operation} locks only the exact review target without widening its file access");
+            }
+
+            var untrusted = Configure(true, ["/bin/bash", "--diff-write", "./nested/target.txt"]);
+            var general = Configure(true, ["/dotnet/dotnet", "/worker/ScriptWorker.dll"]);
+            var readOnly = Configure(false, ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--diff-edit", "target.txt"]);
+            check(!untrusted.Concat(general).Concat(readOnly).Any(arg => arg.Contains("file-lock", StringComparison.Ordinal)),
+                "macOS grants no file-lock permission to shells, Code Mode, or read-only mutations");
+            try
+            {
+                _ = Configure(false, ["/dotnet/dotnet", "/worker/ScriptWorker.dll", "--diff-read", "../private"]);
+                check(false, "macOS must reject lock targets outside the review workspace");
+            }
+            catch (IOException)
+            {
+                check(true, "macOS rejects lock targets outside the review workspace");
+            }
+        }
+        finally { directory.Delete(true); }
+
+        string[] Configure(bool write, string[] command)
+        {
+            var start = new ProcessStartInfo();
+            MacRunner.Configure(start, root, write, command);
+            return start.ArgumentList.ToArray();
+        }
     }
 
     internal static async Task Native(Action<bool, string> check, string root, CancellationToken token)
@@ -83,17 +125,30 @@ internal static class DiffChecks
         workspace.BeginDiffTask();
         var editCall = new ReadCall("edit", "edit", """{"path":"existing.md","oldText":"old","newText":"agent edit"}""");
         var edit = await workspace.ExecuteAsync(editCall, token);
+        check(edit.Success && File.ReadAllText(file) == "existing user line\nagent edit\n",
+            "Native broker edits the authorized file with a receipt");
         var write = await workspace.ExecuteAsync(new("write", "write", """{"path":"new.md","content":"fixture"}"""), token);
+        check(write.Success && File.ReadAllText(Path.Combine(disk, "new.md")) == "fixture",
+            "Native broker creates the authorized file with a receipt");
         var captured = workspace.TaskDiff().Files.ToDictionary(file => file.Path);
-        check(edit.Success && write.Success && captured.Count == 2 &&
+        check(captured.Count == 2 &&
             captured["existing.md"].Hunks.Single().Lines.Select(line => (line.Kind, line.Text))
                 .SequenceEqual([("context", "existing user line"), ("remove", "old"), ("add", "agent edit")]) &&
             captured["new.md"] is { Change: "added" } && !edit.Text.Contains("existing user line") &&
             File.ReadAllText(file) == "existing user line\nagent edit\n",
             "Native broker captures actual edit and write receipts without returning old content to the tool");
-        check(!(await workspace.ExecuteAsync(editCall, token, readOnly: true)).Success &&
-            (await workspace.Isolation.ReadDiffImageAsync("new.md", token)).Text == "fixture",
-            "Native diff reads without granting mutations to read-only callers");
+        check((await workspace.Isolation.ReadDiffImageAsync("new.md", token)).Text == "fixture",
+            "Native diff reads the authorized file through the broker");
+        var denied = await workspace.ExecuteAsync(new("denied", "edit",
+            """{"path":"existing.md","oldText":"agent edit","newText":"not authorized"}"""), token, readOnly: true);
+        check(!denied.Success && File.ReadAllText(file) == "existing user line\nagent edit\n",
+            "Native diff does not grant file mutations to read-only callers");
+        if (!OperatingSystem.IsWindows())
+        {
+            File.CreateSymbolicLink(Path.Combine(disk, "alias.md"), file);
+            check((await workspace.Isolation.ReadDiffImageAsync("alias.md", token)).Kind == "unavailable",
+                "Native diff does not follow a workspace symlink even with file-lock authorization");
+        }
     }
 
     private static async Task WorkerReceipts(Action<bool, string> check)
