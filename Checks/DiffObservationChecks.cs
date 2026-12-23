@@ -68,8 +68,51 @@ internal static class DiffObservationChecks
                 "Workspace observation bounds the rendered review even when many files change");
         }
         finally { folder.Delete(true); }
+        PortableGitCleanup(check);
 
         static DiffImage Image(string text) => DiffImage.FromBytes(Encoding.UTF8.GetBytes(text));
+    }
+
+    private static void PortableGitCleanup(Action<bool, string> check)
+    {
+        var fixture = Directory.CreateTempSubdirectory("kelpie-git-cleanup-");
+        try
+        {
+            string objects = Directory.CreateDirectory(Path.Combine(fixture.FullName, ".git", "objects", "1f")).FullName;
+            string loose = Path.Combine(objects, "cea17320c45c810088ede04aa51db5af063cb5");
+            File.WriteAllText(loose, "fixture");
+            File.SetAttributes(loose, File.GetAttributes(loose) | FileAttributes.ReadOnly);
+            bool wasReadOnly = File.GetAttributes(loose).HasFlag(FileAttributes.ReadOnly);
+            ClearGitObjectReadOnly(fixture.FullName);
+            check(wasReadOnly && !File.GetAttributes(loose).HasFlag(FileAttributes.ReadOnly),
+                "Git fixture cleanup clears read-only loose objects before recursive deletion");
+        }
+        finally
+        {
+            ClearGitObjectReadOnly(fixture.FullName);
+            fixture.Delete(true);
+        }
+    }
+
+    private static void ClearGitObjectReadOnly(string repository)
+    {
+        var objects = new DirectoryInfo(Path.Combine(repository, ".git", "objects"));
+        if (!objects.Exists) return;
+        if (objects.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            throw new IOException("Expected a local synthetic Git object directory.");
+        var options = new EnumerationOptions
+        {
+            RecurseSubdirectories = true, IgnoreInaccessible = false, AttributesToSkip = FileAttributes.ReparsePoint
+        };
+        foreach (var file in objects.EnumerateFiles("*", options))
+        {
+            var attributes = file.Attributes;
+            if (attributes.HasFlag(FileAttributes.ReadOnly))
+            {
+                var writable = attributes & ~FileAttributes.ReadOnly;
+                file.Attributes = writable == 0 ? FileAttributes.Normal : writable;
+            }
+        }
     }
 
     internal static async Task Native(Action<bool, string> check, string root, CancellationToken token)
@@ -127,22 +170,33 @@ internal static class DiffObservationChecks
 
     private static async Task NativeWorktree(Action<bool, string> check, string root, CancellationToken token)
     {
-        string repository = Directory.CreateDirectory(Path.Combine(root, "observation-repository")).FullName;
-        string storage = Directory.CreateDirectory(Path.Combine(root, "observation-worktrees")).FullName;
-        File.WriteAllText(Path.Combine(repository, "seed.md"), "fixture\n");
-        await Git("init", "-q");
-        await Git("add", "--", "seed.md");
-        await Git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Seed");
-        var workspace = new Workspace(new Dictionary<string, ReadGrant>(), ApprovalMode.FullAccess,
-            sandbox: new Sandbox(root: repository) { Trees = new WorkerTrees(repository, storage) });
-        var session = new Session(new FixtureModel(), workspace);
-        await foreach (var _ in session.RunAsync("Delegate worktree fixture.",
-            new(CodeMode: CodeExposure.Off, MaxSubagents: 1, AllowSubagentWrites: true), token)) { }
-        var review = workspace.TaskDiff();
-        check(review is { WorkspaceObservation: "complete", Files: [{ Path: "worker.md", Worktree: not null, Layer: "task" }] } &&
-            !File.Exists(Path.Combine(repository, "worker.md")) &&
-            File.Exists(Path.Combine(storage, review.Files[0].Worktree!.Value.ToString("N"), "worker.md")),
-            "Actual worker worktree changes are visible and clearly separate from the unchanged parent checkout");
+        var fixture = Directory.CreateDirectory(Path.Combine(root, "observation-worktree-fixture"));
+        string repository = Path.Combine(fixture.FullName, "repository");
+        try
+        {
+            Directory.CreateDirectory(repository);
+            string storage = Directory.CreateDirectory(Path.Combine(fixture.FullName, "worktrees")).FullName;
+            File.WriteAllText(Path.Combine(repository, "seed.md"), "fixture\n");
+            await Git("init", "-q");
+            await Git("add", "--", "seed.md");
+            await Git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Seed");
+            var workspace = new Workspace(new Dictionary<string, ReadGrant>(), ApprovalMode.FullAccess,
+                sandbox: new Sandbox(root: repository) { Trees = new WorkerTrees(repository, storage) });
+            var session = new Session(new FixtureModel(), workspace);
+            await foreach (var _ in session.RunAsync("Delegate worktree fixture.",
+                new(CodeMode: CodeExposure.Off, MaxSubagents: 1, AllowSubagentWrites: true), token)) { }
+            var review = workspace.TaskDiff();
+            check(review is { WorkspaceObservation: "complete", Files: [{ Path: "worker.md", Worktree: not null, Layer: "task" }] } &&
+                !File.Exists(Path.Combine(repository, "worker.md")) &&
+                File.Exists(Path.Combine(storage, review.Files[0].Worktree!.Value.ToString("N"), "worker.md")),
+                "Actual worker worktree changes are visible and clearly separate from the unchanged parent checkout");
+        }
+        finally
+        {
+            ClearGitObjectReadOnly(repository);
+            fixture.Delete(true);
+        }
+        check(!Directory.Exists(fixture.FullName), "Native worktree fixture and its Git objects are removed after review");
 
         async Task Git(params string[] args)
         {
