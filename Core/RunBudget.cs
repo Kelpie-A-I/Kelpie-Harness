@@ -31,7 +31,12 @@ internal sealed class RunBudget(long limit)
     public ILanguageModel Track(ILanguageModel provider) => new Meter(this, provider);
 
     internal static ILanguageModel Identity(ILanguageModel provider) =>
-        provider is Meter meter ? meter.Inner : provider;
+        provider switch
+        {
+            Meter meter => Identity(meter.Inner),
+            InferenceTelemetry.LanguageModel observed => Identity(observed.Inner),
+            _ => provider
+        };
 
     private sealed class Meter(RunBudget budget, ILanguageModel provider) : ILanguageModel
     {

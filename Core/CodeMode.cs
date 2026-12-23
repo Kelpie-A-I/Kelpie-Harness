@@ -77,13 +77,13 @@ internal sealed class CodeMode
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
         CancellationToken token, DecisionEngine? engine = null,
         Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision = null,
-        Func<string?>? cacheVersion = null, Action<ScriptAttemptReport>? observe = null)
+        Func<string?>? cacheVersion = null, Action<ScriptAttemptReport>? observe = null, Func<Activity, Task>? report = null)
     {
         await gate.WaitAsync(token);
         var trace = observe == null ? null : new ScriptAttemptTrace();
         try
         {
-            var result = await Execute(call, catalog, models, invoke, token, engine, authorizeDecision, cacheVersion, trace);
+            var result = await Execute(call, catalog, models, invoke, token, engine, authorizeDecision, cacheVersion, trace, report);
             if (!result.Success) trace?.Fail("host_rejected");
             return result;
         }
@@ -112,7 +112,7 @@ internal sealed class CodeMode
     private async Task<Result> Execute(ReadCall call, IReadOnlyDictionary<string, ScriptToolInfo> catalog,
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
         CancellationToken token, DecisionEngine? engine,
-        Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision, Func<string?>? cacheVersion, ScriptAttemptTrace? trace)
+        Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision, Func<string?>? cacheVersion, ScriptAttemptTrace? trace, Func<Activity, Task>? report)
     {
         bool windows = OperatingSystem.IsWindows() && !WslRunner.Enabled;
         if (!ExecutionRunner.CanIsolateCodeMode())
@@ -211,7 +211,7 @@ internal sealed class CodeMode
                         {
                             ct.ThrowIfCancellationRequested();
                             var answers = await engine.Query(state, questions, ct, quota, true,
-                                cacheVersion == null ? "" : cacheVersion());
+                                cacheVersion == null ? "" : cacheVersion(), purpose: "CodeMode");
                             value = new { answers, usage = quota.Meter.Usage };
                             ok = true;
                         }
@@ -228,7 +228,12 @@ internal sealed class CodeMode
                     if (model?.Run != null)
                     {
                         await modelSlots.WaitAsync(ct);
-                        try { value = await model.Run(args.GetProperty("context"), ct); ok = true; }
+                        try
+                        {
+                            value = await ExecutionTrace.MeasureAsync(name == "classify" ? "script_classifier" : "script_image",
+                                current => model.Run(args.GetProperty("context"), current), report, ct, new(model.Provider, model.Id));
+                            ok = true;
+                        }
                         finally { modelSlots.Release(); }
                     }
                 }

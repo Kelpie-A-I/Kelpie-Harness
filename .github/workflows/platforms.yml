@@ -26,6 +26,9 @@ jobs:
           dotnet-version: '10.0.x'
       - run: dotnet build -c Release -warnaserror
       - run: dotnet run --no-build -c Release --project Checks -- --portable
+      - name: Verify authenticated task trace contract
+        if: runner.os == 'Linux'
+        run: python3 -B Checks/task_observability_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
       - name: Exercise Linux isolation
         if: runner.os == 'Linux'
         run: |

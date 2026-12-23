@@ -36,6 +36,8 @@ internal static class SessionApi
             checkpointVersion = 2, modes = Enum.GetNames<ActionMode>(), scopes = Enum.GetNames<SandboxScope>()
         }));
 
+        api.MapTaskObservability();
+
         var prices = app.Services.GetRequiredService<Configuration>().Prices;
         foreach (var price in prices.Values) price.Estimate(new Usage(0, 0));
         api.MapGet("/usage", (string project, Guid? session, Shared state) =>

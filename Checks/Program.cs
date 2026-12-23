@@ -60,6 +60,9 @@ static void Check(bool condition, string description)
     Console.WriteLine($"PASS {description}");
 }
 
+if (args is ["--codex-quota-fixture", var quotaMode]) { await ExecutionTraceChecks.CodexQuotaFixture(quotaMode); return; }
+if (args is ["--task-observability"]) { await TaskObservationChecks.Run(Check); return; }
+if (args is ["--trace-native"]) { await ExecutionTraceChecks.Native(Check); return; }
 if (args is ["--wsl-policy"]) { await WslPolicy.Run(Check); return; }
 if (args is ["--soak"]) { await Endurance.Soak(Check); return; }
 if (args is ["--endurance"]) { await Endurance.Run(Check, 1000); return; }
@@ -128,6 +131,7 @@ catch (OperationCanceledException)
 await DecisionContracts.Run(Check);
 await RoutingProtocols.Run(Check);
 await GoalAssessmentChecks.Run(Check);
+await TaskObservationChecks.Run(Check);
 await ToolScreeningChecks.Run(Check);
 await DecisionChecks.Run(Check, false);
 await Integration.Run(Check);
@@ -173,6 +177,7 @@ using var retryClient = new HttpClient(transient) { BaseAddress = new Uri("https
 var recovered = await new Ollama(retryClient, "fixture").StreamAsync([new User("test")], default).ToArrayAsync();
 Check(transient.Attempts == 3 && recovered.OfType<Delta>().Single().Text == "ok", "Rate limits retry the same payload before streaming");
 if (args is ["--portable"]) return;
+await ExecutionTraceChecks.Native(Check);
 await DecisionChecks.Run(Check, true);
 await McpCodeModeChecks.RunNative(Check, default);
 await Modes.Run(Check);

@@ -18,7 +18,7 @@ if (args is ["--import-checkpoints", var source])
 
 var builder = WebApplication.CreateBuilder(args);
 var console = Environment.GetEnvironmentVariable("KELPIE_DEV_CONSOLE") == "1";
-if ((!console || new[] { "CMD_API_KEY", "OPENCODE_API_KEY", "KELPIE_PROFILES", "KELPIE_DECISION_PROFILES", "KELPIE_CHECKPOINTS", "KELPIE_SUBAGENT_PROFILES", "KELPIE_ARCHIVE", "KELPIE_WORKSPACE", "KELPIE_ALLOW_HOST", "KELPIE_BINDINGS", "KELPIE_FILES", "TYPESAFE_API_KEY", "SUBQ_API_KEY", "KELPIE_API_KEY" }.Any(name => Environment.GetEnvironmentVariable(name) != null)) &&
+if ((!console || new[] { "CMD_API_KEY", "OPENCODE_API_KEY", "KELPIE_PROFILES", "KELPIE_DECISION_PROFILES", "KELPIE_CHECKPOINTS", "KELPIE_SUBAGENT_PROFILES", "KELPIE_ARCHIVE", "KELPIE_WORKSPACE", "KELPIE_ALLOW_HOST", "KELPIE_BINDINGS", "KELPIE_FILES", "TYPESAFE_API_KEY", "SUBQ_API_KEY", "KELPIE_API_KEY", "KELPIE_CODEX_QUOTA_ACCOUNT", "KELPIE_CODEX_QUOTA_BINARY" }.Any(name => Environment.GetEnvironmentVariable(name) != null)) &&
     Environment.GetEnvironmentVariable("KELPIE_SESSION_TOKEN") is not { Length: >= 32 })
     throw new InvalidOperationException("Configure a session token of at least 32 characters for the session API.");
 if (console) builder.WebHost.UseStaticWebAssets();
@@ -26,6 +26,14 @@ builder.WebHost.UseUrls("http://127.0.0.1:5248");
 if (console) builder.Services.AddRazorComponents().AddInteractiveServerComponents();
 if (Environment.GetEnvironmentVariable("KELPIE_CHECKPOINTS") is string checkpoints)
     builder.Services.AddSingleton(CheckpointStore.ForHost(checkpoints, Environment.GetEnvironmentVariable("KELPIE_WORKSPACE")));
+var codexQuotaAccount = Environment.GetEnvironmentVariable("KELPIE_CODEX_QUOTA_ACCOUNT");
+var codexQuotaBinary = Environment.GetEnvironmentVariable("KELPIE_CODEX_QUOTA_BINARY");
+if (codexQuotaAccount != null || codexQuotaBinary != null)
+{
+    if (codexQuotaAccount == null || codexQuotaBinary == null)
+        throw new InvalidOperationException("Set both KELPIE_CODEX_QUOTA_ACCOUNT and KELPIE_CODEX_QUOTA_BINARY to enable Codex quota reads.");
+    builder.Services.AddSingleton<ISubscriptionQuotaSource>(new CodexAppServerQuotaSource(codexQuotaAccount, codexQuotaBinary));
+}
 builder.Services.AddSingleton<Shared>();
 builder.Services.AddSingleton<Master>();
 builder.Services.AddSingleton(_ => new SubagentProfileStore(

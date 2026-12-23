@@ -146,7 +146,10 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         Task? admitAfter = null, TaskCompletionSource? admitted = null)
     {
         token.ThrowIfCancellationRequested();
-        await EmitAsync(new("tool_execution_start", Call: call));
+        var id = Guid.NewGuid();
+        var trace = new ExecutionTrace(id, ExecutionTrace.Current, System.Diagnostics.Stopwatch.GetTimestamp());
+        using var scope = ExecutionTrace.Enter(id);
+        await EmitAsync(new("tool_execution_start", Call: call) { Trace = trace });
         var mutates = workspace.MayMutate(call);
         bool affectsDecisions = mutates || call.Name is "todo" or "subagent" or "subagent_start";
         if (affectsDecisions)
@@ -186,7 +189,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 result = await DelegateAsync(call, options, token, admitAfter, admitted);
             else if (call.Name == "skill" && options.Skills == null &&
                 skills.TryGetValue(call.Resource, out var skill))
-                result = new(call.Id, true, await skill.Load(token));
+                result = new(call.Id, true, await ExecutionTrace.LoadSkillAsync(call.Resource, skill, "tool", EmitAsync, token));
             else if (call.Name == "recall")
                 result = OutputDigest.Recall(call, history) with { OutputOrigin = "history" };
             else
@@ -206,6 +209,12 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         {
             result = new(call.Id, false, "Tool failed: " + ex.GetType().Name);
         }
+        catch (Exception ex) when (ex is OperationCanceledException || token.IsCancellationRequested)
+        {
+            await EmitAsync(new("tool_execution_end", Call: call)
+            { Trace = trace with { Ended = System.Diagnostics.Stopwatch.GetTimestamp(), Status = "cancelled" } });
+            throw;
+        }
         finally
         {
             admitted?.TrySetResult();
@@ -217,7 +226,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             }
         }
         result = result with { Id = call.Id, Tool = call.Name };
-        await EmitAsync(new("tool_execution_end", Message: result, Call: call));
+        await EmitAsync(new("tool_execution_end", Message: result, Call: call)
+        { Trace = trace with { Ended = System.Diagnostics.Stopwatch.GetTimestamp() } });
         return result;
     }
 
@@ -398,6 +408,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 profile.Provider is IToolChoiceProvider { SupportsSyntheticToolCalls: true } &&
                     profile.Cache.Strategy != CacheStrategy.Ephemeral;
             if (budget != null) profile = profile with { Provider = budget.Track(profile.Provider) };
+            var modelIdentity = (profile.Identity ?? new(null, null)) with { Profile = name };
+            profile = profile with { Provider = new InferenceTelemetry.LanguageModel(profile.Provider, modelIdentity, EmitAsync) };
             LastModel = name;
             options = options with { Model = name };
             await EmitAsync(new("model", name));
@@ -411,7 +423,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             if (next != null && Compaction.Estimate([next]) > requestLimit)
                 throw new ContextOverflowException(ContextOverflowException.CannotFit);
             var selector = !options.EvaluationOnly && advisor is IContextSelector ? metered as IContextSelector : null;
-            var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, metered, profile, token, subagentProfiles != null);
+            var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, metered, profile, token, EmitAsync, subagentProfiles != null);
             await EmitAsync(new("mode", options.Mode.ToString()));
             guidance = guidance with { CacheId = cache.Identity(name) };
             var iterations = 0;

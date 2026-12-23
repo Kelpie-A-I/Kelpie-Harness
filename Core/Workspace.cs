@@ -277,7 +277,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             var result = await Scripts.Run(call, ScriptCatalog(readOnly, extraTools), readOnly ? [] : scriptModels,
                 nestedDispatch ?? ((nested, ct) => ExecuteAsync(nested, ct, readOnly, advisor, report)), token,
                 ScriptDecisionEngine(readOnly, decisions),
-                AuthorizeScriptDecision, DecisionCacheVersion, ObserveScripts);
+                AuthorizeScriptDecision, DecisionCacheVersion, ObserveScripts, progress);
             return result with { OutputOrigin = "script" };
         }
         try
@@ -303,12 +303,14 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
         catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
         { return Denied(); }
         ReadGrant? resolvedGrant = null;
+        string? mcpKey = null;
         JsonElement? mcpArgs = null;
         if (call.Name.StartsWith("mcp__", StringComparison.Ordinal))
         {
             var keys = Catalog(readOnly).Where(k => Alias(k) == call.Name).Take(2).ToArray();
             if (keys.Length != 1) return Denied();
-            var boundGrant = resources[keys[0]];
+            mcpKey = keys[0];
+            var boundGrant = resources[mcpKey];
             if (boundGrant.ExecuteWithArguments == null)
             {
                 if (call.Resource != "{}")
@@ -420,6 +422,12 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
                     : await advisor.Suggest(Decision.Approval, call.Resource, ["ask", "approve"], token) == "approve";
             }
             token.ThrowIfCancellationRequested();
+            if (approved)
+            {
+                var activity = new Activity("approval_automatic", Call: requestedCall);
+                if (progress != null) await progress(activity);
+                else report?.Invoke(activity);
+            }
             if (!approved && (ask == null || !await ask(call, token)))
                 return new(call.Id, false, "Approval denied.");
         }
@@ -441,6 +449,19 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
             if (!mayExecute) return await VerifyEarlier(started);
         }
         report?.Invoke(new("execute", call.Resource));
+        var trace = grant.McpTool is { } mcp
+            ? new ExecutionTrace(Guid.NewGuid(), ExecutionTrace.Current, System.Diagnostics.Stopwatch.GetTimestamp(),
+                Mcp: mcp with { Connector = mcp.Connector ?? (mcpKey != null ? mcpKey[4..] :
+                    call.Resource.StartsWith("mcp/", StringComparison.Ordinal) ? call.Resource[4..] : null) })
+            : null;
+        async Task ReportMcp(string kind, ExecutionTrace stamp)
+        {
+            var activity = new Activity(kind) { Trace = stamp };
+            if (progress != null) await progress(activity);
+            else report?.Invoke(activity);
+        }
+        string mcpStatus = "failed";
+        if (trace != null) await ReportMcp("mcp_tool_start", trace);
         try
         {
             var text = mcpArgs is JsonElement args && grant.ExecuteWithArguments != null
@@ -453,6 +474,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
                 if (call.Name is "write" or "edit") replay!.Changed(ResourceScope);
                 started.Succeed(grant.VerifyGoalEffect, replay!.Revision(ResourceScope));
             }
+            mcpStatus = "completed";
             return new(call.Id, true, text)
             {
                 OutputOrigin = workspaceSource ? "workspace" : grant.OutputOrigin,
@@ -463,6 +485,12 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException or JsonException or System.ComponentModel.Win32Exception)
         {
             return new(call.Id, false, "Resource unavailable.");
+        }
+        catch (OperationCanceledException) { mcpStatus = "cancelled"; throw; }
+        finally
+        {
+            if (trace != null) await ReportMcp("mcp_tool_end",
+                trace with { Ended = System.Diagnostics.Stopwatch.GetTimestamp(), Status = mcpStatus });
         }
     }
 

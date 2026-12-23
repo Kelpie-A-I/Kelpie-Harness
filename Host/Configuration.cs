@@ -48,7 +48,8 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
     {
         Dictionary<string, ModelProfile> profiles = [];
         if (CanUseExternal)
-            profiles.Add("external", new(new Chat(client, new Uri(url!), RemoteName!, key)));
+            profiles.Add("external", new(new Chat(client, new Uri(url!), RemoteName!, key))
+                { Identity = new("custom", RemoteName) });
         if (SubQ.ApiKey is string subqKey && SubQ.ChatModel != null)
             profiles.Add("savant", SubQ.Profile(client, subqKey,
                 Environment.GetEnvironmentVariable("KELPIE_AUTO_SAVANT") == "1"));
@@ -122,7 +123,8 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
         if (!Supports(snap, decisionModel)) throw new ArgumentException("Decision model unavailable or conflicting.");
         string? target = decisionModel ?? (snap ? "snap" : null);
         var tariff = target == null ? null : Prices.GetValueOrDefault(target);
-        IDecisionModel? advisor = target == null ? null : DecisionModels()[target].Create(tariff?.Input, tariff?.Output);
+        var decision = target == null ? null : DecisionModels()[target];
+        IDecisionModel? advisor = decision?.Create(tariff?.Input, tariff?.Output);
         if (!Allows(scope)) throw new ArgumentException("Sandbox scope not enabled by host.");
         string? retrievalProvider = Environment.GetEnvironmentVariable("KELPIE_RETRIEVAL_DECISION_PROVIDER");
         if (retrievalProvider != null && (string.IsNullOrWhiteSpace(retrievalProvider) ||
@@ -167,7 +169,9 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
             authorization.Validate();
         }
         var conversation = new Conversation(project, new ModelCatalog(fallback, profiles), grants, mode,
-            advisor, skills, sandbox, archive: archive, subagentProfiles: subagentProfiles.Snapshot) { ScriptDecisionAuthorization = authorization };
+            advisor, skills, sandbox, archive: archive, subagentProfiles: subagentProfiles.Snapshot,
+            decisionIdentity: decision == null ? null : new(decision.Provider, decision.Model, target),
+            telemetryPrices: Prices) { ScriptDecisionAuthorization = authorization };
         if (Environment.GetEnvironmentVariable("KELPIE_DECISION_POLICY") is string json)
         {
             var policy = System.Text.Json.JsonSerializer.Deserialize<DecisionPolicy>(json,

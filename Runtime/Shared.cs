@@ -3,7 +3,12 @@ using System.Threading.Channels;
 
 namespace Kelpie.Runtime;
 
-public sealed record Interaction(Guid Id, string Kind, string Text, string? Tool = null, Guid? SubagentId = null);
+public sealed record Interaction(Guid Id, string Kind, string Text, string? Tool = null, Guid? SubagentId = null)
+{
+    internal ReadCall? TraceCall { get; init; }
+    internal Guid? TraceParent { get; init; }
+    internal long? TraceStarted { get; init; }
+}
 public sealed record Event(long Sequence, Activity? Activity, Interaction? Interaction);
 
 public sealed partial class Conversation
@@ -33,19 +38,23 @@ public sealed partial class Conversation
         ApprovalMode mode = ApprovalMode.Ask, IDecisionModel? advisor = null,
         IReadOnlyDictionary<string, Skill>? skills = null, Sandbox? sandbox = null,
         IReadOnlyList<ScriptModel>? scriptModels = null, ToolArchive? archive = null,
-        Func<SubagentCatalog>? subagentProfiles = null)
+        Func<SubagentCatalog>? subagentProfiles = null, ModelIdentity? decisionIdentity = null,
+        IReadOnlyDictionary<string, TokenPrice>? telemetryPrices = null)
     {
         branchModels = models;
+        this.decisionIdentity = decisionIdentity;
+        this.telemetryPrices = new Dictionary<string, TokenPrice>(
+            telemetryPrices ?? new Dictionary<string, TokenPrice>(), StringComparer.Ordinal);
         var granted = new Dictionary<string, ReadGrant>(grants, StringComparer.Ordinal);
         var catalog = skills?.ToDictionary();
         var configuredModels = scriptModels?.ToArray();
-        createBranch = () => new Conversation(project, models, granted, mode, advisor, catalog, sandbox, configuredModels, archive, subagentProfiles)
+        createBranch = () => new Conversation(project, models, granted, mode, advisor, catalog, sandbox, configuredModels, archive, subagentProfiles, decisionIdentity, this.telemetryPrices)
             { ScriptDecisionAuthorization = ScriptDecisionAuthorization };
         Project = project;
         Approval = mode;
         Advisor = advisor;
         Permissions = new Workspace(grants, mode,
-            async (call, token) => await Ask("approval", call.Resource, token, call.Name) == "approve",
+            async (call, token) => await Ask("approval", call.Resource, token, call.Name, call) == "approve",
             clarify: (text, token) => Ask("question", text, token), sandbox: sandbox, models: scriptModels)
         {
             AuthorizeScriptDecision = (request, token) =>
@@ -79,6 +88,7 @@ public sealed partial class Conversation
     }
 
     internal void Notify(string kind, string detail) => Publish(new(kind, detail), null);
+    internal void Forward(Activity activity) => Publish(activity, null);
 
     private void Publish(Activity? activity, Interaction? interaction)
     {
@@ -86,6 +96,8 @@ public sealed partial class Conversation
         {
             if (activity is { ModelKey: string key, Measured: Usage measured })
                 Accumulate(totals, key, measured);
+            if (activity?.Inference is { } inference) activity = activity with { Inference = ProjectInference(inference) };
+            ObserveActivity(activity, interaction);
             var item = new Event(++sequence, activity, interaction);
             if (events.Count == RuntimeContract.EventCapacity) events.Dequeue();
             events.Enqueue(item);
@@ -126,18 +138,26 @@ public sealed partial class Conversation
         finally { lock (sync) subscribers.Remove(channel); }
     }
 
-    private async Task<string> Ask(string kind, string text, CancellationToken token, string? tool = null)
+    private async Task<string> Ask(string kind, string text, CancellationToken token, string? tool = null, ReadCall? call = null)
     {
         await interactionLock.WaitAsync(token);
         var id = Guid.NewGuid();
         var completion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         waiting[id] = completion;
-        prompts[id] = new(id, kind, text, tool, Session.CurrentSubagentId);
+        prompts[id] = new(id, kind, text, tool, Session.CurrentSubagentId)
+        { TraceCall = call, TraceParent = ExecutionTrace.Current, TraceStarted = System.Diagnostics.Stopwatch.GetTimestamp() };
         Publish(null, prompts[id]);
-        try { return await completion.Task.WaitAsync(token); }
+        string status = "cancelled";
+        try
+        {
+            var answer = await completion.Task.WaitAsync(token);
+            status = kind == "approval" ? answer == "approve" ? "approved" : "denied" : "answered";
+            return answer;
+        }
         finally
         {
-            prompts.TryRemove(id, out _);
+            if (prompts.TryRemove(id, out var resolved))
+                lock (sync) taskScope.Value?.InteractionEnded(resolved, status);
             waiting.TryRemove(id, out _);
             interactionLock.Release();
             Publish(new("interaction_closed", id.ToString()), null);
@@ -175,6 +195,8 @@ public sealed partial class Conversation
     private async Task<string> ExecuteAsync(string? prompt, TurnOptions options, CancellationToken token)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var enclosing = taskScope.Value;
+        TaskTrace trace;
         lock (sync)
         {
             if (ReviewRequired) throw new InvalidOperationException("Review external effects before continuing.");
@@ -184,8 +206,10 @@ public sealed partial class Conversation
             if (Mode is ActionMode.Ask or ActionMode.Plan)
                 options = options with { Mode = Mode, ReadOnly = true };
             interrupted = options;
+            trace = enclosing ?? StartTask(options.Mode);
             current = stop;
         }
+        taskScope.Value = trace;
         using var activity = RuntimeContract.Trace.StartActivity("session.run");
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var status = "failed";
@@ -205,7 +229,13 @@ public sealed partial class Conversation
         }
         finally
         {
-            lock (sync) { current = null; Save(); }
+            taskScope.Value = enclosing;
+            lock (sync)
+            {
+                if (enclosing == null) FinishTask(trace, status);
+                current = null;
+                Save();
+            }
             activity?.SetTag("outcome", status);
             RuntimeContract.RunDuration.Record(System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds,
                 new KeyValuePair<string, object?>("outcome", status));
@@ -237,6 +267,41 @@ public sealed class Shared(CheckpointStore? disk = null)
             foreach (var (model, usage) in ledger ?? []) Conversation.Accumulate(combined, model, usage);
         }
         return combined.Select(x => new ModelSpend(x.Key, x.Value, prices.GetValueOrDefault(x.Key)?.Estimate(x.Value))).ToArray();
+    }
+
+    public SessionObservation? ObserveSession(string project, Guid session)
+    {
+        if (TryGet(session, out var live)) return live.Project == project ? live.ObserveSession() : null;
+        var saved = ReadObservability(project, session);
+        return saved == null ? null : new(session, saved.Tasks.Reverse().Select(x => x.Summary).ToArray(), saved.Usage);
+    }
+
+    public TaskTimeline? ObserveTask(string project, Guid session, Guid task, long after, int limit)
+    {
+        TaskObservation? observation;
+        if (TryGet(session, out var live))
+            observation = live.Project == project ? live.ObserveTask(task) : null;
+        else
+            observation = ReadObservability(project, session)?.Tasks.FirstOrDefault(x => x.Summary.Id == task);
+        if (observation == null) return null;
+        var page = observation.Events.Where(item => item.Sequence > after).Take(limit).ToArray();
+        long next = page.LastOrDefault()?.Sequence ?? after;
+        return new(observation.Summary, page, observation.Usage, next, next < observation.Summary.EventCount,
+            page.Length > 0 && page[0].Sequence - 1 > after);
+    }
+
+    private ObservabilityState? ReadObservability(string project, Guid session)
+    {
+        if (disk == null) return null;
+        try
+        {
+            var saved = disk.Read(session);
+            return saved.Project == project ? saved.Observability ?? new([], []) : null;
+        }
+        catch (Exception error) when (error is FileNotFoundException or InvalidDataException or System.Text.Json.JsonException)
+        {
+            return null;
+        }
     }
 
     public Conversation Recover(Guid id, Conversation fresh)

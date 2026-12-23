@@ -139,7 +139,8 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolD
             }
         }
         var (inputTokens, outputTokens, reportedCost) = ReadUsage(response);
-        return new(results.ToArray(), inputTokens, outputTokens, reportedCost ?? Estimate(inputTokens, outputTokens));
+        return new(results.ToArray(), inputTokens, outputTokens, reportedCost ?? Estimate(inputTokens, outputTokens))
+            { CostIsEstimate = reportedCost == null };
     }
 
     private static (long? Input, long? Output, decimal? Cost) ReadUsage(JsonElement root)
@@ -194,7 +195,7 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolD
         var root = document!.RootElement;
         var (inputTokens, outputTokens, reportedCost) = ReadUsage(root);
         if (inputTokens != null || outputTokens != null || reportedCost != null)
-            DecisionAccounting.Report(inputTokens, outputTokens, reportedCost ?? Estimate(inputTokens, outputTokens));
+            DecisionAccounting.Report(inputTokens, outputTokens, reportedCost ?? Estimate(inputTokens, outputTokens), reportedCost == null);
         return root.Clone();
     }
 }

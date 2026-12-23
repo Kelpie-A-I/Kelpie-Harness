@@ -5,7 +5,8 @@ namespace Kelpie.Runtime;
 public sealed record GoalState(Guid Id, string Objective, string[] Requirements, string Status, Outcome? Outcome = null);
 
 public sealed record Checkpoint(int Version, Guid Id, string Project, string? Workspace,
-    SandboxScope Scope, ApprovalMode Approval, ActionMode Mode, TurnOptions? Options, SessionState State, Dictionary<string, Usage>? UsageByModel = null, GoalState? Goal = null, bool ReviewRequired = false);
+    SandboxScope Scope, ApprovalMode Approval, ActionMode Mode, TurnOptions? Options, SessionState State, Dictionary<string, Usage>? UsageByModel = null, GoalState? Goal = null, bool ReviewRequired = false,
+    ObservabilityState? Observability = null);
 
 public sealed class CheckpointStore
 {
@@ -195,7 +196,7 @@ public sealed partial class Conversation
     }
 
     private void Commit(SessionState state, bool? pending = null) => store?.Save(new(1, Id, Project, Permissions.Isolation.Root,
-        Permissions.Isolation.Scope, Approval, Mode, interrupted, state, ReportedUsage, LastGoal, pending ?? ReviewRequired));
+        Permissions.Isolation.Scope, Approval, Mode, interrupted, state, ReportedUsage, LastGoal, pending ?? ReviewRequired, CaptureObservability()));
 
     internal void Recover(Checkpoint data)
     {
@@ -206,6 +207,7 @@ public sealed partial class Conversation
         ReviewRequired = data.ReviewRequired;
         foreach (var (model, usage) in data.UsageByModel ?? []) Accumulate(totals, model, usage);
         interrupted = data.Options;
+        RecoverObservability(data.Observability);
         LastGoal = data.Goal is { Status: "running" } pending ? pending with { Status = "interrupted" } : data.Goal;
         Mode = data.Mode;
         Id = data.Id;

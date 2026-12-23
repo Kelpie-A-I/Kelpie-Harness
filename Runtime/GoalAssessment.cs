@@ -61,7 +61,7 @@ internal static class GoalAssessment
                 {
                     var questions = reviews.Select(r => new DecisionQuestion(r.Id,
                         $"{task} Assess only claim {r.Id} against evidence {r.EvidenceId}.", relations)).ToArray();
-                    var answers = await engine.Query(state, questions, token);
+                    var answers = await engine.Query(state, questions, token, purpose: "Goal");
                     foreach (var decision in answers)
                         if (decision is { Index: int index, Confidence: >= .8 }) adjudicated.Add(decision.Id, relations[index]);
                 }

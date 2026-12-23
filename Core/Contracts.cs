@@ -66,6 +66,10 @@ public sealed record Usage(long InputTokens, long OutputTokens, long CachedToken
 {
     public long CacheWriteTokens { get; init; }
     public long UnreportedCacheInput { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public long? GenerationNanoseconds { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public long? StreamedTextTokens { get; init; }
     public double? CacheHitRate => InputTokens > UnreportedCacheInput
         ? (double)CachedTokens / (InputTokens - UnreportedCacheInput) : null;
 }
@@ -83,6 +87,8 @@ public delegate Task<bool> Confirm(ReadCall call, CancellationToken token);
 public sealed record ToolMetadata(string? Description = null, JsonElement? InputSchema = null,
     JsonElement? OutputSchema = null, string? Namespace = null, string? NamespaceDescription = null);
 
+public sealed record McpToolIdentity(string? Connector, string Tool);
+
 public sealed record ReadGrant(Func<CancellationToken, Task<string>> Read,
     bool RequiresApproval = true, bool EligibleForAutomaticApproval = false,
     bool Mutates = false, bool MandatoryConfirmation = false,
@@ -96,6 +102,7 @@ public sealed record ReadGrant(Func<CancellationToken, Task<string>> Read,
     public ToolMetadata? Metadata { get; init; }
     public Func<JsonElement, CancellationToken, Task<string>>? ExecuteWithArguments { get; init; }
     public string? OutputOrigin { get; init; }
+    public McpToolIdentity? McpTool { get; init; }
     public bool ScreenOutput { get; init; }
     public string? DecisionScreeningProvider { get; init; }
 }

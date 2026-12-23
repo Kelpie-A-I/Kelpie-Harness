@@ -1,7 +1,10 @@
 namespace Kelpie;
 
 public enum RoutingMode { Direct, Forced, Hint, None, Passthrough }
-public sealed record DecisionQuestion(string Id, string Prompt, string[]? Options = null);
+public sealed record DecisionQuestion(string Id, string Prompt, string[]? Options = null)
+{
+    internal string? TracePurpose { get; init; }
+}
 public sealed record DecisionAnswer(string Id, int? Index, double Confidence)
 {
     public string? Fallback { get; init; }
@@ -26,7 +29,10 @@ public sealed record DecisionCapabilities(
     public bool Supports(DecisionOperation operation) => (Operations & operation) == operation;
 }
 public sealed record ScriptDecisionRequest(string Provider, string State, IReadOnlyList<DecisionQuestion> Questions);
-public sealed record DecisionBatch(DecisionAnswer[] Answers, long? InputTokens = null, long? OutputTokens = null, decimal? CostUsd = null);
+public sealed record DecisionBatch(DecisionAnswer[] Answers, long? InputTokens = null, long? OutputTokens = null, decimal? CostUsd = null)
+{
+    public bool CostIsEstimate { get; init; }
+}
 public sealed record DecisionRouteHistory(int Attempts = 0, int DirectProposals = 0, double LatencyMs = 0);
 public sealed record DecisionUsage(int Requests, int Questions, long Tokens, int UnknownUsage, int Hits, decimal? CostUsd)
 {

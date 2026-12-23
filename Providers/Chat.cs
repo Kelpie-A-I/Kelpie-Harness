@@ -109,7 +109,13 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             if (chunk.RootElement.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object
                 && usage.TryGetProperty("prompt_tokens", out var input) && usage.TryGetProperty("completion_tokens", out var output))
             {
-                yield return CacheUsage.Read(usage, input.GetInt64(), output.GetInt64(), "prompt_tokens_details");
+                long outputTokens = output.GetInt64();
+                long? textTokens = usage.TryGetProperty("completion_tokens_details", out var details) &&
+                    details.ValueKind == JsonValueKind.Object && details.TryGetProperty("text_tokens", out var count) &&
+                    count.ValueKind == JsonValueKind.Number && count.TryGetInt64(out var reported) &&
+                    reported > 0 && reported <= outputTokens ? reported : null;
+                yield return CacheUsage.Read(usage, input.GetInt64(), outputTokens, "prompt_tokens_details") with
+                    { StreamedTextTokens = textTokens };
             }
             if (!chunk.RootElement.TryGetProperty("choices", out var choices)) continue;
             if (choices.GetArrayLength() == 0) continue;

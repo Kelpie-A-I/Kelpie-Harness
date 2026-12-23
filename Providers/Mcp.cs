@@ -222,7 +222,7 @@ public sealed class Mcp(HttpClient client, Uri endpoint)
         var fixedArgs = JsonSerializer.SerializeToElement(arguments);
         return new(token => CallToolAsync(tool, fixedArgs, verifyDiscovery, token), Mutates: !readOnly)
         {
-            Metadata = metadata, OutputOrigin = "mcp"
+            Metadata = metadata, OutputOrigin = "mcp", McpTool = new(metadata?.Namespace, tool)
         };
     }
 
@@ -233,7 +233,7 @@ public sealed class Mcp(HttpClient client, Uri endpoint)
             ns, nsDescription);
         return new(token => CallToolAsync(tool.Name, EmptyObject, verifyDiscovery, token), Mutates: !readOnly)
         {
-            Metadata = metadata, OutputOrigin = "mcp",
+            Metadata = metadata, OutputOrigin = "mcp", McpTool = new(ns, tool.Name),
             ExecuteWithArguments = (args, token) => CallToolAsync(tool.Name, args, verifyDiscovery, token)
         };
     }

@@ -50,8 +50,8 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
         {
             try
             {
-                stop.Token.ThrowIfCancellationRequested();
-                var outcome = await Execute(worker, state.Id, objective, checks, options, stop.Token, cost, maxAttempts);
+                var outcome = await worker.ObserveGoalAsync(state.Id,
+                    () => Execute(worker, state.Id, objective, checks, options, stop.Token, cost, maxAttempts), stop.Token);
                 worker.RecordGoal(state with { Status = outcome.Evaluation.Complete ? "complete" : "pending", Outcome = outcome });
                 return outcome;
             }
@@ -80,7 +80,7 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
         var ledger = options.Ledger ?? new DecisionLedger();
         options = options with { Ledger = ledger, DecisionPolicy = policy, GoalReplay = new GoalReplayJournal() };
         var decisionModel = advisor ?? worker.Advisor;
-        Task Notify(Activity activity) { worker.Notify(activity.Kind, activity.Detail); return Task.CompletedTask; }
+        Task Notify(Activity activity) { worker.Forward(activity); return Task.CompletedTask; }
         var reviewer = MeteredAdvisor.Wrap(decisionModel, ledger, policy, Notify);
         var engine = decisionModel is IBatchDecisionModel batch ? new DecisionEngine(batch, policy, ledger, Notify) : null;
         var timer = Stopwatch.StartNew();
@@ -89,6 +89,7 @@ public sealed class Master(Shared shared, IDecisionModel? advisor = null)
         for (int round = 1; ; round++)
         {
             token.ThrowIfCancellationRequested();
+            worker.Notify("goal_attempt", round.ToString());
             var answer = await worker.RunAsync(attempt, options with { Mode = ActionMode.Goal, GoalAttempt = round }, token);
             var evidence = new List<Evidence>();
             for (int i = 0; i < checks.Length; i++)
