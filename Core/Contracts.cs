@@ -104,5 +104,6 @@ public sealed record ReadGrant(Func<CancellationToken, Task<string>> Read,
     public string? OutputOrigin { get; init; }
     public McpToolIdentity? McpTool { get; init; }
     public bool ScreenOutput { get; init; }
+    public bool MainSessionOnly { get; init; }
     public string? DecisionScreeningProvider { get; init; }
 }

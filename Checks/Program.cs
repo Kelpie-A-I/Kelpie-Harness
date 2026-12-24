@@ -1,5 +1,6 @@
 using Kelpie;
 if (args is ["--offline-bench" or "--offline-bench-native"]) { Environment.ExitCode = await OfflineDecisionBench.Run(args[0] == "--offline-bench-native"); return; }
+if (args is ["--autonomous-sim"]) { await AutonomousMatrix.Run(); return; }
 if (args is ["--engineering-bench"]) { Environment.ExitCode = await EngineeringBench.Run(); return; }
 if (args is ["--code-comparison"]) { Environment.ExitCode = await CodeComparison.Run(); return; }
 if (args is ["--sdk-bench"]) { Environment.ExitCode = await DecisionSdkBench.Run(); return; }
@@ -140,6 +141,11 @@ await SubagentChecks.Run(Check);
 await SubagentProfileChecks.Run(Check);
 await DiffChecks.Portable(Check);
 await DiffObservationChecks.Portable(Check);
+await AutonomousControlChecks.Run(Check);
+await AutonomousBrowserChecks.Run(Check);
+await AutonomousDesktopChecks.Run(Check);
+await AutonomousSkyIntentChecks.Run(Check);
+await AutonomousMatrix.Run();
 await Workflows.Recovery(Check);
 await Profiles.Run(Check);
 await Subscriptions.Run(Check);

@@ -1,3 +1,4 @@
+using Kelpie.Runtime.Autonomous;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -10,7 +11,7 @@ internal static class SessionApi
     public sealed record Probe(string Requirement, string Resource, string Expected, string[]? Claims = null);
     public sealed record Goal(string Project, string Objective, Probe[] Checks, TurnOptions? Options = null,
         ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace, int MaxAttempts = 1, string? DecisionModel = null, DecisionPolicy? DecisionPolicy = null);
-    public sealed record Start(string Project, ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace, string? DecisionModel = null, DecisionPolicy? DecisionPolicy = null);
+    public sealed record Start(string Project, ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace, string? DecisionModel = null, DecisionPolicy? DecisionPolicy = null, Guid? ControlSession = null);
     public sealed record BranchReturn(string Model, string? Focus = null);
     public sealed record Command(string Kind, string Text = "", Guid? Interaction = null, TurnOptions? Options = null);
 
@@ -29,6 +30,7 @@ internal static class SessionApi
         });
 
         api.MapSubagentProfiles();
+        api.MapControl();
 
         api.MapGet("/contract", () => Results.Ok(new
         {
@@ -191,9 +193,11 @@ internal static class SessionApi
             var profiles = config.Models();
             if (profiles.Count == 0) return Results.Conflict("Install or configure a model first.");
             if (!config.Supports(start.Snap, start.DecisionModel)) return Results.Conflict("Decision model unavailable or conflicting.");
-            var fresh = config.Open(start.Project, start.Approval, start.Snap, start.Sandbox, start.DecisionModel);
             try
             {
+                if (recover.HasValue && start.ControlSession.HasValue)
+                    return Results.BadRequest("Recovered sessions cannot attach live control grants.");
+                var fresh = config.Open(start.Project, start.Approval, start.Snap, start.Sandbox, start.DecisionModel, start.ControlSession);
                 start.DecisionPolicy?.Validate();
                 fresh.Agent.RestrictDecisions(start.DecisionPolicy);
                 var conversation = recover is Guid id ? state.Recover(id, fresh) : state.Open(fresh);

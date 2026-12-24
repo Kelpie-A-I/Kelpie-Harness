@@ -18,7 +18,7 @@ if (args is ["--import-checkpoints", var source])
 
 var builder = WebApplication.CreateBuilder(args);
 var console = Environment.GetEnvironmentVariable("KELPIE_DEV_CONSOLE") == "1";
-if ((!console || new[] { "CMD_API_KEY", "OPENCODE_API_KEY", "KELPIE_PROFILES", "KELPIE_DECISION_PROFILES", "KELPIE_CHECKPOINTS", "KELPIE_SUBAGENT_PROFILES", "KELPIE_ARCHIVE", "KELPIE_WORKSPACE", "KELPIE_ALLOW_HOST", "KELPIE_BINDINGS", "KELPIE_FILES", "TYPESAFE_API_KEY", "SUBQ_API_KEY", "KELPIE_API_KEY", "KELPIE_CODEX_QUOTA_ACCOUNT", "KELPIE_CODEX_QUOTA_BINARY" }.Any(name => Environment.GetEnvironmentVariable(name) != null)) &&
+if ((!console || new[] { "CMD_API_KEY", "OPENCODE_API_KEY", "KELPIE_PROFILES", "KELPIE_DECISION_PROFILES", "KELPIE_CHECKPOINTS", "KELPIE_SUBAGENT_PROFILES", "KELPIE_CONTROL_TARGETS", "KELPIE_SKY_VOICE_API_KEY", "KELPIE_SKY_LOCAL_VOICE", "KELPIE_ARCHIVE", "KELPIE_WORKSPACE", "KELPIE_ALLOW_HOST", "KELPIE_BINDINGS", "KELPIE_FILES", "TYPESAFE_API_KEY", "SUBQ_API_KEY", "KELPIE_API_KEY", "KELPIE_CODEX_QUOTA_ACCOUNT", "KELPIE_CODEX_QUOTA_BINARY" }.Any(name => Environment.GetEnvironmentVariable(name) != null)) &&
     Environment.GetEnvironmentVariable("KELPIE_SESSION_TOKEN") is not { Length: >= 32 })
     throw new InvalidOperationException("Configure a session token of at least 32 characters for the session API.");
 if (console) builder.WebHost.UseStaticWebAssets();
@@ -40,6 +40,7 @@ builder.Services.AddSingleton(_ => new SubagentProfileStore(
     Environment.GetEnvironmentVariable("KELPIE_SUBAGENT_PROFILES") ??
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify), "Kelpie", "Harness", "subagents"),
     Path.Combine(AppContext.BaseDirectory, "SubagentProfiles"), Environment.GetEnvironmentVariable("KELPIE_WORKSPACE")));
+builder.Services.AddSingleton(_ => ControlConfiguration.Load());
 builder.Services.AddSingleton<Configuration>();
 builder.Services.AddSingleton(_ => new HttpClient(new HttpClientHandler
     { AllowAutoRedirect = false, UseCookies = false }) { Timeout = TimeSpan.FromMinutes(20) });
@@ -62,6 +63,7 @@ if (console)
     app.MapStaticAssets();
     app.MapRazorComponents<Host.App>().AddInteractiveServerRenderMode();
 }
+app.UseWebSockets();
 app.MapGet("/health", () => Results.Ok(new { status = "ready" }));
 app.MapSessions();
 app.Run();

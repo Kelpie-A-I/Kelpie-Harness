@@ -100,3 +100,7 @@ A single run cannot establish relative performance.
 - [Session API](docs/api.md)
 - [Verification notes](docs/verification.md)
 - [Example host bindings](bindings.example.json)
+
+## Acknowledgements
+
+Agent Desktop uses [Vercel's agent-desktop](https://github.com/vercel-labs/agent-desktop) for native desktop accessibility and automation, integrated through Kelpie's C# runtime.

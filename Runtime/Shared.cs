@@ -45,7 +45,7 @@ public sealed partial class Conversation
         this.decisionIdentity = decisionIdentity;
         this.telemetryPrices = new Dictionary<string, TokenPrice>(
             telemetryPrices ?? new Dictionary<string, TokenPrice>(), StringComparer.Ordinal);
-        var granted = new Dictionary<string, ReadGrant>(grants, StringComparer.Ordinal);
+        var granted = grants.Where(pair => !pair.Value.MainSessionOnly).ToDictionary(StringComparer.Ordinal);
         var catalog = skills?.ToDictionary();
         var configuredModels = scriptModels?.ToArray();
         createBranch = () => new Conversation(project, models, granted, mode, advisor, catalog, sandbox, configuredModels, archive, subagentProfiles, decisionIdentity, this.telemetryPrices)

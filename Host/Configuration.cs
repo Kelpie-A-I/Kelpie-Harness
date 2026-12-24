@@ -1,8 +1,9 @@
+using Kelpie.Runtime.Autonomous;
 using Kelpie;
 using Kelpie.Providers;
 using Kelpie.Runtime;
 
-public sealed class Configuration(HttpClient client, SubagentProfileStore subagentProfiles)
+public sealed class Configuration(HttpClient client, SubagentProfileStore subagentProfiles, ControlRegistry control)
 {
     internal Dictionary<string, TokenPrice> Prices { get; } =
         System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, TokenPrice>>(
@@ -118,7 +119,8 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
         return target == null || DecisionModels().ContainsKey(target);
     }
 
-    public Conversation Open(string project, ApprovalMode mode, bool snap, SandboxScope scope = SandboxScope.Workspace, string? decisionModel = null)
+    public Conversation Open(string project, ApprovalMode mode, bool snap, SandboxScope scope = SandboxScope.Workspace,
+        string? decisionModel = null, Guid? controlSession = null)
     {
         if (!Supports(snap, decisionModel)) throw new ArgumentException("Decision model unavailable or conflicting.");
         string? target = decisionModel ?? (snap ? "snap" : null);
@@ -157,6 +159,13 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
         var archive = Environment.GetEnvironmentVariable("KELPIE_ARCHIVE") is string pathRoot
             ? new ToolArchive(pathRoot, sandbox.Root) : null;
         var skills = Bindings.Load(grants, client);
+        if (controlSession.HasValue)
+        {
+            var lease = control.Find(controlSession.Value);
+            if (lease == null || lease.Owner != project || lease.Status.Phase != ControlPhase.Active)
+                throw new ControlUnavailableException("No active control attachment is authorized for this conversation.");
+            ControlGrants.Add(grants, lease);
+        }
         var profiles = Models();
         var fallback = profiles.FirstOrDefault(p => p.Value.Automatic).Key ?? "savant";
         var authorization = ScriptDecisionAuthorization.DenyAll;
@@ -172,15 +181,20 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
             advisor, skills, sandbox, archive: archive, subagentProfiles: subagentProfiles.Snapshot,
             decisionIdentity: decision == null ? null : new(decision.Provider, decision.Model, target),
             telemetryPrices: Prices) { ScriptDecisionAuthorization = authorization };
-        if (Environment.GetEnvironmentVariable("KELPIE_DECISION_POLICY") is string json)
-        {
-            var policy = System.Text.Json.JsonSerializer.Deserialize<DecisionPolicy>(json,
-                new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)
-                { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow })
-                ?? throw new ArgumentException("Expected decision policy.");
-            policy.Validate();
-            conversation.Agent.DefaultDecisionPolicy = policy;
-        }
+        conversation.Agent.DefaultDecisionPolicy = ConfiguredDecisionPolicy;
         return conversation;
+    }
+
+    internal DecisionPolicy ConfiguredDecisionPolicy => ReadDecisionPolicy();
+
+    private static DecisionPolicy ReadDecisionPolicy()
+    {
+        if (Environment.GetEnvironmentVariable("KELPIE_DECISION_POLICY") is not string json) return new();
+        var policy = System.Text.Json.JsonSerializer.Deserialize<DecisionPolicy>(json,
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)
+            { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow })
+            ?? throw new ArgumentException("Expected decision policy.");
+        policy.Validate();
+        return policy;
     }
 }
