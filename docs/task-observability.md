@@ -211,6 +211,7 @@ and records no completed-task execution trace.
 | Native/host tools and approval | Shared dispatch span and interaction wait | Portable task checks; approved, cancelled and redacted HTTP runs |
 | Nested Code/Code Mode | Outer execution span with broker, MCP, decision and configured script-model children | Portable nested broker test and platform-native worker test |
 | Skills / MCP | Selection, load completion and authorized connector invocation | Portable graph check and real loopback MCP/skill Host fixtures |
+| Scoped credential use | Per-dispatch authorization decision plus opt-in bounded approval wait; purpose, monotonic duration, parent and actor only. Source-fork summaries keep their own task scope. No secret, ID, label, endpoint or header. Operator lifecycle changes are not task actions. | Portable authorization/ownership and synthetic HTTPS Host tests; verifies no timeline/checkpoint leak |
 | Worker and handoff | Queue, execution, hierarchy and profile; separate inference identity | Portable concurrent/nested workers and HTTP distinct child model |
 | Goal, retries and failures | Attempt and status markers; single usage receipt per logical request | Portable retries, failures and cancellation; authenticated Goal smoke |
 | Retention and recovery | Gaps, stable sequence, cumulative counts, encrypted checkpoint | Portable wide-task and restart checks plus Host restart |

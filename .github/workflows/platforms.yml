@@ -29,6 +29,9 @@ jobs:
       - name: Verify authenticated task trace contract
         if: runner.os == 'Linux'
         run: python3 -B Checks/task_observability_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
+      - name: Verify scoped credential use over local TLS
+        if: runner.os == 'Linux'
+        run: python3 -B Checks/credential_vault_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
       - name: Exercise Linux isolation
         if: runner.os == 'Linux'
         run: |

@@ -10,7 +10,7 @@ Kelpie Harness is the C#/.NET 10 backend for Kelpie Code. It owns the execution
 loop, permissions, model selection and shared session state. Kelpie Code owns
 the product interface. A development console is available for local testing.
 
-[Configure providers, subscriptions and custom endpoints](docs/providers.md)
+[Configure providers, subscriptions and custom endpoints](docs/providers.md) · [Scoped credential vault](docs/credential-vault.md)
 
 ## Technology stack
 
