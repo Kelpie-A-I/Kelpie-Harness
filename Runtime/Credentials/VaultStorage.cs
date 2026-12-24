@@ -21,7 +21,8 @@ internal sealed class VaultStorage : IDisposable
     internal VaultStorage(string path, string environment, ReadOnlySpan<byte> masterKey, IEnumerable<string> excluded)
     {
         VaultPolicy.Label(environment);
-        if (masterKey.Length != 32 || !Path.IsPathFullyQualified(path) || OperatingSystem.IsWindows() && path.StartsWith(@"\\\\", StringComparison.Ordinal)) throw new ArgumentException("Invalid vault configuration.");
+        if (masterKey.Length != 32 || !Path.IsPathFullyQualified(path)) throw new ArgumentException("Invalid vault configuration.");
+        if (OperatingSystem.IsWindows()) VaultPaths.RequireFixedDrive(path, root => new DriveInfo(root).DriveType);
         directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         if (directory == Path.GetPathRoot(directory) || excluded.Any(x => Overlaps(directory, x)))
             throw new ArgumentException("The vault needs a dedicated directory outside all workspaces and stores.");

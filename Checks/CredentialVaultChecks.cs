@@ -23,7 +23,7 @@ internal static class CredentialVaultChecks
         { Calls++; return Task.FromResult(send(request)); }
     }
 
-    private sealed class Model(Func<IReadOnlyList<Message>, CancellationToken, Task<ModelEvent[]>> next) : ILanguageModel
+    internal sealed class Model(Func<IReadOnlyList<Message>, CancellationToken, Task<ModelEvent[]>> next) : ILanguageModel
     {
         public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
             [EnumeratorCancellation] CancellationToken token)
@@ -74,6 +74,7 @@ internal static class CredentialVaultChecks
                      UnixFileMode.OtherWrite)) == 0), "Vault restricts file permissions at creation");
                 await ExerciseGrants(store, info, secret, next, endpoint, check);
                 await DispatchBoundaries(store, info, next, endpoint, previousSession, check);
+                await VaultRecoveryChecks.Run(store, info, endpoint, check);
                 store.Authorize(project, info.Id, previousSession, null);
             }
             check(await Failed(() => { using var wrong = new CredentialVault(directory, "test", RandomNumberGenerator.GetBytes(32)); }) &&
@@ -123,6 +124,8 @@ internal static class CredentialVaultChecks
             }
             await StreamingGuard(secret, check);
             await DecodedOutputs(secret, check);
+            await VaultRecoveryChecks.ErrorProjection(secret, check);
+            VaultRecoveryChecks.StoragePolicy(check);
         }
         finally { CryptographicOperations.ZeroMemory(secret); CryptographicOperations.ZeroMemory(next); CryptographicOperations.ZeroMemory(key); Directory.Delete(root, true); }
     }

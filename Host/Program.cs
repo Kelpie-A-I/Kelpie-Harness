@@ -39,8 +39,7 @@ builder.Services.AddSingleton(vault);
 builder.Services.AddSingleton<Shared>();
 builder.Services.AddSingleton<Master>();
 builder.Services.AddSingleton(_ => new SubagentProfileStore(
-    Environment.GetEnvironmentVariable("KELPIE_SUBAGENT_PROFILES") ??
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify), "Kelpie", "Harness", "subagents"),
+    HostStorageRoots.SubagentProfiles,
     Path.Combine(AppContext.BaseDirectory, "SubagentProfiles"), Environment.GetEnvironmentVariable("KELPIE_WORKSPACE")));
 builder.Services.AddSingleton(_ => ControlConfiguration.Load());
 builder.Services.AddSingleton<Configuration>();

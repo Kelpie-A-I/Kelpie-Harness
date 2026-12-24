@@ -7,6 +7,13 @@ namespace Kelpie.Runtime.Credentials;
 
 internal static class VaultPaths
 {
+    internal static void RequireFixedDrive(string path, Func<string, DriveType> drive)
+    {
+        if (path.Length < 3 || !char.IsAsciiLetter(path[0]) || path[1] != ':' || path[2] is not ('\\' or '/') ||
+            path.AsSpan(2).Contains(':') || drive(path[..2] + "\\") != DriveType.Fixed)
+            throw new ArgumentException("The vault requires an absolute path on a local fixed drive.");
+    }
+
     [DllImport("libc", EntryPoint = "geteuid")]
     private static extern uint EffectiveUser();
 

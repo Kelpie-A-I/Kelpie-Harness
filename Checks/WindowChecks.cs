@@ -122,7 +122,7 @@ internal static class WindowChecks
         }
     }
 
-    private sealed class OverflowTransport : HttpMessageHandler
+    internal sealed class OverflowTransport : HttpMessageHandler
     {
         public int Count;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)

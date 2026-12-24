@@ -40,6 +40,9 @@ internal sealed class ProtectedModel(ILanguageModel inner) : ILanguageModel, ITo
             }
             CredentialOutputScope.CheckEncoded(text.ToString());
         }
+        catch (ContextOverflowException) { throw new ContextOverflowException(ContextOverflowException.CannotFit); }
+        catch (HttpRequestException ex) when (ex.StatusCode is System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.UnprocessableEntity)
+        { throw new HttpRequestException("The authenticated request was rejected.", null, ex.StatusCode); }
         catch (Exception ex) when (ex is not (OperationCanceledException or UnauthorizedAccessException))
         { throw new ProtectedOutputException(); }
         foreach (var item in verified) { token.ThrowIfCancellationRequested(); yield return item; }

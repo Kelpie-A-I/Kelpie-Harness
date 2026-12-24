@@ -172,6 +172,7 @@ class Contract:
             conn.close()
 
     def run(self):
+        self.reject_storage_overlap()
         self.start(self.exercise)
         self.start(self.recover)
         for f in self.root.rglob("*"):
@@ -179,6 +180,21 @@ class Contract:
                 assert all(secret.encode() not in f.read_bytes() for secret in self.server.forbidden + self.fragments), "secret in fixture artifacts"
         assert not self.server.errors
         print("PASS authenticated Host: provider, decision, MCP, scope, waiting, redaction, fork, recovery and credential rotation")
+
+    def reject_storage_overlap(self):
+        data = self.root / "private-user-data"
+        data.mkdir()
+        profiles = data / "Kelpie" / "Harness" / "subagents"
+        account = self.root / "private-account" / "oauth"
+        env = dict(self.env, XDG_DATA_HOME=str(data), KELPIE_CHATGPT_STORE=str(account))
+        del env["KELPIE_SUBAGENT_PROFILES"]
+        for reserved in (profiles, account):
+            for candidate in (reserved, reserved / "vault", reserved.parent):
+                run = subprocess.run([self.dotnet, self.host], env=env | {"KELPIE_VAULT_DIR": str(candidate)},
+                                     cwd=self.root / "run", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=8)
+                assert run.returncode != 0 and b"vault needs a dedicated directory" in run.stdout
+                assert not (candidate / "owner.lock").exists()
+        print("PASS Host rejects overlapping account and default subagent stores before initializing the vault")
 
     def start(self, operation):
         with socket.socket() as reservation:

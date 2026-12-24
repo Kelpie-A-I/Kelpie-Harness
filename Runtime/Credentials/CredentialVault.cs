@@ -91,9 +91,9 @@ public sealed partial class CredentialVault : IDisposable
     public void Authorize(string project, Guid id, Conversation session, Guid? agent, bool allow = true) => Locked(() =>
     {
         using var entry = Own(project, id);
-        if (session.Project != project || entry.Info.Revoked || agent == Guid.Empty ||
-            allow && grants.Count >= 4096) throw new UnauthorizedAccessException("Credential access denied.");
         var grant = (id, session.CredentialInstance, agent);
+        if (session.Project != project || entry.Info.Revoked || agent == Guid.Empty ||
+            allow && grants.Count >= 4096 && !grants.ContainsKey(grant)) throw new UnauthorizedAccessException("Credential access denied.");
         if (allow) grants.TryAdd(grant, Guid.NewGuid()); else grants.Remove(grant);
         if (pending.Remove(grant, out var wait)) wait.Ready.TrySetResult(allow);
         return true;

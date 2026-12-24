@@ -5,7 +5,7 @@ using Kelpie.Providers;
 
 internal static class RoutingProtocols
 {
-    private sealed class Wire(string sse, bool rejectFirst = false) : HttpMessageHandler
+    internal sealed class Wire(string sse, bool rejectFirst = false, HttpStatusCode rejection = HttpStatusCode.UnprocessableEntity) : HttpMessageHandler
     {
         internal readonly List<JsonElement> Payloads = [];
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
@@ -13,12 +13,12 @@ internal static class RoutingProtocols
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
             Payloads.Add(body.RootElement.Clone());
             if (rejectFirst && Payloads.Count == 1)
-                return new(HttpStatusCode.UnprocessableEntity) { Content = new StringContent("{}") };
+                return new(rejection) { Content = new StringContent("{}") };
             return new(HttpStatusCode.OK) { Content = new StringContent(sse) };
         }
     }
 
-    private sealed class ToolAdvisor : IToolDecisionModel
+    internal sealed class ToolAdvisor : IToolDecisionModel
     {
         public string DecisionModelId => "protocol-fixture";
         public Task<string?> ChooseAsync(Choice choice, CancellationToken token) => Task.FromResult<string?>(null);

@@ -26,10 +26,7 @@ public sealed class VaultHost : IDisposable
         {
             if (!Convert.TryFromBase64String(key, decoded, out var length) || length != decoded.Length)
                 throw new InvalidOperationException("Invalid vault master key.");
-            var excluded = new[] { Environment.CurrentDirectory, Env("KELPIE_WORKSPACE"), Env("KELPIE_WORKTREES"),
-                Env("KELPIE_CHECKPOINTS"), Env("KELPIE_SUBAGENT_PROFILES"), Env("KELPIE_ARCHIVE") }
-                .OfType<string>().Where(x => x.Length > 0).ToArray();
-            var vault = new CredentialVault(path, domain, decoded, excluded);
+            var vault = new CredentialVault(path, domain, decoded, HostStorageRoots.VaultExclusions());
             return new() { Store = vault, Transport = new(vault), tokenHash = SHA256.HashData(Encoding.UTF8.GetBytes("Bearer " + admin)) };
         }
         finally
