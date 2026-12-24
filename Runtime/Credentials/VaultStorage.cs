@@ -67,6 +67,7 @@ internal sealed class VaultStorage : IDisposable
         var dir = new DirectoryInfo(path);
         var security = new DirectorySecurity();
         security.SetAccessRuleProtection(true, false);
+        security.SetOwner(user);
         security.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.FullControl,
             InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
         if (!dir.Exists) dir.Create(security);

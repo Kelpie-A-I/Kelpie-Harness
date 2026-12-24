@@ -259,6 +259,7 @@ internal static class SessionApi
                 return Results.NoContent();
             }
             catch (InvalidOperationException) { return Results.Conflict(); }
+            catch (Kelpie.Runtime.Credentials.CredentialAccessDeniedException) { return Results.StatusCode(403); }
             catch (ContextOverflowException) { return Results.UnprocessableEntity(ContextOverflowException.CannotFit); }
             catch (OperationCanceledException) { return Results.StatusCode(499); }
             catch (ArgumentException) { return Results.BadRequest(); }

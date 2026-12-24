@@ -4,12 +4,12 @@ using System.Text.Json.Serialization;
 namespace Kelpie.Providers;
 
 public sealed record DecisionProfile(string Provider, string Model, string? KeyVariable = null,
-    double Threshold = 0.8, string? Endpoint = null, int? MaxQuestions = null, bool SharedStateBatching = true)
+    double Threshold = 0.8, string? Endpoint = null, int? MaxQuestions = null, bool SharedStateBatching = true, Guid? CredentialReference = null)
 {
     public sealed record Registered(string Provider, string Model, Func<decimal?, decimal?, IDecisionModel> Create);
 
     public static void Register(Dictionary<string, Registered> decisions, HttpClient client, string file,
-        Func<string, string?> credential)
+        Func<string, string?> credential, CredentialClient? credentialClient = null)
     {
         var definitions = JsonSerializer.Deserialize<Dictionary<string, DecisionProfile>>(File.ReadAllText(file),
             new JsonSerializerOptions(JsonSerializerDefaults.Web) { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow })
@@ -25,8 +25,12 @@ public sealed record DecisionProfile(string Provider, string Model, string? KeyV
             if (variable != null && (!variable.EndsWith("_API_KEY", StringComparison.Ordinal) ||
                 !variable.All(c => char.IsAsciiLetterOrDigit(c) || c == '_')))
                 throw new InvalidDataException("Invalid credential variable.");
-            var endpoint = ProviderCatalog.DecisionEndpoint(definition.Provider, definition.Endpoint, variable != null);
-            if (variable == null && !endpoint.IsLoopback)
+            var reference = definition.CredentialReference;
+            if (reference.HasValue && variable != null) throw new InvalidDataException("Choose one credential source.");
+            var endpoint = ProviderCatalog.DecisionEndpoint(definition.Provider, definition.Endpoint, variable != null || reference.HasValue);
+            var transport = reference is Guid id ? credentialClient?.Invoke(id, "decision", name, endpoint, "Authorization")
+                ?? throw new InvalidDataException("No credential transport configured.") : client;
+            if (variable == null && reference == null && !endpoint.IsLoopback)
                 throw new InvalidDataException("Remote decision profiles require a credential variable.");
             var key = variable == null ? "" : credential(variable);
             if (variable != null && string.IsNullOrWhiteSpace(key)) continue;
@@ -35,7 +39,7 @@ public sealed record DecisionProfile(string Provider, string Model, string? KeyV
                 SupportsSharedStateBatching: definition.SharedStateBatching);
             string uri = endpoint.AbsoluteUri;
             decisions[name] = new(definition.Provider, definition.Model, (inputPrice, outputPrice) =>
-                new SystemOneClient(client, key!, definition.Model, uri, definition.Threshold, capabilities)
+                new SystemOneClient(transport, key!, definition.Model, uri, definition.Threshold, capabilities)
                 {
                     InputPricePerMillion = inputPrice,
                     OutputPricePerMillion = outputPrice

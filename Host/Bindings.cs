@@ -8,7 +8,7 @@ internal sealed record Binding(Uri Endpoint, string Tool, JsonElement Arguments,
     Surface? Surface = null, string? Target = null, bool VerifyDiscovery = false,
     string? Description = null, string? Namespace = null, string? NamespaceDescription = null,
     JsonElement? InputSchema = null, JsonElement? OutputSchema = null, bool DynamicArguments = false,
-    bool ScreenOutput = false, string? DecisionScreeningProvider = null);
+    bool ScreenOutput = false, string? DecisionScreeningProvider = null, Guid? CredentialReference = null);
 internal sealed record SkillFile(string Description, string Path);
 internal sealed record Bindings(Dictionary<string, Binding>? Tools, Dictionary<string, SkillFile>? Skills)
 {
@@ -43,7 +43,7 @@ internal sealed record Bindings(Dictionary<string, Binding>? Tools, Dictionary<s
     public static async Task<List<object>> DiscoverAsync(HttpClient client, CancellationToken token)
     {
         List<object> tools = [];
-        var configured = (Read().Tools ?? []).Where(x => x.Value.Surface == null);
+        var configured = (Read().Tools ?? []).Where(x => x.Value.Surface == null && x.Value.CredentialReference == null);
         foreach (var group in configured.GroupBy(x => Validate(x.Value)))
         {
             var catalog = await new Mcp(client, group.Key).DiscoverAsync(token);
@@ -66,13 +66,15 @@ internal sealed record Bindings(Dictionary<string, Binding>? Tools, Dictionary<s
         return grant with { ScreenOutput = binding.ScreenOutput, DecisionScreeningProvider = binding.DecisionScreeningProvider };
     }
 
-    public static Dictionary<string, Skill> Load(Dictionary<string, ReadGrant> grants, HttpClient client)
+    public static Dictionary<string, Skill> Load(Dictionary<string, ReadGrant> grants, HttpClient client, CredentialClient credentials)
     {
         Dictionary<string, Skill> skills = new();
         var settings = Read();
         foreach (var (key, binding) in settings.Tools ?? [])
         {
-            var mcp = new Mcp(client, Validate(binding));
+            var endpoint = Validate(binding);
+            var transport = binding.CredentialReference is Guid id ? credentials(id, "mcp", key, endpoint, "Authorization") : client;
+            var mcp = new Mcp(transport, endpoint);
             if (binding.Surface is Surface surface)
             {
                 ArgumentException.ThrowIfNullOrWhiteSpace(binding.Target);

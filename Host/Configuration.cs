@@ -3,7 +3,7 @@ using Kelpie;
 using Kelpie.Providers;
 using Kelpie.Runtime;
 
-public sealed class Configuration(HttpClient client, SubagentProfileStore subagentProfiles, ControlRegistry control)
+public sealed class Configuration(HttpClient client, SubagentProfileStore subagentProfiles, ControlRegistry control, VaultHost vault)
 {
     internal Dictionary<string, TokenPrice> Prices { get; } =
         System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, TokenPrice>>(
@@ -57,7 +57,7 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
         foreach (var (alias, profile) in profiles.ToArray())
             profiles[alias] = profile with { Cache = profile.Cache with { Rates = Rates(alias) } };
         if (Environment.GetEnvironmentVariable("KELPIE_PROFILES") is string file)
-            RemoteProfile.Register(profiles, client, file, Environment.GetEnvironmentVariable, Rates);
+            RemoteProfile.Register(profiles, client, file, Environment.GetEnvironmentVariable, Rates, vault.Client);
         return profiles;
     }
 
@@ -77,7 +77,7 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
             decisions["opencode-go-jev"] = new("opencode-go", OpenCodeDecision.ConfiguredModel, (input, output) =>
                 new OpenCodeDecision(client, goKey!) { InputPricePerMillion = input, OutputPricePerMillion = output });
         if (Environment.GetEnvironmentVariable("KELPIE_DECISION_PROFILES") is string file)
-            DecisionProfile.Register(decisions, client, file, Environment.GetEnvironmentVariable);
+            DecisionProfile.Register(decisions, client, file, Environment.GetEnvironmentVariable, vault.Client);
         return decisions;
     }
 
@@ -94,7 +94,7 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
                 new System.Text.Json.JsonSerializerOptions { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow }) ?? [];
             foreach (var definition in definitions.Values)
             {
-                if (targets.ContainsKey(definition.Provider)) continue;
+                if (definition.CredentialReference != null || targets.ContainsKey(definition.Provider)) continue;
                 var credential = definition.KeyVariable == null ? null : Environment.GetEnvironmentVariable(definition.KeyVariable);
                 if (definition.KeyVariable != null && string.IsNullOrWhiteSpace(credential)) continue;
                 try
@@ -158,7 +158,7 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
         }
         var archive = Environment.GetEnvironmentVariable("KELPIE_ARCHIVE") is string pathRoot
             ? new ToolArchive(pathRoot, sandbox.Root) : null;
-        var skills = Bindings.Load(grants, client);
+        var skills = Bindings.Load(grants, client, vault.Client);
         if (controlSession.HasValue)
         {
             var lease = control.Find(controlSession.Value);
