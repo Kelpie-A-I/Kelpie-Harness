@@ -87,6 +87,7 @@ internal sealed class TaskTrace(Guid id, ActionMode mode)
             case "decision_budget_exhausted":
             case "decision_coalesced":
             case "context_compacted":
+            case "context_handoff_restored":
             case "tool_output_screened":
             case "tool_routed":
             case "direct_tool_executed":

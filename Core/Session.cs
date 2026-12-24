@@ -16,6 +16,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     private readonly ConcurrentQueue<User> steering = new(), followUps = new();
     private Compaction compaction = new(archive);
     public Guid ArchiveId => compaction.Id;
+    internal RollingSummary ContextSummary => compaction.Rolling;
     internal string? LastModel { get; private set; }
     private Message[] history = [];
     private readonly PromptCacheManager cache = new();
@@ -413,6 +414,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             LastModel = name;
             options = options with { Model = name };
             await EmitAsync(new("model", name));
+            if (ContextSummary.Bind(profile.Provider, modelIdentity, history,
+                !options.EvaluationOnly && policy.Context?.AllowGenerativeSummary != false))
+                await EmitAsync(new("context_handoff_restored"));
             if (!options.EvaluationOnly && policy.Context?.Strategy is not ("local" or "generative") &&
                 (!options.SummarizeOverflow || options.ExtractContext) &&
                 options.ContextTurns is int recent && history.OfType<User>().Skip(1).Any() &&

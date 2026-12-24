@@ -3,14 +3,47 @@ using System.Text;
 
 namespace Kelpie;
 
-// The transcript remains canonical. This is a projection tied to the active
-// provider, rebuilt from original messages after model change, restore, or reset.
+public sealed record ContextHandoff(ModelIdentity Identity, int Through, string Notes);
+
 internal sealed class RollingSummary
 {
     private int through;
     private string notes = "";
     private ILanguageModel? source;
+    private ModelIdentity? selected;
+    private ContextHandoff? pending;
     private const int MaxUpdates = 4;
+
+    internal ContextHandoff? Capture() => pending ?? (through > 0 && Known(selected)
+        ? new(selected!, through, notes) : null);
+
+    internal void Stage(ContextHandoff? saved) => pending = saved;
+
+    internal bool Bind(ILanguageModel model, ModelIdentity identity, Message[] history, bool allow)
+    {
+        var actual = RunBudget.Identity(model);
+        if (!ReferenceEquals(source, actual) || selected != identity)
+        {
+            source = actual;
+            selected = identity;
+            through = 0;
+            notes = "";
+        }
+        var saved = pending;
+        pending = null;
+        if (!allow || saved == null || !Known(identity) || saved.Identity != identity ||
+            saved.Through <= 0 || saved.Through >= history.Length ||
+            saved.Notes is not { Length: > 0 and <= 2400 } || string.IsNullOrWhiteSpace(saved.Notes) ||
+            Encoding.UTF8.GetByteCount(saved.Notes) > 2400 ||
+            Array.BinarySearch(ContextWindow.Boundaries(history), saved.Through) < 0)
+            return false;
+        through = saved.Through;
+        notes = saved.Notes;
+        return true;
+    }
+
+    private static bool Known(ModelIdentity? identity) => identity is
+        { Provider.Length: > 0, Model.Length: > 0, Profile.Length: > 0 };
 
     internal Message[] Current(Message[] history, ILanguageModel model, int budget)
     {
@@ -18,6 +51,7 @@ internal sealed class RollingSummary
         if (!ReferenceEquals(source, identity))
         {
             source = identity;
+            selected = null;
             through = 0;
             notes = "";
         }

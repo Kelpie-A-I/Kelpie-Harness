@@ -6,13 +6,18 @@ public sealed record GoalState(Guid Id, string Objective, string[] Requirements,
 
 public sealed record Checkpoint(int Version, Guid Id, string Project, string? Workspace,
     SandboxScope Scope, ApprovalMode Approval, ActionMode Mode, TurnOptions? Options, SessionState State, Dictionary<string, Usage>? UsageByModel = null, GoalState? Goal = null, bool ReviewRequired = false,
-    ObservabilityState? Observability = null);
+    ObservabilityState? Observability = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public ContextHandoff? ContextHandoff { get; init; }
+}
 
 public sealed class CheckpointStore
 {
     private readonly string directory;
 
     private readonly SealedCheckpoint? protection;
+    internal bool IsProtected => protection != null;
 
     public CheckpointStore(string path, string? workspace = null, byte[]? key = null)
     {
@@ -64,7 +69,7 @@ public sealed class CheckpointStore
         var destination = FileName(data.Id);
         if (protection == null)
         {
-            Write(destination, JsonSerializer.SerializeToUtf8Bytes(data));
+            Write(destination, JsonSerializer.SerializeToUtf8Bytes(data with { ContextHandoff = null }));
             return;
         }
         var bytes = protection.Encode(data with { Version = 2 });
@@ -111,7 +116,7 @@ public sealed class CheckpointStore
             : protection.Decode(id, ReadBytes(input));
         if (data == null || data.Version != (protection == null ? 1 : 2) || data.Id != id || data.State == null || !Enum.IsDefined(data.Mode))
             throw new InvalidDataException("Invalid checkpoint.");
-        return data;
+        return IsProtected ? data : data with { ContextHandoff = null };
     }
 
     private static byte[] ReadBytes(FileStream input)
@@ -196,7 +201,8 @@ public sealed partial class Conversation
     }
 
     private void Commit(SessionState state, bool? pending = null) => store?.Save(new(1, Id, Project, Permissions.Isolation.Root,
-        Permissions.Isolation.Scope, Approval, Mode, interrupted, state, ReportedUsage, LastGoal, pending ?? ReviewRequired, CaptureObservability()));
+        Permissions.Isolation.Scope, Approval, Mode, interrupted, state, ReportedUsage, LastGoal, pending ?? ReviewRequired, CaptureObservability())
+        { ContextHandoff = store.IsProtected ? Agent.ContextSummary.Capture() : null });
 
     internal void Recover(Checkpoint data)
     {
@@ -204,6 +210,7 @@ public sealed partial class Conversation
             data.Workspace != Permissions.Isolation.Root || data.Approval != Approval)
             throw new InvalidOperationException("Checkpoint policy mismatch.");
         Agent.Restore(data.State);
+        Agent.ContextSummary.Stage(data.ContextHandoff);
         ReviewRequired = data.ReviewRequired;
         foreach (var (model, usage) in data.UsageByModel ?? []) Accumulate(totals, model, usage);
         interrupted = data.Options;
