@@ -421,11 +421,19 @@ internal static class CodeModeReliabilityChecks
         var task = registry.ObserveSession("typed-recovery", conversation.Id)!.Tasks.Single();
         var timeline = registry.ObserveTask("typed-recovery", conversation.Id, task.Id, 0, 256)!;
         var failed = timeline.Events.Single(e => e.Kind == "tool_result" && e.Span?.Source == "code_mode_compiler");
+        var correctedSpan = timeline.Events.Single(e => e.Kind == "tool_result" && e.Tool == "codemode" && e.Status == "completed");
+        var broker = timeline.Events.Single(e => e.Kind == "tool_result" && e.Tool == "mcp");
+        var connector = timeline.Events.Single(e => e.Kind == "mcp_tool_end");
+        string safeTimeline = JsonSerializer.Serialize(timeline);
         check(final == "done" && compileReceipt && correctedReceipt && effects == 1 && results.Length == 2 &&
             !results[0].Success && results[1].Success && !results[0].Text.Contains(marker, StringComparison.Ordinal) &&
-            task.TraceCounts is { UnpairedSpans: 0 } && failed.Status == "failed" && failed.Span?.ParentId != null &&
-            timeline.Events.Count(e => e.Kind == "tool_result" && e.Tool == "mcp__fixture_effect") == 1 &&
-            !JsonSerializer.Serialize(timeline).Contains(marker, StringComparison.Ordinal),
+            task.TraceCounts is { UnpairedSpans: 0 } && failed.Status == "failed" && failed.Span is { Id: var failedId, ParentId: not null } &&
+            correctedSpan.Span is { Id: var correctedId, ParentId: not null } &&
+            broker.Status == "completed" && broker.Span is { Id: var brokerId, ParentId: var outerId } && outerId == correctedId &&
+            connector.Status == "completed" && connector.Span is { ParentId: var brokerParent, Mcp: { Connector: "fixture", Tool: "effect" } } &&
+            brokerParent == brokerId &&
+            !timeline.Events.Any(e => e.Span is { Kind: "tool" or "mcp", ParentId: var parent } && parent == failedId) &&
+            !safeTimeline.Contains("mcp__fixture_effect", StringComparison.Ordinal) && !safeTimeline.Contains(marker, StringComparison.Ordinal),
             "Native session corrects a typed compiler failure before dispatch and executes its corrected effect once; timeline remains safe and strict failure retained");
         token.ThrowIfCancellationRequested();
     }

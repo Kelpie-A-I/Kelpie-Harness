@@ -104,6 +104,8 @@ internal static class ExecutionTraceChecks
         check(Graph(actual) && actual.Summary.TraceCounts is { ToolCalls: 1, ModelCalls: 2, DecisionCalls: > 0 } &&
             tool.ParentId == spans.First(s => s.Kind == "llm").Id && connector.ParentId == tool.Id &&
             connector.Mcp == new McpToolIdentity("fixture-server", "lookup") &&
+            actual.Events.Single(e => e.Kind == "tool_result").Tool == "mcp" &&
+            !JsonSerializer.Serialize(actual).Contains("mcp__fixture_lookup", StringComparison.Ordinal) &&
             !JsonSerializer.Serialize(actual).Contains(Secret, StringComparison.Ordinal),
             "Timeline correlates model to tool and real MCP invocation without exposing raw IDs or contents");
         var work = actual.Events.Select(e => e.Inference).OfType<InferenceMeasurement>().Where(i => i.Kind == "decision").ToArray();
