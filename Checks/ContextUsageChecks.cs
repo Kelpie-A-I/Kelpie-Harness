@@ -269,6 +269,8 @@ internal static class ContextUsageChecks
         foreach (var (receipt, expected) in new (Usage Receipt, long Expected)[]
         {
             (new(500, 30), 530), (new(500, -1), 500), (new(-1, 500), estimatedInput + 500),
+            (new Usage(500, 30) { InputCountIncomplete = true }, 530),
+            (new Usage(1, 500) { InputCountIncomplete = true }, estimatedInput + 500),
             (new(long.MaxValue, 25), long.MaxValue)
         })
         {

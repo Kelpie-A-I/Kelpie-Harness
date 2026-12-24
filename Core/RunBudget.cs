@@ -86,7 +86,8 @@ internal sealed class RunBudget(long limit)
             {
                 if (usage != null)
                 {
-                    long input = !usage.InputCountIncomplete && usage.InputTokens >= 0 ? usage.InputTokens : inputEstimate;
+                    long input = usage.InputCountIncomplete ? Math.Max(inputEstimate, usage.InputTokens) :
+                        usage.InputTokens >= 0 ? usage.InputTokens : inputEstimate;
                     long output = usage.OutputTokens >= 0 ? usage.OutputTokens : (bytes + 3) / 4;
                     budget.Reconcile(reserved, input, output, completed);
                 }

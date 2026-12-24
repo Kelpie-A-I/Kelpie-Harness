@@ -106,7 +106,8 @@ older checkpoints can lack the new span/count fields.
   to that maximum is a lower bound, not a guaranteed exact total.
   The shared token budget reconciles valid receipts on interrupted as
   well as completed requests (explicit zero refunds the reservation;
-  estimates fill missing counters for budget enforcement only).
+  estimates fill missing counters for budget enforcement only, never
+  below a known incomplete input subtotal).
   Exhaustion blocks subsequent dispatches
   without replacing the original stream failure.
 - Duration is elapsed time spent in the model adapter/logical request.
