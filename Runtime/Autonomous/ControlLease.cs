@@ -29,6 +29,8 @@ public sealed class ControlLease
     private readonly TimeProvider clock;
     private readonly ITimer expiryTimer;
     private readonly DesktopAdapter? desktop;
+    private readonly CdpBrowserAdapter? browser;
+    private readonly BrowserCursorPresentation? browserCursor;
     private DesktopCursorSession? cursor, skyCursor;
     private CancellationTokenSource current = new();
     private CancellationTokenSource sky = new();
@@ -55,6 +57,8 @@ public sealed class ControlLease
         AllowsActions = options.AllowActions;
         AllowsScreenshot = options.AllowScreenshot;
         desktop = options.AllowActions && options.ShowCursor ? target.Adapter as DesktopAdapter : null;
+        browser = options.AllowActions && options.ShowCursor ? target.Adapter as CdpBrowserAdapter : null;
+        browserCursor = browser == null ? null : new(info.Owner, info.Kind == ControlTargetKind.KelpieAgentBrowser ? "#0EA5E9" : "#2563EB");
         cursor = desktop?.CreateCursor(info.Owner);
         skyAttached = options.Sky;
         if (skyAttached) skyCursor = desktop?.CreateCursor(info.Owner, forSky: true);
@@ -133,6 +137,7 @@ public sealed class ControlLease
         if (previousSky != null) Cancel(previousSky);
         if (retired != null) _ = desktop!.EndCursorAsync(retired);
         if (retiredSky != null) _ = desktop!.EndCursorAsync(retiredSky);
+        if (browser != null && status.Phase != ControlPhase.Active) _ = browser.RetireCursorAsync(CancellationToken.None);
         if (status.Phase == ControlPhase.Stopped) expiryTimer.Dispose();
         return status;
     }
@@ -422,6 +427,7 @@ public sealed class ControlLease
             {
                 ct.ThrowIfCancellationRequested();
                 if (presentation != null) await desktop!.ActAsync(action, presentation, ct);
+                else if (browserCursor != null) await browser!.ActAsync(action, browserCursor, ct);
                 else await target.Adapter.ActAsync(action, ct);
                 ct.ThrowIfCancellationRequested();
                 lock (sync) Verify(epoch);

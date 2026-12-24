@@ -35,6 +35,14 @@ viewports cannot be actuated, even if their labels are visible. If enabled for a
 specific attachment, capture returns a bounded point-in-time viewport PNG only.
 A changed or unsupported surface fails closed.
 
+When `showCursor` is enabled (the default on action leases), the adapter also
+renders a visual-only virtual pointer, owner badge, highlight, and click ripple
+inside a closed Shadow DOM overlay (`aria-hidden="true"`, `pointer-events: none`)
+via the same isolated world — scrolling only the approved backend node into
+view if off-screen, never moving the physical pointer, never exposing arbitrary
+JS, and retiring on Pause, Takeover, Stop, or expiry. Pass `showCursor: false`
+to disable it.
+
 No deployed Photino/WebView engine is asserted compatible. WebView2 and
 other embedders must provide and verify the actual bound page transport; WKWebView
 and WebKitGTK do not become CDP-compatible through this adapter. An environment

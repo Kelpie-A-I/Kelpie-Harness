@@ -66,9 +66,16 @@ class Peer:
             if method == "DOM.resolveNode" and args == {"backendNodeId": 42, "executionContextId": 7}:
                 return {"object": {"objectId": "fixture-node", "subtype": "node"}}
             if method == "Runtime.callFunctionOn" and args["objectId"] == "fixture-node":
-                assert args["arguments"] == [{"value": "activate"}, {"value": None}], args["arguments"]
                 assert args["userGesture"] is False and args["returnByValue"] is True
+                if args.get("awaitPromise") is True:
+                    assert args["functionDeclaration"].startswith("function(kind, label, color)")
+                    assert len(args["arguments"]) == 3 and args["arguments"][0] == {"value": "activate"}
+                    return {"result": {"type": "boolean", "value": True}}
+                assert args["arguments"] == [{"value": "activate"}, {"value": None}], args["arguments"]
                 self.actions.append(target)
+                return {"result": {"type": "boolean", "value": True}}
+            if method == "Runtime.evaluate" and args.get("contextId") == 7 and "__kelpie-virtual-cursor" in args.get("expression", ""):
+                assert args["userGesture"] is False and args["returnByValue"] is True
                 return {"result": {"type": "boolean", "value": True}}
             if method == "Page.captureScreenshot" and args == {
                 "format": "png", "fromSurface": True, "captureBeyondViewport": False
