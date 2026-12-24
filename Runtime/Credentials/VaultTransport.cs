@@ -12,7 +12,7 @@ public sealed class VaultTransport : IDisposable
     private readonly CredentialVault vault;
     private readonly HttpMessageInvoker network;
     private readonly ConcurrentDictionary<Destination, Lazy<HttpClient>> clients = [];
-    private sealed record Destination(Guid Id, string Purpose, string Target, string Endpoint, string Header);
+    private sealed record Destination(Guid? Id, string Purpose, string Target, string Endpoint, string Header);
 
     public VaultTransport(CredentialVault vault) : this(vault, new SocketsHttpHandler
         { AllowAutoRedirect = false, UseCookies = false, UseProxy = false, ActivityHeadersPropagator = null }) { }
@@ -32,6 +32,17 @@ public sealed class VaultTransport : IDisposable
         return clients.GetOrAdd(key, k => new(() => new HttpClient(new Handler(this, k))
             { Timeout = TimeSpan.FromMinutes(20) })).Value;
     }
+
+    public HttpClient ForRequestedMcp(string target, Uri endpoint)
+    {
+        VaultPolicy.Label(target);
+        var key = new Destination(null, "mcp", target, VaultPolicy.Destination(endpoint), "Authorization");
+        return clients.GetOrAdd(key, k => new(() => new HttpClient(new Handler(this, k))
+            { Timeout = TimeSpan.FromMinutes(20) })).Value;
+    }
+
+    public Task<Guid> PrepareRequestedMcpAsync(string target, Uri endpoint, CancellationToken token) =>
+        PrepareMcpAsync(vault.RequestedMcp(target, endpoint), target, endpoint, token);
 
     public async Task<Guid> PrepareMcpAsync(Guid id, string target, Uri endpoint, CancellationToken token)
     {
@@ -59,7 +70,7 @@ public sealed class VaultTransport : IDisposable
             {
                 if (request.Method != HttpMethod.Post || request.RequestUri?.AbsoluteUri != binding.Endpoint || request.Headers.Host != null)
                     throw new UnauthorizedAccessException();
-                secret = await transport.vault.ResolveAsync(binding.Id, binding.Purpose, binding.Target, request.RequestUri, token);
+                secret = await transport.vault.ResolveAsync(binding.Id ?? transport.vault.RequestedMcp(binding.Target, request.RequestUri), binding.Purpose, binding.Target, request.RequestUri, token);
                 owner?.TraceCredential(binding.Purpose, start, "authorized");
             }
             catch (OperationCanceledException) { owner?.TraceCredential(binding.Purpose, start, "cancelled"); throw; }

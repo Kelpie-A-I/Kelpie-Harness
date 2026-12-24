@@ -3,12 +3,13 @@ using System.Text.Json.Serialization;
 using Kelpie;
 using Kelpie.Providers;
 using Kelpie.Runtime;
+using Kelpie.Runtime.Credentials;
 
 internal sealed record Binding(Uri Endpoint, string Tool, JsonElement Arguments, bool ReadOnly = false,
     Surface? Surface = null, string? Target = null, bool VerifyDiscovery = false,
     string? Description = null, string? Namespace = null, string? NamespaceDescription = null,
     JsonElement? InputSchema = null, JsonElement? OutputSchema = null, bool DynamicArguments = false,
-    bool ScreenOutput = false, string? DecisionScreeningProvider = null, Guid? CredentialReference = null);
+    bool ScreenOutput = false, string? DecisionScreeningProvider = null, Guid? CredentialReference = null, bool RequestCredential = false);
 internal sealed record SkillFile(string Description, string Path);
 internal sealed record Bindings(Dictionary<string, Binding>? Tools, Dictionary<string, SkillFile>? Skills)
 {
@@ -43,7 +44,7 @@ internal sealed record Bindings(Dictionary<string, Binding>? Tools, Dictionary<s
     public static async Task<List<object>> DiscoverAsync(HttpClient client, CancellationToken token)
     {
         List<object> tools = [];
-        var configured = (Read().Tools ?? []).Where(x => x.Value.Surface == null && x.Value.CredentialReference == null);
+        var configured = (Read().Tools ?? []).Where(x => x.Value.Surface == null && x.Value.CredentialReference == null && !x.Value.RequestCredential);
         foreach (var group in configured.GroupBy(x => Validate(x.Value)))
         {
             var catalog = await new Mcp(client, group.Key).DiscoverAsync(token);
@@ -66,17 +67,24 @@ internal sealed record Bindings(Dictionary<string, Binding>? Tools, Dictionary<s
         return grant with { ScreenOutput = binding.ScreenOutput, DecisionScreeningProvider = binding.DecisionScreeningProvider };
     }
 
-    public static Dictionary<string, Skill> Load(Dictionary<string, ReadGrant> grants, HttpClient client, CredentialClient credentials,
-        Func<Guid, string, Uri, CancellationToken, Task<Guid>> credentialSession)
+    public static Dictionary<string, Skill> Load(Dictionary<string, ReadGrant> grants, HttpClient client, VaultHost vault, List<CredentialTarget> targets)
     {
         Dictionary<string, Skill> skills = new();
         var settings = Read();
         foreach (var (key, binding) in settings.Tools ?? [])
         {
             var endpoint = Validate(binding);
-            var transport = binding.CredentialReference is Guid id ? credentials(id, "mcp", key, endpoint, "Authorization") : client;
-            var mcp = new Mcp(transport, endpoint, binding.CredentialReference is Guid reference
-                ? token => credentialSession(reference, key, endpoint, token) : null);
+            if (binding.RequestCredential)
+            {
+                if (binding.CredentialReference != null || binding.Surface != null || vault.Store == null)
+                    throw new InvalidDataException("A requested credential requires a vault-enabled MCP binding without a fixed reference.");
+                targets.Add(new CredentialTarget("mcp", key, endpoint.AbsoluteUri).Validate());
+            }
+            var transport = binding.RequestCredential ? vault.RequestedMcpClient(key, endpoint) :
+                binding.CredentialReference is Guid id ? vault.Client(id, "mcp", key, endpoint, "Authorization") : client;
+            var mcp = new Mcp(transport, endpoint, binding.RequestCredential
+                ? token => vault.RequestedMcpSession(key, endpoint, token)
+                : binding.CredentialReference is Guid reference ? token => vault.McpSession(reference, key, endpoint, token) : null);
             if (binding.Surface is Surface surface)
             {
                 ArgumentException.ThrowIfNullOrWhiteSpace(binding.Target);

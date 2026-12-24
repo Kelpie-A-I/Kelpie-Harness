@@ -7,7 +7,7 @@ using System.Text.Json;
 
 namespace Kelpie.Runtime.Credentials;
 
-public sealed record CredentialInfo(Guid Id, string Name, string Project, string Purpose, string Target, string Endpoint, bool Revoked = false);
+public sealed record CredentialInfo(Guid Id, string Name, string Project, string Purpose, string Target, string Endpoint, bool Revoked = false, string[]? Fields = null);
 
 internal sealed class VaultStorage : IDisposable
 {
@@ -16,7 +16,7 @@ internal sealed class VaultStorage : IDisposable
     private readonly string domain;
     private readonly FileStream owner;
     private const UnixFileMode PrivateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-    private const int MaxFile = 16384;
+    private const int MaxFile = 49152;
 
     internal VaultStorage(string path, string environment, ReadOnlySpan<byte> masterKey, IEnumerable<string> excluded)
     {

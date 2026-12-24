@@ -158,7 +158,10 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
         }
         var archive = Environment.GetEnvironmentVariable("KELPIE_ARCHIVE") is string pathRoot
             ? new ToolArchive(pathRoot, sandbox.Root) : null;
-        var skills = Bindings.Load(grants, client, vault.Client, vault.McpSession);
+        var targets = vault.RequestTargets();
+        var skills = Bindings.Load(grants, client, vault, targets);
+        if (vault.Store is { } store && targets.Count > 0)
+            grants.Add("vault/request", store.BindRequestTool(targets));
         if (controlSession.HasValue)
         {
             var lease = control.Find(controlSession.Value);

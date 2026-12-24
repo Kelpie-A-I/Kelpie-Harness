@@ -30,12 +30,13 @@ internal static class Functions
                 "ask_user" => "question",
                 "codemode" => "code",
                 "tool_search" => "query",
+                "request_credential" => "purpose target endpoint fields?",
                 _ when pair.Key.StartsWith("mcp__") => "",
                 "read" when tools.ContainsKey("ls") => "resource? path? offset? limit?",
                 _ => "resource"
             };
             var parts = fields.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            var properties = parts.ToDictionary(x => x.TrimEnd('?'), x => new
+            var properties = parts.ToDictionary(x => x.TrimEnd('?'), x => x == "fields?" ? (object)new { type = "array", items = new { type = "string" } } : new
             {
                 type = x is "timeout?" or "limit?" or "offset?" ? "integer" : "string"
             });
@@ -56,7 +57,7 @@ internal static class Functions
         "codemode" => new { code = call.Resource },
         "ask_user" => new { question = call.Resource },
         "tool_search" => new { query = call.Resource },
-        "subagent" or "subagent_start" or "subagent_send" or "subagent_wait" or "subagent_report" or "subagent_inbox" or "subagent_status" or "subagent_profiles" or "bash" or "shell" or "powershell" or "write" or "edit" or "verify_text" or "todo" or "ls" or "find" or "grep" or "semantic_find" or "control_act" or "control_observe" when call.Resource.StartsWith('{')
+        "subagent" or "subagent_start" or "subagent_send" or "subagent_wait" or "subagent_report" or "subagent_inbox" or "subagent_status" or "subagent_profiles" or "bash" or "shell" or "powershell" or "write" or "edit" or "verify_text" or "todo" or "ls" or "find" or "grep" or "semantic_find" or "control_act" or "control_observe" or "request_credential" when call.Resource.StartsWith('{')
             => JsonSerializer.Deserialize<JsonElement>(call.Resource),
         "read" when call.Resource.StartsWith('{') && IsFileRequest(call.Resource)
             => JsonSerializer.Deserialize<JsonElement>(call.Resource),

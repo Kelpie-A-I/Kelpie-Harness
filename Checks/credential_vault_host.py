@@ -41,7 +41,7 @@ class Upstream(BaseHTTPRequestHandler):
             return
         req = json.loads(raw)
         self.server.calls.append(name)
-        if name == "/mcp":
+        if name in ("/mcp", "/new-mcp"):
             op = req["method"]
             supplied = self.headers.get("Mcp-Session-Id")
             if op == "initialize":
@@ -101,6 +101,29 @@ class Upstream(BaseHTTPRequestHandler):
                 return
             if prompt == "Delegate once." and not any(m["role"] == "tool" for m in messages[last + 1:]):
                 message = {"content": "", "tool_calls": [{"function": {"name": "subagent", "arguments": {"profile": "explorer", "task": "Inspect the fixture."}}}]}
+            if prompt.startswith("Request fresh") or prompt.startswith("Request bundle"):
+                tools = [m for m in messages[last + 1:] if m["role"] == "tool"]
+                fields = ["Login", "Senha", "Chave de API"] if prompt.startswith("Request bundle") else ["Chave de API"]
+                if not tools:
+                    assert any(t["function"]["name"] == "request_credential" and
+                               t["function"]["parameters"]["properties"]["fields"]["type"] == "array"
+                               for t in req["tools"])
+                    message = {"content": "", "tool_calls": [{"function": {"name": "request_credential", "arguments": {
+                        "purpose": "mcp", "target": "fresh", "endpoint": self.server.base + "/new-mcp", "fields": fields}}}]}
+                elif "credentialReference" not in json.dumps(tools):
+                    message = {"content": "request unavailable"}
+                elif prompt.startswith("Request fresh") and len(tools) == 1:
+                    message = {"content": "", "tool_calls": [{"function": {"name": "mcp__fresh", "arguments": {}}}]}
+                elif prompt.startswith("Request fresh") and "connector result" not in json.dumps(tools):
+                    message = {"content": "connector unavailable"}
+                else:
+                    message = {"content": "request accepted"}
+            if prompt == "Use fresh without request.":
+                tools = [m for m in messages[last + 1:] if m["role"] == "tool"]
+                if not tools:
+                    message = {"content": "", "tool_calls": [{"function": {"name": "mcp__fresh", "arguments": {}}}]}
+                elif "connector result" not in json.dumps(tools):
+                    message = {"content": "connector unavailable"}
             if prompt == "Use connector.":
                 tools = [m for m in messages[last + 1:] if m["role"] == "tool"]
                 if not tools:
@@ -127,10 +150,11 @@ class Contract:
     def __init__(self, root, server, dotnet, host, cert):
         self.root, self.server, self.dotnet, self.host = root, server, dotnet, host
         self.base = "https://127.0.0.1:" + str(server.server_port)
+        self.server.base = self.base
         self.session = secrets.token_hex(26)
         self.admin = secrets.token_hex(32)
         self.master = base64.b64encode(secrets.token_bytes(32)).decode()
-        self.server.tokens = {p: secrets.token_hex(20) for p in ["/chat", "/mcp", "/decision", "/sse"]}
+        self.server.tokens = {p: secrets.token_hex(20) for p in ["/chat", "/mcp", "/decision", "/sse", "/new-mcp"]}
         self.server.forbidden = [*self.server.tokens.values(), self.admin, self.session, self.master]
         self.server.calls, self.server.errors = [], []
         self.server.remote_sessions, self.server.remote_ids, self.server.tool_ids = {}, [], []
@@ -267,7 +291,9 @@ class Contract:
         (self.root / "decisions.json").write_text(json.dumps({"advisor": {"Provider": "custom", "Model": "test",
             "Endpoint": self.base + "/decision", "CredentialReference": refs["/decision"]}}))
         (self.root / "bindings.json").write_text(json.dumps({"Tools": {"lookup": {"Endpoint": self.base + "/mcp",
-            "Tool": "lookup", "Arguments": {}, "ReadOnly": True, "CredentialReference": refs["/mcp"]}}}))
+            "Tool": "lookup", "Arguments": {}, "ReadOnly": True, "CredentialReference": refs["/mcp"]},
+            "fresh": {"Endpoint": self.base + "/new-mcp", "Tool": "lookup", "Arguments": {},
+                      "ReadOnly": True, "RequestCredential": True}}}))
         assert self.request("GET", "/sessions/mcp/tools", 200, self.session) == []
         assert not self.server.calls
         assert len(self.request("GET", vault, 200, self.admin)) == 4
@@ -373,6 +399,87 @@ class Contract:
             fresh_handle = self.server.tool_ids[-1]
             assert fresh_handle not in (owner_handle, previous_handle)
             assert send(separate, "Use connector.", 200) == "vault-ready" and self.server.tool_ids[-1] == fresh_handle
+        def enrolled(sid):
+            rows = self.request("GET", vault + "/requests/new", 200, self.admin)
+            return next((r for r in rows if r["session"] == sid), None)
+
+        def start_enrollment(pool, name, expected=200):
+            sid = session("sample")
+            self.request("PUT", path + "/sessions/" + sid, 204, self.admin)
+            future = pool.submit(send, sid, name, expected)
+            request = self.wait_for(lambda: enrolled(sid))
+            route = vault + "/requests/new/" + sid + "/" + request["id"]
+            header = {"Kelpie-Purpose": request["purpose"], "Kelpie-Target": request["target"],
+                      "Kelpie-Endpoint": request["endpoint"]}
+            return sid, future, request, route, header
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            no_call = self.server.calls.count("/new-mcp")
+            assert send(owner, "Use fresh without request.", 200) == "connector unavailable"
+            sid, future, request, route, header = start_enrollment(pool, "Request fresh credential.")
+            assert request["fields"] == ["Chave de API"]
+            assert self.request("GET", "/vault/other/requests/new", 200, self.admin) == []
+            snapshot = self.wait_for(lambda: next((p for p in self.request("GET", "/sessions/" + sid, 200, self.session)["pendingInteractions"]
+                                                   if p["kind"] == "credential_request"), None))
+            assert snapshot["credentialRequest"]["id"] == request["id"] and snapshot["id"] == request["id"]
+            assert snapshot["credentialRequest"]["endpoint"] == self.base + "/new-mcp"
+            token = self.server.tokens["/new-mcp"].encode()
+            self.request("POST", "/sessions/" + sid, 409, self.session,
+                         {"kind": "reply", "text": token.decode(), "interaction": request["id"]})
+            self.request("PUT", route, 401, self.session, token, header)
+            self.request("PUT", route + "?agent=" + str(uuid4()), 403, self.admin, token, header)
+            self.request("PUT", route.replace(sid, owner), 403, self.admin, token, header)
+            self.request("PUT", route, 403, self.admin, token, header | {"Kelpie-Endpoint": self.base + "/mcp"})
+            self.request("PUT", route, 400, self.admin, {"wrong": token.decode()}, header)
+            assert self.server.calls.count("/new-mcp") == no_call and not future.done()
+            credential = self.request("PUT", route, 201, self.admin, {"Chave de API": token.decode()}, header)["credentialReference"]
+            assert future.result(timeout=12) == "request accepted"
+            assert self.server.calls.count("/new-mcp") > no_call and not enrolled(sid)
+            after = self.server.calls.count("/new-mcp")
+            assert send(owner, "Use fresh without request.", 200) == "connector unavailable"
+            assert self.server.calls.count("/new-mcp") == after
+            self.request("PUT", route, 403, self.admin, token, header)
+            rows = self.request("GET", vault, 200, self.admin)
+            created = next(row for row in rows if row["id"] == credential)
+            assert created["fields"] == ["Chave de API"]
+            snapshot = self.request("GET", "/sessions/" + sid, 200, self.session)
+            assert not snapshot["pendingInteractions"] and credential in json.dumps(snapshot)
+            task = self.request("GET", "/sessions/" + sid + "/tasks?project=sample", 200, self.session)["tasks"][0]
+            events = self.request("GET", "/sessions/" + sid + "/tasks/" + task["id"] + "?project=sample", 200, self.session)["events"]
+            assert any(e["kind"] == "credential_requested" for e in events)
+            assert any(e["kind"] == "credential_resolved" and e["status"] == "authorized" for e in events)
+            assert self.base + "/new-mcp" not in json.dumps(events)
+            self.request("PUT", vault + "/" + credential, 200, self.admin, token)
+            before = self.server.calls.count("/new-mcp")
+            assert send(sid, "Use fresh without request.", 200) == "connector unavailable"
+            assert self.server.calls.count("/new-mcp") == before
+            bun, pending, req, addr, scope = start_enrollment(pool, "Request bundle credential.")
+            values = {label: secrets.token_hex(18) for label in req["fields"]}
+            self.server.forbidden.extend(values.values())
+            before = len(self.request("GET", vault, 200, self.admin))
+            self.request("PUT", addr, 400, self.admin, values | {"Extra": token.decode()}, scope)
+            self.request("PUT", addr, 400, self.admin, {"Login": values["Login"]}, scope)
+            duplicate = ('{"Login":"' + values["Login"] + '","Login":"' + values["Login"] + '","Senha":"' +
+                         values["Senha"] + '","Chave de API":"' + values["Chave de API"] + '"}').encode()
+            self.request("PUT", addr, 400, self.admin, duplicate, scope | {"Content-Type": "application/json"})
+            self.request("PUT", addr, 400, self.admin, token, scope)
+            assert len(self.request("GET", vault, 200, self.admin)) == before and not pending.done()
+            bundle_id = self.request("PUT", addr, 201, self.admin, values, scope)["credentialReference"]
+            assert pending.result(timeout=12) == "request accepted"
+            after = self.request("GET", vault, 200, self.admin)
+            assert len(after) == before + 1 and next(x for x in after if x["id"] == bundle_id)["fields"] == req["fields"]
+            self.request("PUT", vault + "/" + bundle_id, 409, self.admin, token)
+            self.request("PUT", addr, 403, self.admin, values, scope)
+            declined, decline_run, decline, decline_addr, decline_scope = start_enrollment(pool, "Request bundle denied.")
+            self.request("DELETE", decline_addr, 204, self.admin, headers=decline_scope)
+            assert decline_run.result(timeout=12) == "request unavailable"
+            self.request("PUT", decline_addr, 403, self.admin, values, decline_scope)
+            cancelled, cancel_run, cancel_req, cancel_addr, cancel_scope = start_enrollment(pool, "Request bundle cancelled.", 499)
+            self.request("POST", "/sessions/" + cancelled, 204, self.session, {"kind": "cancel"})
+            cancel_run.result(timeout=12)
+            self.request("PUT", cancel_addr, 403, self.admin, values, cancel_scope)
+            assert len(self.request("GET", vault, 200, self.admin)) == before + 1
+        print("PASS authenticated Host: agent credential enrollment, private single and multi-field submission, deny, cancel, replay, actor/project/endpoint scope")
         rotated = secrets.token_hex(21)
         self.server.forbidden.append(rotated)
         self.request("PUT", path, 200, self.admin, rotated.encode())

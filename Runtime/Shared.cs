@@ -5,6 +5,7 @@ namespace Kelpie.Runtime;
 
 public sealed record Interaction(Guid Id, string Kind, string Text, string? Tool = null, Guid? SubagentId = null)
 {
+    public Credentials.NewCredentialRequest? CredentialRequest { get; init; }
     internal ReadCall? TraceCall { get; init; }
     internal Guid? TraceParent { get; init; }
     internal long? TraceStarted { get; init; }
@@ -162,6 +163,25 @@ public sealed partial class Conversation
             interactionLock.Release();
             Publish(new("interaction_closed", id.ToString()), null);
         }
+    }
+
+    internal void OpenCredentialRequest(Credentials.NewCredentialRequest request)
+    {
+        var prompt = new Interaction(request.Id, "credential_request", "Provide a new credential using the private vault administrator channel.",
+            "request_credential", request.Agent)
+        {
+            CredentialRequest = request, TraceParent = ExecutionTrace.Current,
+            TraceStarted = System.Diagnostics.Stopwatch.GetTimestamp()
+        };
+        if (!prompts.TryAdd(prompt.Id, prompt)) throw new InvalidOperationException("Duplicate interaction.");
+        Publish(null, prompt);
+    }
+
+    internal void CloseCredentialRequest(Guid id, string status)
+    {
+        if (prompts.TryRemove(id, out var resolved))
+            lock (sync) taskScope.Value?.InteractionEnded(resolved, status);
+        Publish(new("interaction_closed", id.ToString()), null);
     }
 
     public void SetMode(ActionMode mode)

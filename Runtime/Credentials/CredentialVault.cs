@@ -50,12 +50,15 @@ public sealed partial class CredentialVault : IDisposable
             .Where(v => v.Project == project).OrderBy(v => v.Name, StringComparer.Ordinal).ToArray();
     });
 
-    public CredentialInfo Create(string project, string name, string purpose, string target, Uri endpoint, byte[] value) => Locked(() =>
+    public CredentialInfo Create(string project, string name, string purpose, string target, Uri endpoint, byte[] value) =>
+        CreateEntry(project, name, purpose, target, endpoint, value, null);
+
+    private CredentialInfo CreateEntry(string project, string name, string purpose, string target, Uri endpoint, byte[] value, string[]? fields) => Locked(() =>
     {
         VaultPolicy.Label(project); VaultPolicy.Label(name); VaultPolicy.Label(target);
         if (purpose is not ("provider" or "decision" or "mcp")) throw new ArgumentException("Unknown credential purpose.");
-        VaultPolicy.Secret(value);
-        var info = new CredentialInfo(Guid.NewGuid(), name, project, purpose, target, VaultPolicy.Destination(endpoint));
+        if (fields is not { Length: > 1 }) VaultPolicy.Secret(value);
+        var info = new CredentialInfo(Guid.NewGuid(), name, project, purpose, target, VaultPolicy.Destination(endpoint), Fields: fields);
         if (storage.All().Take(513).Count() >= 512 || List(project).Any(item => item.Name == name))
             throw new InvalidOperationException("Vault capacity or duplicate name.");
         storage.Write(info, value);
@@ -74,7 +77,8 @@ public sealed partial class CredentialVault : IDisposable
     {
         VaultPolicy.Secret(value);
         using var entry = Own(project, id);
-        if (entry.Info.Revoked) throw new InvalidOperationException("Create a new credential after revocation.");
+        if (entry.Info.Revoked || entry.Info.Fields is { Length: > 1 })
+            throw new InvalidOperationException("Create a new credential after revocation or to replace a bundle.");
         storage.Write(entry.Info, value);
         Invalidate(id);
         return entry.Info;
@@ -94,7 +98,13 @@ public sealed partial class CredentialVault : IDisposable
         var grant = (id, session.CredentialInstance, agent);
         if (session.Project != project || entry.Info.Revoked || agent == Guid.Empty ||
             allow && grants.Count >= 4096 && !grants.ContainsKey(grant)) throw new UnauthorizedAccessException("Credential access denied.");
-        if (allow) grants.TryAdd(grant, Guid.NewGuid()); else grants.Remove(grant);
+        if (allow) grants.TryAdd(grant, Guid.NewGuid());
+        else
+        {
+            grants.Remove(grant);
+            foreach (var key in requested.Where(x => x.Key.Instance == grant.Item2 && x.Key.Agent == agent && x.Value == id)
+                .Select(x => x.Key).ToArray()) requested.Remove(key);
+        }
         if (pending.Remove(grant, out var wait)) wait.Ready.TrySetResult(allow);
         return true;
     });
@@ -102,6 +112,6 @@ public sealed partial class CredentialVault : IDisposable
 
     public void Dispose()
     {
-        lock (gate) { if (closed) return; closed = true; grants.Clear(); foreach (var wait in pending.Values) wait.Ready.TrySetResult(false); pending.Clear(); storage.Dispose(); }
+        lock (gate) { if (closed) return; closed = true; grants.Clear(); requested.Clear(); foreach (var request in enrollments.Values) request.Ready.TrySetResult(null); enrollments.Clear(); foreach (var wait in pending.Values) wait.Ready.TrySetResult(false); pending.Clear(); storage.Dispose(); }
     }
 }

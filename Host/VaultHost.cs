@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Kelpie.Runtime;
 using Kelpie.Runtime.Credentials;
 
@@ -46,6 +47,23 @@ public sealed class VaultHost : IDisposable
     internal Task<Guid> McpSession(Guid id, string target, Uri endpoint, CancellationToken token) =>
         Transport?.PrepareMcpAsync(id, target, endpoint, token) ?? throw new InvalidDataException("A credential binding requires an enabled vault.");
 
+    internal List<CredentialTarget> RequestTargets()
+    {
+        if (Store == null || Environment.GetEnvironmentVariable("KELPIE_VAULT_REQUEST_TARGETS") is not string json) return [];
+        var targets = JsonSerializer.Deserialize<CredentialTarget[]>(json, new JsonSerializerOptions(JsonSerializerDefaults.Web)
+            { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow })
+            ?? throw new InvalidDataException("Invalid credential request targets.");
+        if (targets.Length > 128 || targets.Any(x => x == null || x.Purpose == "mcp"))
+            throw new InvalidDataException("Only provider and decision request targets may be explicitly listed.");
+        return targets.Select(x => x.Validate()).ToList();
+    }
+
+    internal HttpClient RequestedMcpClient(string target, Uri endpoint) =>
+        Transport?.ForRequestedMcp(target, endpoint) ?? throw new InvalidDataException("Vault unavailable.");
+
+    internal Task<Guid> RequestedMcpSession(string target, Uri endpoint, CancellationToken token) =>
+        Transport?.PrepareRequestedMcpAsync(target, endpoint, token) ?? throw new InvalidDataException("Vault unavailable.");
+
     public void Dispose()
     {
         Transport?.Dispose(); Store?.Dispose();
@@ -72,6 +90,24 @@ internal static class VaultApi
             catch (ArgumentException) { return Results.BadRequest("Invalid credential request."); }
         });
         group.MapGet("/requests", (string project) => Results.Ok(vault.Requests(project)));
+        group.MapGet("/requests/new", (string project) => Results.Ok(vault.NewRequests(project)));
+        group.MapMethods("/requests/new/{session:guid}/{request:guid}", ["PUT", "DELETE"],
+            async (string project, Guid session, Guid request, Guid? agent, HttpRequest req, Shared state, CancellationToken ct) =>
+            {
+                if (!state.TryGet(session, out var conversation) || conversation.Project != project) return Results.NotFound();
+                var target = new CredentialTarget(req.Headers["Kelpie-Purpose"].ToString(),
+                    req.Headers["Kelpie-Target"].ToString(), req.Headers["Kelpie-Endpoint"].ToString()).Validate();
+                if (HttpMethods.IsDelete(req.Method))
+                {
+                    vault.DenyRequest(project, request, conversation, agent, target);
+                    return Results.NoContent();
+                }
+                if (string.Equals(req.ContentType, "application/json", StringComparison.OrdinalIgnoreCase))
+                    return await WithFields(req, ct, values =>
+                        Results.Json(new { credentialReference = vault.CompleteFields(project, request, conversation, agent, target, values) }, statusCode: 201));
+                return await WithSecret(req, ct, bytes =>
+                    Results.Json(new { credentialReference = vault.CompleteRequest(project, request, conversation, agent, target, bytes) }, statusCode: 201));
+            });
         group.MapGet("", (string project) => Results.Ok(vault.List(project)));
         group.MapPost("", (string project, HttpRequest req, CancellationToken ct) => WithSecret(req, ct, bytes =>
         {
@@ -94,6 +130,49 @@ internal static class VaultApi
             });
     }
 
+    private static async Task<IResult> WithFields(HttpRequest req, CancellationToken ct, Func<Dictionary<string, byte[]>, IResult> use)
+    {
+        if (req.ContentLength is not (>= 2 and <= 100000)) return Results.StatusCode(413);
+        var bytes = new byte[(int)req.ContentLength.Value];
+        Dictionary<string, byte[]> values = new(StringComparer.Ordinal);
+        try
+        {
+            await req.Body.ReadExactlyAsync(bytes.AsMemory(), ct);
+            ReadFields(bytes, values);
+            ct.ThrowIfCancellationRequested();
+            return use(values);
+        }
+        catch (JsonException) { return Results.BadRequest("Invalid credential fields."); }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(bytes);
+            foreach (var value in values.Values) CryptographicOperations.ZeroMemory(value);
+        }
+    }
+
+    private static void ReadFields(ReadOnlySpan<byte> body, Dictionary<string, byte[]> values)
+    {
+        var reader = new Utf8JsonReader(body);
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) throw new JsonException();
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+        {
+            if (reader.TokenType != JsonTokenType.PropertyName || reader.ValueSpan.Length > 288 || values.Count >= 4)
+                throw new JsonException();
+            var name = reader.GetString()!;
+            if (values.ContainsKey(name) || !reader.Read() || reader.TokenType != JsonTokenType.String)
+                throw new JsonException();
+            var buffer = new byte[4096];
+            try
+            {
+                int length = reader.CopyString(buffer);
+                if (length == 0) throw new JsonException();
+                values.Add(name, buffer.AsSpan(0, length).ToArray());
+            }
+            finally { CryptographicOperations.ZeroMemory(buffer); }
+        }
+        if (reader.TokenType != JsonTokenType.EndObject || reader.Read()) throw new JsonException();
+    }
+
     private static async Task<IResult> WithSecret(HttpRequest req, CancellationToken ct, Func<byte[], IResult> use)
     {
         if (!string.Equals(req.ContentType, "application/octet-stream", StringComparison.OrdinalIgnoreCase))
@@ -103,6 +182,7 @@ internal static class VaultApi
         try
         {
             await req.Body.ReadExactlyAsync(bytes.AsMemory(), ct);
+            ct.ThrowIfCancellationRequested();
             return use(bytes);
         }
         finally { CryptographicOperations.ZeroMemory(bytes); }

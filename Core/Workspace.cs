@@ -121,12 +121,13 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
     {
         "control/observe" => "control_observe",
         "control/act" => "control_act",
+        "vault/request" => "request_credential",
         _ when key.StartsWith("mcp/", StringComparison.Ordinal) => "mcp__" + CatalogFormatter.SanitizeIdentifier(key[4..]),
         _ => null
     };
 
     private static bool BoundTool(string name) =>
-        name is "control_observe" or "control_act" || name.StartsWith("mcp__", StringComparison.Ordinal);
+        name is "control_observe" or "control_act" or "request_credential" || name.StartsWith("mcp__", StringComparison.Ordinal);
 
     internal static string? NamespaceOf(string key, ReadGrant grant)
     {

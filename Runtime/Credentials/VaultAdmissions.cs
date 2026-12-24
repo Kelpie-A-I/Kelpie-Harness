@@ -16,6 +16,7 @@ public sealed partial class CredentialVault
 
     private void Invalidate(Guid id)
     {
+        foreach (var key in requested.Where(x => x.Value == id).Select(x => x.Key).ToArray()) requested.Remove(key);
         foreach (var key in grants.Keys.Where(x => x.Credential == id).ToArray()) grants.Remove(key);
         foreach (var key in pending.Keys.Where(x => x.Credential == id).ToArray())
             if (pending.Remove(key, out var wait)) wait.Ready.TrySetResult(false);
@@ -24,7 +25,7 @@ public sealed partial class CredentialVault
     private VaultStorage.Entry Match(string project, Guid id, string purpose, string target, Uri endpoint)
     {
         var entry = Own(project, id);
-        if (!entry.Info.Revoked && entry.Info.Purpose == purpose && entry.Info.Target == target &&
+        if (!entry.Info.Revoked && entry.Info.Fields is not { Length: > 1 } && entry.Info.Purpose == purpose && entry.Info.Target == target &&
             entry.Info.Endpoint == VaultPolicy.Destination(endpoint)) return entry;
         entry.Dispose();
         throw new CredentialAccessDeniedException();

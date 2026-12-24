@@ -10,7 +10,7 @@ internal sealed class TaskTrace(Guid id, ActionMode mode)
         "read", "write", "edit", "verify_text", "ls", "grep", "find", "semantic_find", "bash", "powershell", "shell",
         "codemode", "code", "ask_user", "question", "skill", "recall", "todo", "subagent", "subagent_start", "subagent_wait",
         "subagent_send", "subagent_inbox", "subagent_report", "subagent_status", "subagent_profiles", "control_observe",
-        "control_act", "tool_search"
+        "control_act", "tool_search", "request_credential"
     };
     private sealed record PendingTool(Guid? Owner, string? Name, ExecutionTrace Trace);
     private sealed record Worker(ExecutionTrace Trace, Guid Handoff, long? QueuedAt);
@@ -40,7 +40,7 @@ internal sealed class TaskTrace(Guid id, ActionMode mode)
             var stamp = new ExecutionTrace(prompt.Id, prompt.TraceParent, prompt.TraceStarted);
             if (interactions.Count < EventCapacity) interactions[prompt.Id] = stamp;
             else gaps++;
-            Append(prompt.Kind == "approval" ? "approval_requested" : "question_requested", tool: Tool(prompt.Tool),
+            Append(InteractionKind(prompt.Kind, true), tool: Tool(prompt.Tool),
                 interactionId: prompt.Id, child: prompt.SubagentId, callId: prompt.TraceParent,
                 span: Span(stamp, prompt.Kind, prompt.SubagentId, "waiting", Tool(prompt.Tool)));
             return;
@@ -198,6 +198,13 @@ internal sealed class TaskTrace(Guid id, ActionMode mode)
         Append("subagent_handoff_end", child: child, status: status, elapsed: span.DurationMs, span: span);
     }
 
+    private static string InteractionKind(string kind, bool opened) => kind switch
+    {
+        "credential_request" => opened ? "credential_requested" : "credential_resolved",
+        "approval" => opened ? "approval_requested" : "approval_resolved",
+        _ => opened ? "question_requested" : "question_resolved"
+    };
+
     internal void InteractionEnded(Interaction prompt, string status)
     {
         if (finished != null) return;
@@ -205,7 +212,7 @@ internal sealed class TaskTrace(Guid id, ActionMode mode)
         if (!found) gaps++;
         var span = Span((begun ?? new(prompt.Id, prompt.TraceParent, prompt.TraceStarted))
             with { Ended = Stopwatch.GetTimestamp() }, prompt.Kind, prompt.SubagentId, status, Tool(prompt.Tool));
-        Append(prompt.Kind == "approval" ? "approval_resolved" : "question_resolved", tool: Tool(prompt.Tool),
+        Append(InteractionKind(prompt.Kind, false), tool: Tool(prompt.Tool),
             child: prompt.SubagentId, interactionId: prompt.Id, status: status, callId: prompt.TraceParent,
             elapsed: span.DurationMs, span: span);
     }
