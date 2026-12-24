@@ -164,6 +164,8 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
                 grant.Metadata?.InputSchema ?? (grant.ExecuteWithArguments == null ? EmptyObjectSchema : null),
                 grant.Metadata?.OutputSchema);
         }
+        foreach (var pair in result.ToArray())
+            result[pair.Key] = pair.Value with { Contract = ScriptToolContracts.Describe(pair.Value, Isolation.Root != null) };
         return result;
     }
 

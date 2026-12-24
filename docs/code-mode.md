@@ -26,11 +26,17 @@ identity, disabled function, interrupted stream or repeated call ID is not
 recovered by this path. A rejected ID remains reserved in canonical history;
 a corrected request must use a new ID. This does not retry any tool automatically.
 
-Compiler diagnostics can be corrected without repeating operations when the
-host observed no brokered requests. A script that fails after requesting
-operations may already have caused effects; check their outcomes rather than
-assuming rollback. The trace records the fixed failure category, not the
-script or raw diagnostics. Distinguish a functionally corrected task from a
+Compiler diagnostics include the compiler code, physical script line and column
+when available, known BCL source/target types, and fixed correction guidance.
+They do not echo raw diagnostic arguments, user-defined identifiers or mapped
+filenames. Fix compile errors before dispatch; a failed compile never starts
+brokered operations. A runtime, deadline or protocol failure includes a bounded
+summary of observed tool outcomes (returned success, returned failure or blocked,
+or no confirmed result). These are broker receipts, not proof of rollback or
+external effect state. Verify effects before repeating writes or external
+actions; there is no automatic replay. The trace records the fixed failure
+category and existing nested spans, not raw diagnostics, scripts or arguments.
+Distinguish a functionally corrected task from a
 strict run with no failed tool attempts; this recovery never changes a failed
 attempt to success.
 
@@ -57,7 +63,29 @@ The host must configure a workspace for file tools. Without one, a script
 can still use the authorized catalog. Typed Find, Grep, Ls, Write and Edit
 helpers are described only when the effective catalog allows them. MCP
 guidance appears only when MCP tools are accessible; use the exact advertised
-name and inspect its contract before calling.
+name and inspect its contract before calling. The catalog's bounded C# contracts
+are derived from the available tool names, the broker result conversion and
+declared schemas; the same contract is available in `DescribeTool(name)`,
+`ListTools()` and `SearchTools(query)`. A lookup does not invoke the tool.
+
+`Tools.Call` always returns `Task<JsonElement>`; awaiting it yields a
+`JsonElement`, not a C# string or an arbitrary CLR object. For text, inspect
+`ValueKind` and use `GetString()` on a string element. For structured values
+use `TryGetProperty` or `GetProperty` only on an object with a known field.
+MCP results are parsed JSON where possible, otherwise a string element;
+declared output schemas describe expected structure but are not validated by
+the broker. Missing schemas mean an unknown shape, not a generated return type.
+`Tools.Read`, `Grep` and `Ls` await to strings, and `Find` awaits to
+`string[]`. File mutation helpers await to a JSON string receipt; simply
+await them when the return value is not needed.
+
+```csharp
+string source = await Tools.Read("note");
+JsonElement receipt = await Tools.Call("read", "note");
+if (receipt.ValueKind == JsonValueKind.String)
+    Text(receipt.GetString());
+return source.Length;
+```
 
 ```csharp
 var note = await Tools.Read("note");
@@ -87,8 +115,8 @@ summaries (`mcp__<server>` with tool counts and bounded descriptions) to keep
 the prompt prefix stable for caching. In `CodeExposure.Only`, the inline tool
 list is also bounded with an explicit `+N more tools omitted` hint pointing to
 `SearchTools`, `DescribeTool`, and `ListTools`. Inside Code Mode, the worker
-catalog carries real `description`, `namespace`, `inputSchema`, and
-`outputSchema` metadata so scripts can discover and invoke tools cleanly. MCP
+catalog carries real `description`, `namespace`, `inputSchema`,
+`outputSchema` metadata and a bounded `contract` summary so scripts can discover and invoke tools cleanly. MCP
 results drop `_meta` recursively and prefer `structuredContent` when present;
 dynamic MCP calls validate arguments against `inputSchema` and return schema
 hints on error. Unavailable or denied operations throw inside the script. Await

@@ -31,24 +31,32 @@ internal static class CodeModeHelp
         return relevant == null ? "?" : relevant.Value ? "yes" : "no";
         """;
 
-    internal static string Describe(DecisionEngine? engine, IReadOnlyDictionary<string, string>? catalog = null, bool hasMcp = false)
+    internal static string Describe(DecisionEngine? engine, IReadOnlyDictionary<string, string>? catalog = null, bool hasMcp = false, IEnumerable<ScriptToolInfo>? contracts = null)
     {
         string tools = "Call codemode with exactly one JSON property code (string), a C# async method body without Markdown fences. Keep scripts short and direct. " +
-            "Task<string> Tools.Read(string path); Task<JsonElement> Tools.Call(string name, object? args = null). " +
+            "Await every tool call. Tools.Call(string name, object? args = null) returns Task<JsonElement>, not Task<string>. " +
+            "Use var value = await Tools.Call(name, args); inspect value.ValueKind. For a JSON string use value.GetString(); " +
+            "for an object use TryGetProperty or GetProperty only for a known field. ToString displays a value, not a typed conversion. " +
             "A failed script can have completed earlier brokered operations; verify their results before repeating writes or external actions. " +
             "AllTools, Namespaces, ListTools(ns?), SearchTools(query, limit?, ns?), DescribeTool(name), DescribeNamespace(name), Text(value), Store(key, value), Load<T>(key) and return. " +
             "For a collection, read each input once in a single loop. Never sample a key in a separate script when reads are limited. Process all items and return the requested final format in the same script. " +
             "If a result is uncertain, include the relevant source text in the script output instead of a placeholder. " +
             "No direct host filesystem or network. Example for lengths (replace keys and transformation): " + ReadExample;
+        var helpers = ScriptToolContracts.HelperSignatures(catalog).ToArray();
+        if (helpers.Length > 0) tools += "\nTyped workspace helpers (same permissions as Tools.Call): " + string.Join("; ", helpers) + ".";
+        if (catalog?.ContainsKey("write") == true || catalog?.ContainsKey("edit") == true)
+            tools += "\nAwait file mutations without assigning if you only need the effect. Their JsonElement is a string receipt, not a bool or string variable.";
+        if (catalog?.ContainsKey("edit") == true)
+            tools += " Example: await Tools.Edit(path, oldText, newText); or string? receipt = (await Tools.Edit(path, oldText, newText)).GetString().";
+        else if (catalog?.ContainsKey("write") == true)
+            tools += " Example: await Tools.Write(path, content); or string? receipt = (await Tools.Write(path, content)).GetString().";
         if (hasMcp)
-            tools += "\nUse Tools.Read for read resources or files, not MCP. Call MCP tools with their exact advertised name via Tools.Call; if arguments are unclear, use DescribeTool or DescribeNamespace before calling.";
-        var helpers = new List<string>();
-        if (catalog?.ContainsKey("find") == true) helpers.Add("Task<string[]> Tools.Find(string pattern, string path = \".\")");
-        if (catalog?.ContainsKey("grep") == true) helpers.Add("Task<string> Tools.Grep(string pattern, string path = \".\")");
-        if (catalog?.ContainsKey("ls") == true) helpers.Add("Task<string> Tools.Ls(string path = \".\")");
-        if (catalog?.ContainsKey("write") == true) helpers.Add("Task<JsonElement> Tools.Write(string path, string content)");
-        if (catalog?.ContainsKey("edit") == true) helpers.Add("Task<JsonElement> Tools.Edit(string path, string oldText, string newText)");
-        if (helpers.Count > 0) tools += "\nTyped workspace helpers (same permissions as Tools.Call): " + string.Join("; ", helpers) + ".";
+        {
+            tools += "\nUse Tools.Read for read resources or files, not MCP. Call MCP tools with their exact advertised name via Tools.Call; " +
+                "if arguments are unclear, use DescribeTool or DescribeNamespace before calling. MCP returns parsed JSON or a string element; declared output schemas are not validated. " +
+                "DescribeTool(name) returns JsonElement?; use Text(DescribeTool(name)) to inspect its contract and schemas without invoking the tool.";
+            if (contracts != null) tools += ScriptToolContracts.DeferredSummary(contracts);
+        }
         if (engine == null) return tools;
         var operations = engine.Capabilities.Operations;
         var help = tools + "\nOptional, host-authorized decision callbacks. " +

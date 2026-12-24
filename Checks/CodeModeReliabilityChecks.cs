@@ -307,6 +307,7 @@ internal static class CodeModeReliabilityChecks
         var rejected = await directWorkspace.ExecuteAsync(new("replay", "codemode", Script) { RejectedCodeArgumentBytes = 1 }, default);
         check(!rejected.Success && observed == 0 && attempted == 0,
             "A rejection marker cannot become an executable broker replay even with nonempty code");
+        await CodeModeTypedChecks.Run(check);
     }
 
     internal static async Task Native(Action<bool, string> check, CancellationToken token)
@@ -353,10 +354,68 @@ internal static class CodeModeReliabilityChecks
             """await Tools.Call("mcp__fixture_effect", new {}); throw new InvalidOperationException("synthetic runtime failure");"""), token);
         check(!runtime.Success && operations == 1 && approvalsForErrors == 1 &&
             runtime.FailureSource == "code_mode_runtime_invalid_operation" &&
-            runtime.Text.Contains("Verify their outcomes before repeating writes or external actions.", StringComparison.Ordinal),
+            runtime.Text.Contains("Verify their outcomes before repeating writes or external actions.", StringComparison.Ordinal) &&
+            runtime.Text.Contains("mcp__fixture_effect: returned success x1", StringComparison.Ordinal),
             "Native runtime failure reports possible prior effects without replaying them");
 
+        await CodeModeTypedChecks.Native(check, token);
+        await NativeCompilerRecovery(check, token);
         await NativeFiles(check, token);
+    }
+
+    private static async Task NativeCompilerRecovery(Action<bool, string> check, CancellationToken token)
+    {
+        const string marker = "PrivateTypedRecoveryFixture";
+        const string invalid = """
+            string PrivateTypedRecoveryFixture = await Tools.Call("mcp__fixture_effect", new {});
+            return PrivateTypedRecoveryFixture;
+            """;
+        const string corrected = """
+            JsonElement value = await Tools.Call("mcp__fixture_effect", new {});
+            return value.ValueKind == JsonValueKind.String ? value.GetString() : value.ToString();
+            """;
+        int effects = 0;
+        bool compileReceipt = false, correctedReceipt = false;
+        using var wire = new Wire((number, body) =>
+        {
+            if (number == 1) return Call(JsonSerializer.Serialize(new { code = invalid }), "compile-rejected");
+            if (number == 2)
+            {
+                compileReceipt = effects == 0 && Pair(body, "compile-rejected", false) &&
+                    body.Contains("CS0029 at script line 1", StringComparison.Ordinal) &&
+                    body.Contains("JsonElement to string", StringComparison.Ordinal) &&
+                    body.Contains("No brokered operations were requested.", StringComparison.Ordinal);
+                return Call(JsonSerializer.Serialize(new { code = corrected }), "compile-corrected");
+            }
+            if (number == 3)
+            {
+                correctedReceipt = Pair(body, "compile-corrected", true) && effects == 1;
+                return Final("done");
+            }
+            throw new InvalidDataException();
+        });
+        using var client = new HttpClient(wire);
+        var grants = new Dictionary<string, ReadGrant>
+        {
+            ["mcp/fixture/effect"] = new(_ => { effects++; return Task.FromResult("effect"); }, false, Mutates: true)
+                { McpTool = new("fixture", "effect") }
+        };
+        var conversation = new Conversation("typed-recovery", Catalog(client), grants, ApprovalMode.FullAccess);
+        var registry = new Shared();
+        registry.Open(conversation);
+        string final = await conversation.RunAsync("Execute the authorized synthetic operation once", new(CodeMode: CodeExposure.Only,
+            MaxTurns: 3, MaxCalls: 2), token);
+        var results = conversation.Agent.History.OfType<Result>().ToArray();
+        var task = registry.ObserveSession("typed-recovery", conversation.Id)!.Tasks.Single();
+        var timeline = registry.ObserveTask("typed-recovery", conversation.Id, task.Id, 0, 256)!;
+        var failed = timeline.Events.Single(e => e.Kind == "tool_result" && e.Span?.Source == "code_mode_compiler");
+        check(final == "done" && compileReceipt && correctedReceipt && effects == 1 && results.Length == 2 &&
+            !results[0].Success && results[1].Success && !results[0].Text.Contains(marker, StringComparison.Ordinal) &&
+            task.TraceCounts is { UnpairedSpans: 0 } && failed.Status == "failed" && failed.Span?.ParentId != null &&
+            timeline.Events.Count(e => e.Kind == "tool_result" && e.Tool == "mcp__fixture_effect") == 1 &&
+            !JsonSerializer.Serialize(timeline).Contains(marker, StringComparison.Ordinal),
+            "Native session corrects a typed compiler failure before dispatch and executes its corrected effect once; timeline remains safe and strict failure retained");
+        token.ThrowIfCancellationRequested();
     }
 
     private static async Task NativeFiles(Action<bool, string> check, CancellationToken token)

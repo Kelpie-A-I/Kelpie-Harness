@@ -11,7 +11,8 @@ internal sealed record ScriptToolInfo(
     string? Namespace = null,
     string? NamespaceDescription = null,
     JsonElement? InputSchema = null,
-    JsonElement? OutputSchema = null);
+    JsonElement? OutputSchema = null,
+    string? Contract = null);
 
 public sealed record ScriptModel(string Type, string Provider, string Id,
     Func<JsonElement, CancellationToken, Task<JsonElement>>? Run = null);
@@ -55,7 +56,8 @@ internal sealed class CodeMode
         [property: JsonPropertyName("namespace"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Namespace,
         [property: JsonPropertyName("namespaceDescription"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? NamespaceDescription,
         [property: JsonPropertyName("inputSchema"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] JsonElement? InputSchema,
-        [property: JsonPropertyName("outputSchema"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] JsonElement? OutputSchema);
+        [property: JsonPropertyName("outputSchema"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] JsonElement? OutputSchema,
+        [property: JsonPropertyName("contract")] string? Contract);
 
     private static bool TryParseJson(string text, out JsonElement element)
     {
@@ -81,16 +83,17 @@ internal sealed class CodeMode
     {
         await gate.WaitAsync(token);
         var trace = observe == null ? null : new ScriptAttemptTrace();
+        var nestedOutcomes = new ScriptCallOutcomes(catalog);
         try
         {
-            var result = await Execute(call, catalog, models, invoke, token, engine, authorizeDecision, cacheVersion, trace, report);
+            var result = await Execute(call, catalog, models, invoke, token, engine, authorizeDecision, cacheVersion, trace, report, nestedOutcomes);
             if (!result.Success) trace?.Fail("host_rejected");
             return result;
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
             trace?.Fail("timeout");
-            return new(call.Id, false, "Script deadline exceeded.");
+            return new(call.Id, false, "Script deadline exceeded. " + nestedOutcomes.FailureHint());
         }
         catch (OperationCanceledException)
         {
@@ -100,7 +103,7 @@ internal sealed class CodeMode
         catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception or JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
         {
             trace?.Fail("worker_unavailable_or_protocol");
-            return new(call.Id, false, "Code Mode worker unavailable or invalid response.");
+            return new(call.Id, false, "Code Mode worker unavailable or invalid response. " + nestedOutcomes.FailureHint());
         }
         finally
         {
@@ -112,7 +115,7 @@ internal sealed class CodeMode
     private async Task<Result> Execute(ReadCall call, IReadOnlyDictionary<string, ScriptToolInfo> catalog,
         IReadOnlyList<ScriptModel> models, Func<ReadCall, CancellationToken, Task<Result>> invoke,
         CancellationToken token, DecisionEngine? engine,
-        Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision, Func<string?>? cacheVersion, ScriptAttemptTrace? trace, Func<Activity, Task>? report)
+        Func<ScriptDecisionRequest, CancellationToken, ValueTask<bool>>? authorizeDecision, Func<string?>? cacheVersion, ScriptAttemptTrace? trace, Func<Activity, Task>? report, ScriptCallOutcomes nestedOutcomes)
     {
         bool windows = OperatingSystem.IsWindows() && !WslRunner.Enabled;
         if (!ExecutionRunner.CanIsolateCodeMode())
@@ -189,6 +192,7 @@ internal sealed class CodeMode
             var name = request.GetProperty("name").GetString()!;
             var args = request.GetProperty("args");
             trace?.Request(name);
+            var receipt = nestedOutcomes.Start(name);
             bool ok = false;
             object value = "Invalid tool request.";
             try
@@ -249,9 +253,9 @@ internal sealed class CodeMode
                     ok = result.Success;
                     value = result.Text;
                     if (ok && name == "read") trace?.ReadSucceeded(resource);
-                    if (ok && name is "bash" or "shell" or "powershell" or "tool_search" or "todo" or "verify_text" or "semantic_find")
+                    if (ok && ScriptToolContracts.ResultShape(name) == ScriptResultShape.Json)
                         value = JsonSerializer.Deserialize<JsonElement>(result.Text);
-                    else if (ok && isMcp && TryParseJson(result.Text, out var parsed))
+                    else if (ok && ScriptToolContracts.ResultShape(name) == ScriptResultShape.JsonOrText && TryParseJson(result.Text, out var parsed))
                         value = parsed;
                     else if (!ok && isMcp && info.InputSchema is JsonElement schema &&
                         !result.Text.Contains("inputSchema", StringComparison.Ordinal))
@@ -263,6 +267,7 @@ internal sealed class CodeMode
                 }
             }
             catch (Exception) when (!ct.IsCancellationRequested) { ok = false; value = "Tool failed."; }
+            receipt.Finish(ok);
             await writer.WaitAsync(ct);
             try { await stdin.WriteLineAsync(JsonSerializer.Serialize(new { id, ok, value }).AsMemory(), ct); }
             finally { writer.Release(); }
@@ -275,7 +280,7 @@ internal sealed class CodeMode
                 source, store, decisions = engine != null, decisionCapabilities = engine?.ScriptCapabilities ?? [],
                 catalog = catalog.Values
                     .OrderBy(x => x.Name, StringComparer.Ordinal)
-                    .Select(x => new CatalogEntryDto(x.Name, x.Description, x.Namespace, x.NamespaceDescription, x.InputSchema, x.OutputSchema)),
+                    .Select(x => new CatalogEntryDto(x.Name, x.Description, x.Namespace, x.NamespaceDescription, x.InputSchema, x.OutputSchema, x.Contract)),
                 models = models.Select(x => new { type = x.Type, provider = x.Provider, id = x.Id, name = x.Id })
             };
             await stdin.WriteLineAsync(JsonSerializer.Serialize(input).AsMemory(), ct);
@@ -314,9 +319,8 @@ internal sealed class CodeMode
                     string category = ScriptAttemptTrace.WorkerFailureCategory(message);
                     failureSource = "code_mode_" + category;
                     output += "\nScript error: " + message.GetProperty("error").GetString();
-                    output += category == "compiler" && jobs.Count == 0
-                        ? "\nCompiler diagnostics were reported; correct the C# script. No brokered operations were requested."
-                        : "\nEarlier brokered operations may have completed. Verify their outcomes before repeating writes or external actions.";
+                    if (category == "compiler") output += "\nCorrect the C# script using its declared contracts.";
+                    output += "\n" + nestedOutcomes.FailureHint(category == "compiler");
                 }
                 return new(call.Id, success, output, call.Name) { ArtifactKey = key, FailureSource = failureSource };
             }
