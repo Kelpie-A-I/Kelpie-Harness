@@ -45,7 +45,7 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
     public bool CanUseExternal => !string.IsNullOrWhiteSpace(RemoteName) && !string.IsNullOrWhiteSpace(key)
         && Uri.TryCreate(url, UriKind.Absolute, out var endpoint) && endpoint.Scheme == "https";
 
-    public Dictionary<string, ModelProfile> Models()
+    public Dictionary<string, ModelProfile> Models(bool includeVault = true)
     {
         Dictionary<string, ModelProfile> profiles = [];
         if (CanUseExternal)
@@ -57,11 +57,11 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
         foreach (var (alias, profile) in profiles.ToArray())
             profiles[alias] = profile with { Cache = profile.Cache with { Rates = Rates(alias) } };
         if (Environment.GetEnvironmentVariable("KELPIE_PROFILES") is string file)
-            RemoteProfile.Register(profiles, client, file, Environment.GetEnvironmentVariable, Rates, vault.Client);
+            RemoteProfile.Register(profiles, client, file, Environment.GetEnvironmentVariable, Rates, vault.Client, includeVault);
         return profiles;
     }
 
-    public Dictionary<string, DecisionProfile.Registered> DecisionModels()
+    public Dictionary<string, DecisionProfile.Registered> DecisionModels(bool includeVault = true)
     {
         Dictionary<string, DecisionProfile.Registered> decisions = new(StringComparer.Ordinal);
         if (CanUseSnap)
@@ -77,7 +77,7 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
             decisions["opencode-go-jev"] = new("opencode-go", OpenCodeDecision.ConfiguredModel, (input, output) =>
                 new OpenCodeDecision(client, goKey!) { InputPricePerMillion = input, OutputPricePerMillion = output });
         if (Environment.GetEnvironmentVariable("KELPIE_DECISION_PROFILES") is string file)
-            DecisionProfile.Register(decisions, client, file, Environment.GetEnvironmentVariable, vault.Client);
+            DecisionProfile.Register(decisions, client, file, Environment.GetEnvironmentVariable, vault.Client, includeVault);
         return decisions;
     }
 
@@ -120,7 +120,7 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
     }
 
     public Conversation Open(string project, ApprovalMode mode, bool snap, SandboxScope scope = SandboxScope.Workspace,
-        string? decisionModel = null, Guid? controlSession = null)
+        string? decisionModel = null, Guid? controlSession = null, bool waitForCredentials = false)
     {
         if (!Supports(snap, decisionModel)) throw new ArgumentException("Decision model unavailable or conflicting.");
         string? target = decisionModel ?? (snap ? "snap" : null);
@@ -158,7 +158,7 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
         }
         var archive = Environment.GetEnvironmentVariable("KELPIE_ARCHIVE") is string pathRoot
             ? new ToolArchive(pathRoot, sandbox.Root) : null;
-        var skills = Bindings.Load(grants, client, vault.Client);
+        var skills = Bindings.Load(grants, client, vault.Client, vault.McpSession);
         if (controlSession.HasValue)
         {
             var lease = control.Find(controlSession.Value);
@@ -180,7 +180,7 @@ public sealed class Configuration(HttpClient client, SubagentProfileStore subage
         var conversation = new Conversation(project, new ModelCatalog(fallback, profiles), grants, mode,
             advisor, skills, sandbox, archive: archive, subagentProfiles: subagentProfiles.Snapshot,
             decisionIdentity: decision == null ? null : new(decision.Provider, decision.Model, target),
-            telemetryPrices: Prices) { ScriptDecisionAuthorization = authorization };
+            telemetryPrices: Prices) { ScriptDecisionAuthorization = authorization, WaitForCredentials = waitForCredentials };
         conversation.Agent.DefaultDecisionPolicy = ConfiguredDecisionPolicy;
         return conversation;
     }

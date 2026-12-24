@@ -15,7 +15,6 @@ internal sealed class VaultStorage : IDisposable
     private readonly byte[] key;
     private readonly string domain;
     private readonly FileStream owner;
-    private const UnixFileMode PrivateDirectory = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private const UnixFileMode PrivateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
     private const int MaxFile = 16384;
 
@@ -29,12 +28,7 @@ internal sealed class VaultStorage : IDisposable
         domain = "Kelpie.Vault/1/" + environment + "/";
         for (DirectoryInfo? part = new(directory); part != null; part = part.Parent) RejectLink(part);
         if (OperatingSystem.IsWindows()) PrepareWindowsDirectory(directory);
-        else
-        {
-            Directory.CreateDirectory(directory, PrivateDirectory);
-            if ((File.GetUnixFileMode(directory) & ~PrivateDirectory) != 0)
-                throw new UnauthorizedAccessException("The vault directory must be private.");
-        }
+        else VaultPaths.PrepareUnix(directory);
         var lockPath = Path.Combine(directory, "owner.lock");
         RejectLink(new FileInfo(lockPath));
         owner = new(lockPath, Options(FileMode.OpenOrCreate));
@@ -54,7 +48,8 @@ internal sealed class VaultStorage : IDisposable
     private static bool Overlaps(string first, string value)
     {
         var other = Path.TrimEndingDirectorySeparator(Path.GetFullPath(value));
-        var comparison = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        for (DirectoryInfo? part = new(other); part != null; part = part.Parent) RejectLink(part);
+        const StringComparison comparison = StringComparison.OrdinalIgnoreCase;
         return first.Equals(other, comparison) || first.StartsWith(Path.EndsInDirectorySeparator(other) ? other : other + Path.DirectorySeparatorChar, comparison)
             || other.StartsWith(first + Path.DirectorySeparatorChar, comparison);
     }
@@ -72,7 +67,8 @@ internal sealed class VaultStorage : IDisposable
             InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
         if (!dir.Exists) dir.Create(security);
         var actual = dir.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
-        if (!user.Equals(actual.GetOwner(typeof(SecurityIdentifier)))) throw new UnauthorizedAccessException("Vault directory owner mismatch.");
+        if (new RawSecurityDescriptor(actual.GetSecurityDescriptorBinaryForm(), 0).DiscretionaryAcl == null ||
+            !user.Equals(actual.GetOwner(typeof(SecurityIdentifier)))) throw new UnauthorizedAccessException("Vault directory owner mismatch.");
         foreach (FileSystemAccessRule rule in actual.GetAccessRules(true, true, typeof(SecurityIdentifier)))
             if (rule.AccessControlType == AccessControlType.Allow && !user.Equals(rule.IdentityReference) &&
                 rule.IdentityReference is SecurityIdentifier sid && !sid.IsWellKnown(WellKnownSidType.LocalSystemSid) &&

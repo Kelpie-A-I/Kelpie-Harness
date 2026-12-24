@@ -33,6 +33,19 @@ public sealed class VaultTransport : IDisposable
             { Timeout = TimeSpan.FromMinutes(20) })).Value;
     }
 
+    public async Task<Guid> PrepareMcpAsync(Guid id, string target, Uri endpoint, CancellationToken token)
+    {
+        var start = Stopwatch.GetTimestamp();
+        try
+        {
+            var bytes = await vault.ResolveAsync(id, "mcp", target, endpoint, token);
+            try { return CredentialOutputScope.Generation ?? throw new CredentialAccessDeniedException(); }
+            finally { CryptographicOperations.ZeroMemory(bytes); }
+        }
+        catch (OperationCanceledException) { Conversation.CredentialOwner?.TraceCredential("mcp", start, "cancelled"); throw; }
+        catch (Exception) { Conversation.CredentialOwner?.TraceCredential("mcp", start, "denied"); throw new CredentialAccessDeniedException(); }
+    }
+
     private sealed class Handler(VaultTransport transport, Destination binding) : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
@@ -46,10 +59,11 @@ public sealed class VaultTransport : IDisposable
             {
                 if (request.Method != HttpMethod.Post || request.RequestUri?.AbsoluteUri != binding.Endpoint || request.Headers.Host != null)
                     throw new UnauthorizedAccessException();
-                secret = transport.vault.Materialize(binding.Id, binding.Purpose, binding.Target, request.RequestUri);
+                secret = await transport.vault.ResolveAsync(binding.Id, binding.Purpose, binding.Target, request.RequestUri, token);
                 owner?.TraceCredential(binding.Purpose, start, "authorized");
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (OperationCanceledException) { owner?.TraceCredential(binding.Purpose, start, "cancelled"); throw; }
+            catch (Exception)
             {
                 owner?.TraceCredential(binding.Purpose, start, "denied");
                 throw new CredentialAccessDeniedException();

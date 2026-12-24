@@ -4,12 +4,26 @@ using System.Text;
 
 namespace Kelpie.Providers;
 
-public sealed class Mcp(HttpClient client, Uri endpoint)
+public sealed class Mcp(HttpClient client, Uri endpoint, Func<CancellationToken, Task<Guid>>? credentialSession = null)
 {
     private const string Version = "2025-06-18";
     private static readonly JsonElement EmptyObject = JsonDocument.Parse("{}").RootElement.Clone();
     private readonly SemaphoreSlim gate = new(1);
     private string? session;
+    private Dictionary<Guid, Mcp>? actorSessions;
+    private readonly object actorGate = new();
+
+    private async Task<Mcp> ForActorAsync(CancellationToken token)
+    {
+        var grant = await credentialSession!(token);
+        lock (actorGate)
+        {
+            actorSessions ??= [];
+            if (actorSessions.TryGetValue(grant, out var active)) return active;
+            if (actorSessions.Count >= 128) actorSessions.Remove(actorSessions.Keys.First());
+            return actorSessions[grant] = new(client, endpoint);
+        }
+    }
     private bool ready;
     private int sequence;
     private sealed class Expired : IOException { }
@@ -46,10 +60,15 @@ public sealed class Mcp(HttpClient client, Uri endpoint)
             using var document = await response.Content.ReadFromJsonAsync<JsonDocument>(token);
             envelope = document?.RootElement.Clone() ?? throw new IOException("Empty MCP response.");
         }
+        CredentialOutputScope.CheckJson(envelope);
         if (!Matches(envelope, id) || !envelope.TryGetProperty("result", out var result))
             throw new IOException("MCP request failed.");
         if (method == "initialize" && response.Headers.TryGetValues("Mcp-Session-Id", out var ids))
             session = ids.Single();
+        if (CredentialOutputScope.HasBinding && result.ValueKind == JsonValueKind.Object &&
+            result.TryGetProperty("content", out var blocks) && blocks.ValueKind == JsonValueKind.Array)
+            CredentialOutputScope.Check(string.Concat(blocks.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.Object &&
+                x.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String).Select(x => x.GetProperty("text").GetString())));
         return result;
     }
 
@@ -103,6 +122,11 @@ public sealed class Mcp(HttpClient client, Uri endpoint)
 
     public async Task<IReadOnlyList<Tool>> DiscoverAsync(CancellationToken token = default)
     {
+        if (credentialSession != null)
+        {
+            using var guard = new CredentialOutputScope();
+            return await (await ForActorAsync(token)).DiscoverAsync(token);
+        }
         await gate.WaitAsync(token);
         try
         {
@@ -196,6 +220,13 @@ public sealed class Mcp(HttpClient client, Uri endpoint)
 
     private async Task<string> CallToolAsync(string tool, JsonElement arguments, bool verifyDiscovery, CancellationToken token)
     {
+        if (credentialSession != null)
+        {
+            using var guard = new CredentialOutputScope();
+            var text = await (await ForActorAsync(token)).CallToolAsync(tool, arguments, verifyDiscovery, token);
+            CredentialOutputScope.CheckEncoded(text);
+            return text;
+        }
         await gate.WaitAsync(token);
         try
         {

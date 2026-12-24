@@ -6,7 +6,7 @@ internal sealed class CredentialGuardStream(Stream inner, byte[] secret) : Strea
 {
     private readonly byte[] buffer = new byte[8192 + secret.Length];
     private readonly int[] fallback = PrefixTable(secret);
-    private int start, safe, end;
+    private int start, safe, end, consumed;
     private bool finished;
 
     private static int[] PrefixTable(byte[] pattern)
@@ -28,6 +28,7 @@ internal sealed class CredentialGuardStream(Stream inner, byte[] secret) : Strea
             int held = end - safe;
             buffer.AsSpan(safe, held).CopyTo(buffer);
             int count = await inner.ReadAsync(buffer.AsMemory(held, 8192), token);
+            if ((consumed += count) > 4 * 1024 * 1024) throw new InvalidDataException("Authenticated response exceeds its raw limit.");
             start = 0; end = held + count;
             if (count == 0) { finished = true; safe = end; break; }
             int matched = held;

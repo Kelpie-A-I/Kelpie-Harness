@@ -66,7 +66,8 @@ internal sealed record Bindings(Dictionary<string, Binding>? Tools, Dictionary<s
         return grant with { ScreenOutput = binding.ScreenOutput, DecisionScreeningProvider = binding.DecisionScreeningProvider };
     }
 
-    public static Dictionary<string, Skill> Load(Dictionary<string, ReadGrant> grants, HttpClient client, CredentialClient credentials)
+    public static Dictionary<string, Skill> Load(Dictionary<string, ReadGrant> grants, HttpClient client, CredentialClient credentials,
+        Func<Guid, string, Uri, CancellationToken, Task<Guid>> credentialSession)
     {
         Dictionary<string, Skill> skills = new();
         var settings = Read();
@@ -74,7 +75,8 @@ internal sealed record Bindings(Dictionary<string, Binding>? Tools, Dictionary<s
         {
             var endpoint = Validate(binding);
             var transport = binding.CredentialReference is Guid id ? credentials(id, "mcp", key, endpoint, "Authorization") : client;
-            var mcp = new Mcp(transport, endpoint);
+            var mcp = new Mcp(transport, endpoint, binding.CredentialReference is Guid reference
+                ? token => credentialSession(reference, key, endpoint, token) : null);
             if (binding.Surface is Surface surface)
             {
                 ArgumentException.ThrowIfNullOrWhiteSpace(binding.Target);

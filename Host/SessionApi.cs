@@ -10,8 +10,8 @@ internal static class SessionApi
 {
     public sealed record Probe(string Requirement, string Resource, string Expected, string[]? Claims = null);
     public sealed record Goal(string Project, string Objective, Probe[] Checks, TurnOptions? Options = null,
-        ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace, int MaxAttempts = 1, string? DecisionModel = null, DecisionPolicy? DecisionPolicy = null);
-    public sealed record Start(string Project, ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace, string? DecisionModel = null, DecisionPolicy? DecisionPolicy = null, Guid? ControlSession = null);
+        ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace, int MaxAttempts = 1, string? DecisionModel = null, DecisionPolicy? DecisionPolicy = null, bool WaitForCredentials = false);
+    public sealed record Start(string Project, ApprovalMode Approval = ApprovalMode.Ask, bool Snap = false, SandboxScope Sandbox = SandboxScope.Workspace, string? DecisionModel = null, DecisionPolicy? DecisionPolicy = null, Guid? ControlSession = null, bool WaitForCredentials = false);
     public sealed record BranchReturn(string Model, string? Focus = null);
     public sealed record Command(string Kind, string Text = "", Guid? Interaction = null, TurnOptions? Options = null);
 
@@ -114,6 +114,7 @@ internal static class SessionApi
                 return Results.Ok(new { state.Open(resumed).Id, resumed.ParentId });
             }
             catch (InvalidOperationException) { return Results.Conflict(); }
+            catch (Kelpie.Runtime.Credentials.CredentialAccessDeniedException) { return Results.StatusCode(403); }
             catch (OperationCanceledException) { return Results.StatusCode(token.IsCancellationRequested ? 499 : 504); }
             catch (Exception e) when (e is IOException or HttpRequestException or InvalidDataException or JsonException)
             { return Results.StatusCode(502); }
@@ -138,7 +139,7 @@ internal static class SessionApi
             var profiles = config.Models();
             if (options.Model is string manual ? !profiles.ContainsKey(manual) :
                 !profiles.Values.Any(profile => profile.Automatic)) return Results.Conflict();
-            var worker = config.Open(goal.Project, goal.Approval, goal.Snap, goal.Sandbox, goal.DecisionModel);
+            var worker = config.Open(goal.Project, goal.Approval, goal.Snap, goal.Sandbox, goal.DecisionModel, waitForCredentials: goal.WaitForCredentials);
             worker.Agent.RestrictDecisions(goal.DecisionPolicy);
             var allowed = worker.Permissions.Catalog(true).ToHashSet();
             if (goal.Checks.Any(check => !allowed.Contains(check.Resource))) return Results.BadRequest();
@@ -197,7 +198,7 @@ internal static class SessionApi
             {
                 if (recover.HasValue && start.ControlSession.HasValue)
                     return Results.BadRequest("Recovered sessions cannot attach live control grants.");
-                var fresh = config.Open(start.Project, start.Approval, start.Snap, start.Sandbox, start.DecisionModel, start.ControlSession);
+                var fresh = config.Open(start.Project, start.Approval, start.Snap, start.Sandbox, start.DecisionModel, start.ControlSession, start.WaitForCredentials);
                 start.DecisionPolicy?.Validate();
                 fresh.Agent.RestrictDecisions(start.DecisionPolicy);
                 var conversation = recover is Guid id ? state.Recover(id, fresh) : state.Open(fresh);
@@ -260,6 +261,7 @@ internal static class SessionApi
             }
             catch (InvalidOperationException) { return Results.Conflict(); }
             catch (Kelpie.Runtime.Credentials.CredentialAccessDeniedException) { return Results.StatusCode(403); }
+            catch (ProtectedOutputException) { return Results.StatusCode(502); }
             catch (ContextOverflowException) { return Results.UnprocessableEntity(ContextOverflowException.CannotFit); }
             catch (OperationCanceledException) { return Results.StatusCode(499); }
             catch (ArgumentException) { return Results.BadRequest(); }

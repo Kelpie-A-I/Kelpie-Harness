@@ -49,7 +49,7 @@ public sealed partial class Conversation
         var catalog = skills?.ToDictionary();
         var configuredModels = scriptModels?.ToArray();
         createBranch = () => new Conversation(project, models, granted, mode, advisor, catalog, sandbox, configuredModels, archive, subagentProfiles, decisionIdentity, this.telemetryPrices)
-            { ScriptDecisionAuthorization = ScriptDecisionAuthorization };
+            { ScriptDecisionAuthorization = ScriptDecisionAuthorization, WaitForCredentials = WaitForCredentials };
         Project = project;
         Approval = mode;
         Advisor = advisor;

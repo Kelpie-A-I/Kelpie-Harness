@@ -4,7 +4,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
-  <ItemGroup><InternalsVisibleTo Include="Checks" /><InternalsVisibleTo Include="Runtime" /></ItemGroup>
+  <ItemGroup><InternalsVisibleTo Include="Checks" /><InternalsVisibleTo Include="Runtime" /><InternalsVisibleTo Include="Providers" /></ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="SubagentProfiles/*.md" LogicalName="Kelpie.SubagentProfiles.%(Filename).md" />
   </ItemGroup>

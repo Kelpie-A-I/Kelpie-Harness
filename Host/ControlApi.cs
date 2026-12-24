@@ -92,7 +92,7 @@ internal static class ControlApi
         if (forSky && !lease.Status.SkyAttached) throw new ControlUnavailableException("Sky is not attached to this session.");
         var command = forSky ? SignalForText(intent.Text) : null;
         if (command.HasValue) return Results.Ok(new { status = "control", control = lease.Signal(command.Value) });
-        var profiles = config.Models();
+        var profiles = config.Models(includeVault: false);
         var key = intent.Model ?? profiles.FirstOrDefault(entry => entry.Value.Automatic).Key;
         ModelProfile? profile = key == null ? null : profiles.GetValueOrDefault(key);
         if (intent.Model != null && profile == null)
@@ -102,8 +102,10 @@ internal static class ControlApi
             (intent.Model == null || profile?.SupportsImages != true || !lease.AllowsScreenshot))
             throw new ControlUnavailableException("Sharing one screenshot requires a capture-enabled session and an explicitly selected image-capable chat model.");
         IBatchDecisionModel? advisor = null;
+        if (intent.DecisionModel is { } requested && !config.DecisionModels(includeVault: false).ContainsKey(requested))
+            throw new ControlUnavailableException("The requested control decision model is unavailable.");
         if (!intent.ShareScreenshotWithModel && lease.DecisionProvider != null && intent.DecisionModel != null &&
-            config.DecisionModels().TryGetValue(intent.DecisionModel, out var decision))
+            config.DecisionModels(includeVault: false).TryGetValue(intent.DecisionModel, out var decision))
         {
             var price = config.Prices.GetValueOrDefault(intent.DecisionModel);
             advisor = decision.Create(price?.Input, price?.Output) as IBatchDecisionModel;

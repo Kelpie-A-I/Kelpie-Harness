@@ -4,6 +4,7 @@ namespace Kelpie.Runtime;
 
 public sealed partial class Conversation
 {
+    public bool WaitForCredentials { get; init; }
     internal Guid CredentialInstance { get; } = Guid.NewGuid();
     private static readonly AsyncLocal<CredentialScope?> credentialScope = new();
     internal static Conversation? CredentialOwner => credentialScope.Value?.Owner;
@@ -28,13 +29,13 @@ public sealed partial class Conversation
         }
     }
 
-    internal void TraceCredential(string purpose, long start, string status)
+    internal void TraceCredential(string purpose, long start, string status, bool waiting = false)
     {
         lock (sync)
         {
             if (taskScope.Value is not { } task || !activeTasks.ContainsKey(task.Id)) return;
             var trace = new ExecutionTrace(Guid.NewGuid(), ExecutionTrace.Current, start, Stopwatch.GetTimestamp(), status, Name: purpose);
-            task.Credential(trace, Session.CurrentSubagentId, status);
+            task.Credential(trace, Session.CurrentSubagentId, status, waiting);
         }
     }
 }

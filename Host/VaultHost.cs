@@ -46,6 +46,9 @@ public sealed class VaultHost : IDisposable
     internal HttpClient Client(Guid id, string kind, string target, Uri endpoint, string header) =>
         Transport?.For(id, kind, target, endpoint, header) ?? throw new InvalidDataException("A credential binding requires an enabled vault.");
 
+    internal Task<Guid> McpSession(Guid id, string target, Uri endpoint, CancellationToken token) =>
+        Transport?.PrepareMcpAsync(id, target, endpoint, token) ?? throw new InvalidDataException("A credential binding requires an enabled vault.");
+
     public void Dispose()
     {
         Transport?.Dispose(); Store?.Dispose();
@@ -71,6 +74,7 @@ internal static class VaultApi
             catch (Exception ex) when (ex is IOException or CryptographicException) { return Results.Problem("Vault storage unavailable."); }
             catch (ArgumentException) { return Results.BadRequest("Invalid credential request."); }
         });
+        group.MapGet("/requests", (string project) => Results.Ok(vault.Requests(project)));
         group.MapGet("", (string project) => Results.Ok(vault.List(project)));
         group.MapPost("", (string project, HttpRequest req, CancellationToken ct) => WithSecret(req, ct, bytes =>
         {

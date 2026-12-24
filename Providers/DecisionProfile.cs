@@ -9,7 +9,7 @@ public sealed record DecisionProfile(string Provider, string Model, string? KeyV
     public sealed record Registered(string Provider, string Model, Func<decimal?, decimal?, IDecisionModel> Create);
 
     public static void Register(Dictionary<string, Registered> decisions, HttpClient client, string file,
-        Func<string, string?> credential, CredentialClient? credentialClient = null)
+        Func<string, string?> credential, CredentialClient? credentialClient = null, bool includeVault = true)
     {
         var definitions = JsonSerializer.Deserialize<Dictionary<string, DecisionProfile>>(File.ReadAllText(file),
             new JsonSerializerOptions(JsonSerializerDefaults.Web) { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow })
@@ -26,6 +26,7 @@ public sealed record DecisionProfile(string Provider, string Model, string? KeyV
                 !variable.All(c => char.IsAsciiLetterOrDigit(c) || c == '_')))
                 throw new InvalidDataException("Invalid credential variable.");
             var reference = definition.CredentialReference;
+            if (!includeVault && reference.HasValue) continue;
             if (reference.HasValue && variable != null) throw new InvalidDataException("Choose one credential source.");
             var endpoint = ProviderCatalog.DecisionEndpoint(definition.Provider, definition.Endpoint, variable != null || reference.HasValue);
             var transport = reference is Guid id ? credentialClient?.Invoke(id, "decision", name, endpoint, "Authorization")
@@ -41,6 +42,7 @@ public sealed record DecisionProfile(string Provider, string Model, string? KeyV
             decisions[name] = new(definition.Provider, definition.Model, (inputPrice, outputPrice) =>
                 new SystemOneClient(transport, key!, definition.Model, uri, definition.Threshold, capabilities)
                 {
+                    GuardOutput = reference.HasValue,
                     InputPricePerMillion = inputPrice,
                     OutputPricePerMillion = outputPrice
                 });

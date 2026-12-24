@@ -24,11 +24,11 @@ internal static class VaultPolicy
     }
 }
 
-public sealed class CredentialVault : IDisposable
+public sealed partial class CredentialVault : IDisposable
 {
     private readonly VaultStorage storage;
     private readonly object gate = new();
-    private readonly HashSet<(Guid Credential, Guid Instance, Guid? Agent)> grants = [];
+    private readonly Dictionary<(Guid Credential, Guid Instance, Guid? Agent), Guid> grants = [];
     private bool closed;
 
     public CredentialVault(string directory, string environment, ReadOnlySpan<byte> masterKey, params string[] excludedDirectories)
@@ -76,7 +76,7 @@ public sealed class CredentialVault : IDisposable
         using var entry = Own(project, id);
         if (entry.Info.Revoked) throw new InvalidOperationException("Create a new credential after revocation.");
         storage.Write(entry.Info, value);
-        grants.RemoveWhere(x => x.Credential == id);
+        Invalidate(id);
         return entry.Info;
     });
 
@@ -84,7 +84,8 @@ public sealed class CredentialVault : IDisposable
     {
         using var entry = Own(project, id);
         if (delete) storage.Delete(id); else storage.Write(entry.Info with { Revoked = true }, []);
-        return grants.RemoveWhere(x => x.Credential == id);
+        Invalidate(id);
+        return true;
     });
 
     public void Authorize(string project, Guid id, Conversation session, Guid? agent, bool allow = true) => Locked(() =>
@@ -93,22 +94,14 @@ public sealed class CredentialVault : IDisposable
         if (session.Project != project || entry.Info.Revoked || agent == Guid.Empty ||
             allow && grants.Count >= 4096) throw new UnauthorizedAccessException("Credential access denied.");
         var grant = (id, session.CredentialInstance, agent);
-        return allow ? grants.Add(grant) : grants.Remove(grant);
+        if (allow) grants.TryAdd(grant, Guid.NewGuid()); else grants.Remove(grant);
+        if (pending.Remove(grant, out var wait)) wait.Ready.TrySetResult(allow);
+        return true;
     });
 
-    internal byte[] Materialize(Guid id, string purpose, string target, Uri endpoint) => Locked(() =>
-    {
-        var session = Conversation.CredentialOwner;
-        if (session == null || !grants.Contains((id, session.CredentialInstance, Session.CurrentSubagentId)))
-            throw new UnauthorizedAccessException("Credential access denied.");
-        using var entry = Own(session.Project, id);
-        if (entry.Info.Revoked || entry.Info.Purpose != purpose || entry.Info.Target != target ||
-            entry.Info.Endpoint != VaultPolicy.Destination(endpoint)) throw new UnauthorizedAccessException("Credential access denied.");
-        return entry.Bytes.ToArray();
-    });
 
     public void Dispose()
     {
-        lock (gate) { if (closed) return; closed = true; grants.Clear(); storage.Dispose(); }
+        lock (gate) { if (closed) return; closed = true; grants.Clear(); foreach (var wait in pending.Values) wait.Ready.TrySetResult(false); pending.Clear(); storage.Dispose(); }
     }
 }

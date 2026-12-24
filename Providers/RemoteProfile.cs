@@ -10,7 +10,7 @@ public sealed record RemoteProfile(string Provider, string Model, string? KeyVar
     int? CacheMinimumTokens = null, bool? AcceptForcedStop = null, Guid? CredentialReference = null)
 {
     public static void Register(Dictionary<string, ModelProfile> profiles, HttpClient client, string file,
-        Func<string, string?> credential, Func<string, CacheRates?>? prices = null, CredentialClient? credentialClient = null)
+        Func<string, string?> credential, Func<string, CacheRates?>? prices = null, CredentialClient? credentialClient = null, bool includeVault = true)
     {
         var definitions = JsonSerializer.Deserialize<Dictionary<string, RemoteProfile>>(File.ReadAllText(file),
             new JsonSerializerOptions { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow })
@@ -25,6 +25,7 @@ public sealed record RemoteProfile(string Provider, string Model, string? KeyVar
                     !variable.All(c => char.IsAsciiLetterOrDigit(c) || c == '_')))
                 throw new InvalidDataException("Reserved model key or invalid credential variable.");
             var reference = definition.CredentialReference;
+            if (!includeVault && reference.HasValue) continue;
             if (reference.HasValue && (variable != null || definition.Account != null || definition.Provider is "gemini" or "chatgpt"))
                 throw new InvalidDataException("Unsupported or ambiguous credential binding.");
             var endpoint = ProviderCatalog.Endpoint(definition.Provider, definition.Endpoint, variable != null || reference.HasValue);
@@ -65,7 +66,7 @@ public sealed record RemoteProfile(string Provider, string Model, string? KeyVar
             if (definition.ContextLimit is < 256 || efforts is { Length: > 16 } ||
                 efforts?.Any(string.IsNullOrWhiteSpace) == true || efforts?.Distinct().Count() != efforts?.Length)
                 throw new InvalidDataException("Invalid model capabilities.");
-            profiles.Add(name, new(provider, definition.Automatic, efforts is { Length: > 0 }, efforts)
+            profiles.Add(name, new(reference.HasValue ? new ProtectedModel(provider) : provider, definition.Automatic, efforts is { Length: > 0 }, efforts)
             {
                 Cache = cache,
                 Identity = new(definition.Provider, definition.Model),

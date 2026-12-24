@@ -32,6 +32,7 @@ public sealed class Jev(HttpClient client, string apiKey, double threshold = 0.8
 
 public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolDecisionModel
 {
+    internal bool GuardOutput { get; init; }
     private readonly HttpClient client;
     private readonly string apiKey, model, endpoint;
     private readonly double threshold;
@@ -181,6 +182,7 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolD
 
     private async Task<JsonElement> RequestAsync(object state, object questions, CancellationToken token, bool retry)
     {
+        using var guard = GuardOutput ? new CredentialOutputScope() : null;
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
             Content = JsonContent.Create(new
@@ -193,6 +195,7 @@ public abstract class SystemOne : IConcurrentDecisions, IContextSelector, IToolD
         response.EnsureSuccessStatusCode();
         using var document = await response.Content.ReadFromJsonAsync<JsonDocument>(token);
         var root = document!.RootElement;
+        if (GuardOutput) CredentialOutputScope.CheckJson(root);
         var (inputTokens, outputTokens, reportedCost) = ReadUsage(root);
         if (inputTokens != null || outputTokens != null || reportedCost != null)
             DecisionAccounting.Report(inputTokens, outputTokens, reportedCost ?? Estimate(inputTokens, outputTokens), reportedCost == null);

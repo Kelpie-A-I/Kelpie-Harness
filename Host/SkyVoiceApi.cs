@@ -39,12 +39,12 @@ internal static class SkyVoiceApi
                     JsonSerializer.Deserialize<Start>(packet.Bytes, Wire) : null;
                 if (start is not { Type: "start", ShareAudioWithProvider: true } ||
                     start.Provider != voice.Id || !ModelKey(start.Model) ||
-                    start.DecisionModel != null && !ModelKey(start.DecisionModel) ||
-                    !config.Models().TryGetValue(start.Model, out var profile))
+                    start.DecisionModel != null && (!ModelKey(start.DecisionModel) || !config.DecisionModels(includeVault: false).ContainsKey(start.DecisionModel)) ||
+                    !config.Models(includeVault: false).TryGetValue(start.Model, out var profile))
                     throw new InvalidDataException("A configured model, provider and explicit audio consent are required.");
                 IBatchDecisionModel? advisor = null;
                 if (lease.DecisionProvider != null && start.DecisionModel is { } key &&
-                    config.DecisionModels().TryGetValue(key, out var choice))
+                    config.DecisionModels(includeVault: false).TryGetValue(key, out var choice))
                 {
                     var price = config.Prices.GetValueOrDefault(key);
                     advisor = choice.Create(price?.Input, price?.Output) as IBatchDecisionModel;
