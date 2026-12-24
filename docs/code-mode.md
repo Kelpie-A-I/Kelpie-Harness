@@ -10,8 +10,10 @@ Microsoft.Extensions.AI packages.
 
 The Chat Completions adapter can report malformed arguments as a failed
 Code Mode attempt rather than aborting the session. This applies only to a
-complete terminal singleton `codemode` call that was advertised, with an
-unambiguous nonblank call ID. The ID is reserved and paired with a failed
+complete terminal singleton `codemode` function call that was advertised
+and not excluded by a forced tool choice. The stream must have one choice,
+call index zero, stable identity, no ambiguous duplicate envelope fields, and
+an ASCII call ID of at most 256 letters, digits, underscores, dots or hyphens. The ID is reserved and paired with a failed
 result. The canonical call retains an empty, non-executable code placeholder
 and a rejection marker, not the raw malformed arguments. Future provider
 requests encode the empty string and the truthful failure. The original
@@ -21,7 +23,8 @@ No worker, broker, approval, replay journal, or pending-effect checkpoint
 runs for that rejected call. The model can submit a new corrected call within
 the existing call, turn, token and approval ceilings. A mixed batch, unstable
 identity, disabled function, interrupted stream or repeated call ID is not
-recovered by this path. This does not retry any tool automatically.
+recovered by this path. A rejected ID remains reserved in canonical history;
+a corrected request must use a new ID. This does not retry any tool automatically.
 
 Compiler diagnostics can be corrected without repeating operations when the
 host observed no brokered requests. A script that fails after requesting
@@ -51,7 +54,10 @@ return matches;
 ```
 
 The host must configure a workspace for file tools. Without one, a script
-can still use the authorized catalog.
+can still use the authorized catalog. Typed Find, Grep, Ls, Write and Edit
+helpers are described only when the effective catalog allows them. MCP
+guidance appears only when MCP tools are accessible; use the exact advertised
+name and inspect its contract before calling.
 
 ```csharp
 var note = await Tools.Read("note");

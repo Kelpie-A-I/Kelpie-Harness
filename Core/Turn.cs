@@ -98,14 +98,15 @@ internal static class Turn
                 text += " Allowed subagent models (first is default): " + JsonSerializer.Serialize(options.SubagentModels);
             if (!options.AllowSubagentWrites || options.ReadOnly) text += " All delegates are read-only.";
         }
+        string? codeModeHelp = options.CodeMode == CodeExposure.Off ? null :
+            CodeModeHelp.Describe(workspace.ScriptDecisionEngine(options.ReadOnly, options.Engine), catalog, !string.IsNullOrEmpty(mcpSummary));
         if (options.CodeMode == CodeExposure.Only)
         {
             text += "\nUse tools inside codemode only. Available tools:\n" + CatalogFormatter.FormatBoundedTools(catalog);
             if (!string.IsNullOrEmpty(mcpSummary)) text += "\n" + mcpSummary;
             catalog.Clear();
         }
-        if (options.CodeMode != CodeExposure.Off)
-            catalog["codemode"] = CodeModeHelp.Describe(workspace.ScriptDecisionEngine(options.ReadOnly, options.Engine));
+        if (codeModeHelp != null) catalog["codemode"] = codeModeHelp;
         var selected = options.Skills;
         if (selected == null && skills.Count > 0)
         {

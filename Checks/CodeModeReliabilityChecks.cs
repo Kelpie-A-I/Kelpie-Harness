@@ -132,6 +132,22 @@ internal static class CodeModeReliabilityChecks
             ("multiple", Frame("tool_calls", Fragment(0, "would-run", "codemode", Valid), Fragment(1, "bad", "codemode", Bad)) + End(), CodeExposure.Only),
             ("missing-id", Frame("tool_calls", Fragment(0, null, "codemode", Bad)) + End(), CodeExposure.Only),
             ("empty-id", Frame("tool_calls", Fragment(0, "", "codemode", Bad)) + End(), CodeExposure.Only),
+            ("space-id", Call(Bad, "bad call"), CodeExposure.Only),
+            ("duplicate-id-field", Call(Bad).Replace("\"id\":\"bad-call\"", "\"id\":\"first\",\"id\":\"bad-call\"", StringComparison.Ordinal), CodeExposure.Only),
+            ("duplicate-name-field", Call(Bad).Replace("\"name\":\"codemode\"", "\"name\":\"read\",\"name\":\"codemode\"", StringComparison.Ordinal), CodeExposure.Only),
+            ("duplicate-index-field", Call(Bad).Replace("\"index\":0", "\"index\":1,\"index\":0", StringComparison.Ordinal), CodeExposure.Only),
+            ("duplicate-function-field", Call(Bad).Replace("\"function\":{", "\"function\":{},\"function\":{", StringComparison.Ordinal), CodeExposure.Only),
+            ("duplicate-choices", Call(Bad).Replace("\"choices\":[", "\"choices\":[],\"choices\":[", StringComparison.Ordinal), CodeExposure.Only),
+            ("multiple-choices", "data: " + JsonSerializer.Serialize(new { choices = new[]
+                {
+                    new { delta = new { tool_calls = new[] { Fragment(0, "bad-call", "codemode", Bad) } }, finish_reason = "tool_calls" },
+                    new { delta = new { tool_calls = Array.Empty<object>() }, finish_reason = "stop" }
+                } }) + "\n" + End(), CodeExposure.Only),
+            ("nonzero-choice", Call(Bad).Replace("\"choices\":[{", "\"choices\":[{\"index\":1,", StringComparison.Ordinal), CodeExposure.Only),
+            ("wrong-type", Call(Bad).Replace("\"type\":\"function\"", "\"type\":\"other\"", StringComparison.Ordinal), CodeExposure.Only),
+            ("missing-type", Call(Bad).Replace("\"type\":\"function\",", "", StringComparison.Ordinal), CodeExposure.Only),
+            ("duplicate-fragment", Frame("tool_calls", Fragment(0, "bad-call", "codemode", ""), Fragment(0, "bad-call", "codemode", Bad)) + End(), CodeExposure.Only),
+            ("duplicate-arguments-field", Call(Bad).Replace("\"arguments\":", "\"arguments\":\"\",\"arguments\":", StringComparison.Ordinal), CodeExposure.Only),
             ("nonzero-index", Frame("tool_calls", Fragment(1, "bad", "codemode", Bad)) + End(), CodeExposure.Only),
             ("changed-id", Frame(null, Fragment(0, "first", "codemode", "")) + Call(Bad, "second"), CodeExposure.Only),
             ("changed-name", Frame(null, Fragment(0, "bad-call", "read", "")) + Call(Bad), CodeExposure.Only),
@@ -181,6 +197,57 @@ internal static class CodeModeReliabilityChecks
                 "Model-rejected Code Mode attempts still consume " + condition);
         }
 
+        foreach (bool validResubmission in new[] { false, true })
+        {
+            using var wire = new Wire((number, _) => number switch
+            {
+                1 => Call(Bad, "previously-rejected"),
+                2 => Final("first result"),
+                3 => Call(validResubmission ? Valid : Bad, "previously-rejected"),
+                _ => throw new InvalidDataException()
+            });
+            using var client = new HttpClient(wire);
+            int effects = 0, batches = 0, scripts = 0;
+            var workspace = new Workspace(Grants(() => (++effects).ToString())) { ObserveScripts = _ => scripts++ };
+            var session = new Session(Catalog(client), workspace);
+            session.ToolBatchStarting += _ => batches++;
+            await session.RunAsync("First", new(CodeMode: CodeExposure.Only)).ToArrayAsync();
+            bool failed = false;
+            try { await session.RunAsync("Second", new(CodeMode: CodeExposure.Only)).ToArrayAsync(); }
+            catch (InvalidDataException) { failed = true; }
+            check(failed && wire.Calls == 3 && session.History.OfType<Result>().Single() is { Success: false, Id: "previously-rejected" } &&
+                effects == 0 && batches == 0 && scripts == 0,
+                "A persisted rejected call ID cannot be reused across runs, including corrected arguments");
+        }
+
+        foreach (string choice in new[] { "none", "read" })
+        {
+            using var wire = new Wire((_, _) => Call(Bad));
+            using var client = new HttpClient(wire);
+            ILanguageModel model = new Chat(client, new Uri("https://fixture.invalid/chat"), "fixture");
+            Message[] forced = [new Instructions("", Tools: new Dictionary<string, string>
+                { ["codemode"] = "fixture", ["read"] = "fixture" }) { ToolChoice = choice }, new User("x")];
+            bool failed = false;
+            try { await model.StreamAsync(forced, default).ToArrayAsync(); }
+            catch (InvalidDataException) { failed = true; }
+            check(failed && wire.Calls == 1, "A provider violation of forced tool choice cannot become Code Mode recovery");
+        }
+
+        using (var wire = new Wire((_, _) => Frame(null, Fragment(0, "bad-call", "codemode", Bad[..5])) +
+            Frame("tool_calls", new { index = 0, function = new { arguments = Bad[5..] } }) + End()))
+        using (var client = new HttpClient(wire))
+        {
+            ILanguageModel model = new Chat(client, new Uri("https://fixture.invalid/chat"), "fixture");
+            Message[] splitContext = [new Instructions("", Tools: new Dictionary<string, string> { ["codemode"] = "fixture" }), new User("x")];
+            var events = await model.StreamAsync(splitContext, default).ToArrayAsync();
+            check(events.OfType<Request>().Single().Call is { Id: "bad-call", Resource: "", RejectedCodeArgumentBytes: > 0 },
+                "An unambiguous split argument is recoverable only when the complete terminal stream arrives");
+        }
+
+        check(JsonSerializer.Serialize(Functions.Encode(new("replay", "codemode", SecretFixture)
+            { RejectedCodeArgumentBytes = 1 })) == "{\"code\":\"\"}",
+            "An existing rejection marker always serializes a non-executable placeholder");
+
         string large = JsonSerializer.Serialize(new { script = new string('x', 2048) });
         Message[] context = [new Instructions("", Tools: new Dictionary<string, string> { ["codemode"] = "fixture" }), new User("x")];
         using (var wire = new Wire((_, _) => Call(large, usage: false)))
@@ -203,6 +270,32 @@ internal static class CodeModeReliabilityChecks
             catch (InvalidOperationException error) when (error.Message == "Shared token budget exhausted.") { exhausted = true; }
             check(exhausted && wire.Calls == 1, "Discarded invalid arguments cannot bypass shared budget enforcement");
         }
+
+        var folder = Directory.CreateTempSubdirectory("kelpie-code-help-").FullName;
+        try
+        {
+            var permitted = new Workspace(Grants(() => "fixture"), sandbox: new Sandbox(root: folder));
+            var absent = new Workspace(new Dictionary<string, ReadGrant>(), sandbox: new Sandbox(root: folder));
+            using var wire = new Wire((_, _) => throw new InvalidDataException("Guidance must not contact a provider."));
+            using var client = new HttpClient(wire);
+            var model = new ModelProfile(new Chat(client, new Uri("https://fixture.invalid/chat"), "fixture"), true);
+            Task<Instructions> Guide(Workspace space, bool readOnly, CodeExposure exposure) => Turn.PrepareAsync(
+                new(CodeMode: exposure, ReadOnly: readOnly), "fixture", new Dictionary<string, Skill>(), space, null, model, default);
+            var full = await Guide(permitted, false, CodeExposure.Only);
+            var read = await Guide(permitted, true, CodeExposure.Only);
+            var noMcp = await Guide(absent, false, CodeExposure.On);
+            var off = await Guide(permitted, false, CodeExposure.Off);
+            string fullHelp = full.Tools!["codemode"], readHelp = read.Tools!["codemode"], noMcpHelp = noMcp.Tools!["codemode"];
+            check(full.Tools.Count == 1 && fullHelp.Contains("Tools.Edit(string path, string oldText, string newText)", StringComparison.Ordinal) &&
+                fullHelp.Contains("Tools.Write(string path, string content)", StringComparison.Ordinal) &&
+                fullHelp.Contains("Tools.Find(string pattern, string path", StringComparison.Ordinal) &&
+                fullHelp.Contains("Call MCP tools", StringComparison.Ordinal) &&
+                !readHelp.Contains("Tools.Edit(", StringComparison.Ordinal) && !readHelp.Contains("Tools.Write(", StringComparison.Ordinal) &&
+                !readHelp.Contains("Call MCP tools", StringComparison.Ordinal) && !noMcpHelp.Contains("Call MCP tools", StringComparison.Ordinal) &&
+                !off.Tools!.ContainsKey("codemode") && wire.Calls == 0,
+                "Code Mode guidance advertises only existing typed helpers allowed by the effective catalog");
+        }
+        finally { Directory.Delete(folder, true); }
 
         int observed = 0, attempted = 0;
         var directWorkspace = new Workspace(Grants(() => (++attempted).ToString()), ApprovalMode.FullAccess)
@@ -258,5 +351,73 @@ internal static class CodeModeReliabilityChecks
             runtime.FailureSource == "code_mode_runtime_invalid_operation" &&
             runtime.Text.Contains("Verify their outcomes before repeating writes or external actions.", StringComparison.Ordinal),
             "Native runtime failure reports possible prior effects without replaying them");
+
+        await NativeFiles(check, token);
+    }
+
+    private static async Task NativeFiles(Action<bool, string> check, CancellationToken token)
+    {
+        const string beforeLine = "int LineNet(int unitPrice, int quantity, int rebate) => unitPrice + quantity - rebate;";
+        const string beforeInvoice = "int Invoice(int unitPrice, int quantity, int rebate) => LineNet(unitPrice, quantity, rebate);";
+        const string afterLine = "int DiscountedLine(int unitPrice, int quantity, int rebate) => unitPrice * quantity - rebate;";
+        const string afterInvoice = "int Invoice(int unitPrice, int quantity, int rebate) => DiscountedLine(unitPrice, quantity, rebate);";
+        const string contract = "The new helper is DiscountedLine. The net amount is unit price multiplied by quantity minus the rebate once.";
+        const string unrelated = "Unrelated fixture.";
+        var root = Directory.CreateTempSubdirectory("kelpie-code-repair-").FullName;
+        if (OperatingSystem.IsMacOS() && root.StartsWith("/var/", StringComparison.Ordinal)) root = "/private" + root;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "Line.cs"), beforeLine, token);
+            await File.WriteAllTextAsync(Path.Combine(root, "Invoice.cs"), beforeInvoice, token);
+            await File.WriteAllTextAsync(Path.Combine(root, "README.md"), unrelated, token);
+            int contractReads = 0, approvals = 0, batches = 0, scripts = 0;
+            var grants = new Dictionary<string, ReadGrant>
+            {
+                ["mcp/fixture/contract"] = new(_ => { contractReads++; return Task.FromResult(contract); }, false)
+                    { McpTool = new("fixture", "contract") }
+            };
+            var workspace = new Workspace(grants, ApprovalMode.Ask, (_, _) => { approvals++; return Task.FromResult(true); },
+                sandbox: new Sandbox(root: root)) { ObserveScripts = _ => scripts++ };
+            string repair = $$"""
+                await Tools.Call("mcp__fixture_contract", new {});
+                var line = await Tools.Read("Line.cs");
+                var invoice = await Tools.Read("Invoice.cs");
+                await Tools.Edit("Line.cs", line, {{JsonSerializer.Serialize(afterLine)}});
+                await Tools.Edit("Invoice.cs", invoice, {{JsonSerializer.Serialize(afterInvoice)}});
+                return "fixed";
+                """;
+            var verifier = new Workspace(new Dictionary<string, ReadGrant>());
+            async Task<bool> Verify(string line, string invoice, bool expected)
+            {
+                var result = await verifier.ExecuteAsync(new("verify", "codemode", line + "\n" + invoice +
+                    "\nreturn Invoice(8,6,3)==45 && Invoice(5,3,0)==15 && Invoice(20,0,0)==0 && Invoice(4,4,4)==12;"), token, true);
+                return result.Success && bool.TryParse(result.Text, out bool value) && value == expected;
+            }
+            bool baseline = await Verify(beforeLine, beforeInvoice, false);
+            bool paired = false, correctPair = false;
+            using var wire = new Wire((number, body) => number switch
+            {
+                1 => Call(Bad),
+                2 => (paired = Pair(body, "bad-call", false)) ? Call(JsonSerializer.Serialize(new { code = repair }), "corrected") : throw new InvalidDataException(),
+                3 => (correctPair = Pair(body, "corrected", true)) ? Final("fixed") : throw new InvalidDataException(),
+                _ => throw new InvalidDataException()
+            });
+            using var client = new HttpClient(wire);
+            var session = new Session(Catalog(client), workspace);
+            session.ToolBatchStarting += _ => batches++;
+            await session.RunAsync("Fix the two files using the synthetic contract and typed tools", new(CodeMode: CodeExposure.Only,
+                MaxTurns: 3, MaxCalls: 2), token).ToArrayAsync(token);
+            var rows = session.History.OfType<Result>().ToArray();
+            string line = await File.ReadAllTextAsync(Path.Combine(root, "Line.cs"), token);
+            string invoice = await File.ReadAllTextAsync(Path.Combine(root, "Invoice.cs"), token);
+            bool functionallyCorrect = line == afterLine && invoice == afterInvoice &&
+                await File.ReadAllTextAsync(Path.Combine(root, "README.md"), token) == unrelated &&
+                await Verify(line, invoice, true) && workspace.TaskDiff().Files.Select(f => f.Path).Order(StringComparer.Ordinal).SequenceEqual(["Invoice.cs", "Line.cs"]);
+            check(baseline && functionallyCorrect && paired && correctPair && wire.Calls == 3 &&
+                contractReads == 1 && approvals == 2 && scripts == 1 && batches == 1 &&
+                rows.Length == 2 && !rows[0].Success && rows[1].Success && !rows.All(r => r.Success),
+                "Native multi-file typed repair recovers functionally without hiding the rejected strict attempt");
+        }
+        finally { Directory.Delete(root, true); }
     }
 }

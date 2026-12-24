@@ -444,6 +444,10 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 guidance = guidance with { Tools = withRecall };
             }
             var ids = new HashSet<string>();
+            var historicCalls = history.OfType<Assistant>().SelectMany(answer => answer.Calls).ToArray();
+            var historicIds = historicCalls.Select(call => call.Id).ToHashSet(StringComparer.Ordinal);
+            var historicRejectedIds = historicCalls.Where(call => call.RejectedCodeArgumentBytes != null)
+                .Select(call => call.Id).ToHashSet(StringComparer.Ordinal);
             var judge = new SemanticJudge(engine, profile.Provider, requestLimit, u =>
                 EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(u), ModelKey: name, Measured: u)));
             options = options with { AuxiliaryJudge = judge };
@@ -576,12 +580,15 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                                 if (string.IsNullOrWhiteSpace(request.Call.Id) ||
                                     !ids.Add(request.Call.Id) || ids.Count > options.MaxCalls)
                                     throw new InvalidDataException("Invalid call ID or tool limit exceeded.");
-                                if (calls.Any(call => call.RejectedCodeArgumentBytes != null) ||
+                                bool rejectedCall = request.Call.RejectedCodeArgumentBytes is int;
+                                if (historicRejectedIds.Contains(request.Call.Id) || rejectedCall && historicIds.Contains(request.Call.Id) ||
+                                    calls.Any(call => call.RejectedCodeArgumentBytes != null) ||
                                     request.Call.RejectedCodeArgumentBytes is int rejectedBytes &&
                                     (calls.Count != 0 || rejectedBytes is < 0 or > 262144 || request.Call.Name != "codemode" ||
                                      request.Call.Resource.Length != 0 || options.EvaluationOnly || options.CodeMode == CodeExposure.Off ||
-                                     turnGuide.Tools?.ContainsKey("codemode") != true || request.Call.Id.Length > 256 ||
-                                     request.Call.Id.Any(char.IsControl)))
+                                     turnGuide.Tools?.ContainsKey("codemode") != true || turnGuide.ToolChoice is not (null or "codemode") ||
+                                     request.Call.Id.Length > 256 ||
+                                     !request.Call.Id.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.')))
                                     throw new InvalidDataException("Invalid rejected Code Mode request.");
                                 calls.Add(request.Call);
                                 break;

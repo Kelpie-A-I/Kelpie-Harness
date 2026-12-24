@@ -39,9 +39,13 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
     private sealed class Partial
     {
         public string? Id, Name;
-        public bool IdentityChanged;
+        public bool IdentityChanged, SawFunctionType;
         public readonly StringBuilder Arguments = new();
     }
+
+    private static bool DuplicateFields(JsonElement value) =>
+        value.ValueKind != JsonValueKind.Object ||
+        value.EnumerateObject().Select(field => field.Name).Distinct(StringComparer.Ordinal).Count() != value.EnumerateObject().Count();
 
     private static Request ParseTerminalCall(Partial call, bool recoverable)
     {
@@ -96,6 +100,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(token));
         var calls = new SortedDictionary<int, Partial>();
         string? finish = null;
+        bool canonical = true;
         while (await reader.ReadLineAsync(token) is { } line)
         {
             if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
@@ -103,11 +108,12 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             if (data == "[DONE]")
             {
                 if (finish == "length" && calls.Count == 0) throw new ContextOverflowException("Generation reached its limit.");
-                bool recoverable = finish == "tool_calls" && calls.Count == 1 && calls.TryGetValue(0, out var candidate) &&
-                    !candidate.IdentityChanged && candidate.Name == "codemode" &&
+                bool recoverable = canonical && finish == "tool_calls" && calls.Count == 1 && calls.TryGetValue(0, out var candidate) &&
+                    !candidate.IdentityChanged && candidate.SawFunctionType && candidate.Name == "codemode" &&
                     candidate.Id is { Length: > 0 and <= 256 } candidateId &&
-                    !string.IsNullOrWhiteSpace(candidateId) && !candidateId.Any(char.IsControl) &&
-                    instructions?.Tools?.ContainsKey("codemode") == true;
+                    candidateId.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.') &&
+                    instructions?.Tools?.ContainsKey("codemode") == true &&
+                    instructions.ToolChoice is null or "codemode";
                 // Some providers close a forced function stream with stop. Only accept this
                 // when explicitly opted in by the provider capability, and only for one
                 // explicitly requested, advertised function. Arguments still go through
@@ -126,6 +132,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             }
 
             using var chunk = JsonDocument.Parse(data);
+            canonical &= !DuplicateFields(chunk.RootElement);
             ContextErrors.Check(chunk.RootElement);
             if (chunk.RootElement.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object
                 && usage.TryGetProperty("prompt_tokens", out var input) && usage.TryGetProperty("completion_tokens", out var output))
@@ -141,18 +148,30 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             if (!chunk.RootElement.TryGetProperty("choices", out var choices)) continue;
             if (choices.GetArrayLength() == 0) continue;
             var choice = choices[0];
+            canonical &= choices.GetArrayLength() == 1 && !DuplicateFields(choice) &&
+                (!choice.TryGetProperty("index", out var choiceIndex) || choiceIndex.ValueKind == JsonValueKind.Number &&
+                    choiceIndex.TryGetInt32(out int selectedChoice) && selectedChoice == 0);
             if (finish != null) throw new InvalidDataException("Data after finish.");
             if (choice.TryGetProperty("finish_reason", out var reason)) finish = reason.GetString();
             var delta = choice.GetProperty("delta");
+            canonical &= !DuplicateFields(delta);
             if (delta.TryGetProperty("content", out var content) && content.GetString() is { } text)
                 yield return new Delta(text);
             if (!delta.TryGetProperty("tool_calls", out var batch) || batch.ValueKind != JsonValueKind.Array)
                 continue;
+            var fragmentIndices = new HashSet<int>();
             foreach (var fragment in batch.EnumerateArray())
             {
                 var index = fragment.GetProperty("index").GetInt32();
                 if (index is < 0 or >= 32) throw new InvalidDataException();
                 if (!calls.TryGetValue(index, out var part)) calls[index] = part = new();
+                canonical &= fragmentIndices.Add(index) && !DuplicateFields(fragment);
+                if (fragment.TryGetProperty("type", out var type))
+                {
+                    bool functionType = type.ValueKind == JsonValueKind.String && type.GetString() == "function";
+                    part.IdentityChanged |= !functionType;
+                    part.SawFunctionType |= functionType;
+                }
                 if (fragment.TryGetProperty("id", out var id))
                 {
                     string? value = id.GetString();
@@ -160,6 +179,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
                     part.Id = value;
                 }
                 if (!fragment.TryGetProperty("function", out var function)) continue;
+                canonical &= !DuplicateFields(function);
                 if (function.TryGetProperty("name", out var name))
                 {
                     string? value = name.GetString();
