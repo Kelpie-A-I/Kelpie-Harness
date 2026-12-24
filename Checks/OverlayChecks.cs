@@ -1,4 +1,7 @@
 using System.Collections.Concurrent;
+using Process = System.Diagnostics.Process;
+using ProcessStartInfo = System.Diagnostics.ProcessStartInfo;
+using System.Security.Cryptography;
 using System.Text.Json;
 using Kelpie;
 using Kelpie.Runtime;
@@ -23,6 +26,7 @@ internal static class OverlayChecks
         internal readonly ConcurrentQueue<object[]> Calls = new();
         internal bool Map = true, Fail, EmptyPin;
         private readonly HashSet<string> leases = [];
+        internal readonly ConcurrentDictionary<string, string> ActorLeases = new();
         private int next;
         public Task<JsonElement> CallAsync(object[] args, CancellationToken token)
         {
@@ -32,7 +36,7 @@ internal static class OverlayChecks
                 Calls.Enqueue(args);
                 object[] reply = Fail ? ["error", "Unavailable"] : args[0] switch
                 {
-                    "open" => Open(),
+                    "open" => Open((string)args[2]),
                     "bind" => ["ok", EmptyPin ? "" : "p1"],
                     "map" => Map ? ["ok", 240, 180, -12, -8] : ["ok"],
                     "update" when !leases.Contains((string)args[1]) => ["error", "UnknownLease"],
@@ -43,10 +47,11 @@ internal static class OverlayChecks
                 return Task.FromResult(JsonSerializer.SerializeToElement(reply));
             }
         }
-        private object[] Open()
+        private object[] Open(string actor)
         {
             var id = "lease" + ++next;
             leases.Add(id);
+            ActorLeases[actor] = id;
             return ["ok", id];
         }
         private object[] Close(string id) { leases.Remove(id); return ["ok"]; }
@@ -58,6 +63,7 @@ internal static class OverlayChecks
 
     internal static async Task Run(Action<bool, string> check)
     {
+        await SealedExecution(check);
         var wire = new Wire();
         var cli = new AutonomousDesktopChecks.DesktopFixture { SupportsCursor = true, LocalGeometry = true };
         var other = new AutonomousDesktopChecks.DesktopFixture { SupportsCursor = true, LocalGeometry = true };
@@ -108,6 +114,7 @@ internal static class OverlayChecks
             wire.Calls.Any(a => Equals(a[0], "update") && Equals(a[5], 54d)),
             "Consecutive verified points reuse their live pin so the renderer can interpolate movement");
         await GrantTrace(second, check);
+        await SharedActors(second, other, wire, check);
         var reports = new List<Activity>();
         var parent = Guid.NewGuid();
         using (ExecutionTrace.Enter(parent))
@@ -158,12 +165,140 @@ internal static class OverlayChecks
                 bounds = new { x = bad, y = 5, width = 6, height = 7 } })) == null, "Invalid native geometry is never clamped to a different target: " + bad);
     }
 
-    private static async Task GrantTrace(ControlLease lease, Action<bool, string> check)
+    private static async Task SharedActors(ControlLease lease, AutonomousDesktopChecks.DesktopFixture cli, Wire wire,
+        Action<bool, string> check)
+    {
+        var first = new Dictionary<string, ReadGrant>();
+        var second = new Dictionary<string, ReadGrant>();
+        ControlGrants.Add(first, lease);
+        ControlGrants.Add(second, lease);
+        var index = wire.Calls.Count;
+        int inputs = cli.Actions.Count;
+        foreach (var grants in new[] { first, second })
+        {
+            await GrantTrace(lease, check, grants);
+        }
+        var opened = wire.Calls.Skip(index).Where(a => Equals(a[0], "open")).ToArray();
+        var positioned = wire.Calls.Skip(index).Where(a => Equals(a[0], "update") && !Equals(a[4], "")).ToArray();
+        check(opened.Length == 2 && opened.All(a => Equals(a[1], lease.Id.ToString("N"))) &&
+            opened.Select(a => (string)a[2]).Distinct().Count() == 2 &&
+            opened.All(a => positioned.Any(frame => Equals(frame[1], wire.ActorLeases[(string)a[2]]))) &&
+            cli.Actions.Count == inputs + 2, "Two approved actors on one authorized surface hold distinct live renderer leases without extra input");
+        check(lease.Status.Overlay!.Events.Where(e => e.Result == "cursor" && e.Role == "desktop")
+                .Select(e => e.Actor).Distinct().Count() >= 2,
+            "The bounded journal distinguishes local actor ordinals, not caller-supplied names or native handles");
+        var old = await lease.ObserveAsync(default);
+        var stale = JsonSerializer.SerializeToElement(new { view = old.Id, elementId = old.Elements.First().Id, verb = "Activate", actor = "forged" });
+        try
+        {
+            await second["control/act"].ExecuteWithArguments!(stale, default);
+            check(false, "Injected actor identities must be rejected");
+        }
+        catch (JsonException) { check(cli.Actions.Count == inputs + 2, "A model cannot choose or spoof an actor identity"); }
+        var command = JsonSerializer.SerializeToElement(new { view = old.Id, elementId = old.Elements.First().Id, verb = "Activate" });
+        await first["control/act"].ExecuteWithArguments!(command, default);
+        try
+        {
+            await second["control/act"].ExecuteWithArguments!(command, default);
+            check(false, "A second actor must not be able to replay a consumed view");
+        }
+        catch (IOException) { check(cli.Actions.Count == inputs + 3, "A second actor cannot replay another actor's already-consumed control view"); }
+        check(first["control/act"].MandatoryConfirmation && first["control/act"].MainSessionOnly &&
+            second["control/act"].MandatoryConfirmation && second["control/act"].MainSessionOnly,
+            "Distinct actors do not extend inherited grants or remove mandatory approvals");
+    }
+
+    internal static async Task SealedExecution(Action<bool, string> check)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        var root = Path.Combine(Path.GetTempPath(), "kelpie-sealed-overlay-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var parent = Directory.CreateDirectory(Path.Combine(root, "original")).FullName;
+            var src = Path.Combine(parent, "renderer");
+            await File.WriteAllTextAsync(src, "#!/usr/bin/python3 -I\nimport os,sys\nprint('verified')\n");
+            string digest = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(src)));
+            string imagePath;
+            using (var image = VerifiedOverlayExecutable.Open(src, digest))
+            {
+                imagePath = image.Path;
+                var fd = imagePath[(imagePath.LastIndexOf('/') + 1)..];
+                var flags = File.ReadAllLines($"/proc/self/fdinfo/{fd}").Single(line => line.StartsWith("flags:"));
+                check((Convert.ToInt64(flags.Split(':')[1].Trim(), 8) & 0x80000) != 0,
+                    "The executable image descriptor is marked close-on-exec");
+                Directory.Move(parent, Path.Combine(root, "renamed"));
+                Directory.CreateDirectory(parent);
+                await File.WriteAllTextAsync(src, "#!/usr/bin/python3 -I\nprint('replacement')\n");
+                bool immutable = false;
+                try { using var write = File.OpenWrite(imagePath); write.WriteByte(0); }
+                catch (IOException) { immutable = true; }
+                catch (UnauthorizedAccessException) { immutable = true; }
+                using var child = Process.Start(new ProcessStartInfo(imagePath)
+                { UseShellExecute = false, RedirectStandardOutput = true, WorkingDirectory = "/" })!;
+                string actual = (await child.StandardOutput.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(3))).Trim();
+                await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3));
+                check(immutable && actual == "verified" && child.ExitCode == 0,
+                    "Executable bytes remain immutable after digest verification even when the original executable and directory are replaced");
+            }
+            bool removed = !File.Exists(imagePath) || File.ResolveLinkTarget(imagePath, false)?.FullName.Contains("memfd:kelpie-overlay") != true;
+            check(removed, "Disposal releases the verified executable descriptor");
+            try { using var invalid = VerifiedOverlayExecutable.Open(src, digest); check(false, "Digest mismatches must not launch"); }
+            catch (IOException) { check(true, "A changed package is rejected on the next launch"); }
+            var alias = Path.Combine(root, "alias");
+            File.CreateSymbolicLink(alias, src);
+            try { using var invalid = VerifiedOverlayExecutable.Open(alias, digest); check(false, "A symlink source must not be opened"); }
+            catch (IOException) { check(true, "Source symlinks are rejected before any content can be executed"); }
+
+            var renderer = Path.Combine(root, "wire");
+            await File.WriteAllTextAsync(renderer, """
+                #!/usr/bin/python3 -I
+                import json,os,sys,time
+                for line in sys.stdin:
+                    method = json.loads(line)[0]
+                    if method == "slow":
+                        time.sleep(.30)
+                    if method == "hello":
+                        reply = ["ok",1,"kelpie-overlay-v1"]
+                    elif method == "corrupt":
+                        print("not-json",flush=True)
+                        continue
+                    else:
+                        reply = ["ok",os.getpid(),method]
+                    print(json.dumps(reply),flush=True)
+                """ + "\n");
+            string wireDigest = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(renderer)));
+            await using var local = new OverlayWire(new("companion", renderer, wireDigest));
+            var first = await local.CallAsync(["first"], default);
+            using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+            var slow = local.CallAsync(["slow"], cancel.Token);
+            using var queuedCancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+            var abandoned = local.CallAsync(["not-sent"], queuedCancel.Token);
+            var queued = local.CallAsync(["next"], default);
+            try { await abandoned; check(false, "A request canceled while queued must not be sent"); }
+            catch (OperationCanceledException) { check(true, "Cancellation before acquiring the renderer gate sends no frame"); }
+            var drained = await slow;
+            var next = await queued;
+            check(cancel.IsCancellationRequested && drained[2].GetString() == "slow" &&
+                next[2].GetString() == "next" && first[1].GetInt32() == next[1].GetInt32(),
+                "A canceled in-flight request drains one bounded reply while another actor keeps the same renderer process and framing");
+            try { await local.CallAsync(["corrupt"], default); check(false, "Invalid framing must be discarded"); }
+            catch (JsonException) { check(true, "A corrupt frame, unlike local cancellation, invalidates the shared transport"); }
+            try { await local.CallAsync(["next"], default); check(false, "A corrupt transport must back off"); }
+            catch (IOException) { check(true, "Corruption starts bounded reconnect backoff instead of replaying an action"); }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    private static async Task GrantTrace(ControlLease lease, Action<bool, string> check, Dictionary<string, ReadGrant>? grants = null)
     {
         var view = await lease.ObserveAsync(default);
         var payload = JsonSerializer.Serialize(new { view = view.Id, elementId = view.Elements.First().Id, verb = "Activate" });
-        var grants = new Dictionary<string, ReadGrant>();
-        ControlGrants.Add(grants, lease);
+        if (grants == null)
+        {
+            grants = new Dictionary<string, ReadGrant>();
+            ControlGrants.Add(grants, lease);
+        }
         var shared = new Shared();
         var model = new ModelCatalog("fixture", new Dictionary<string, ModelProfile> { ["fixture"] = new(new FixtureModel(payload)) });
         var session = shared.Open(new Conversation("test-owner", model, grants, ApprovalMode.FullAccess));

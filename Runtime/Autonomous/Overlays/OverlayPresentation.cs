@@ -20,24 +20,25 @@ internal sealed record OverlayRect(double X, double Y, double Width, double Heig
 }
 
 internal sealed record OverlayTarget(int Pid, string Window, string Title, OverlayRect Bounds);
-public sealed record OverlayEvent(long Sequence, long ElapsedMs, string Role, string State, string Result);
+public sealed record OverlayEvent(long Sequence, long ElapsedMs, string Role, string State, string Result, int Actor = 0);
 public sealed record OverlayStatus(string Backend, int Version, OverlayEvent[] Events);
 
 internal sealed class OverlayJournal(string backend, TimeProvider clock)
 {
     private readonly Queue<OverlayEvent> entries = new();
-    private readonly Dictionary<string, (string State, string Result)> last = [];
+    private readonly Dictionary<(string Role, int Actor), (string State, string Result)> last = [];
     private readonly long started = clock.GetTimestamp();
     private long next;
 
-    internal void Add(string role, string state, string outcome)
+    internal void Add(string role, string state, string outcome, int actor)
     {
         lock (entries)
         {
-            if (last.TryGetValue(role, out var previous) && previous == (state, outcome)) return;
-            last[role] = (state, outcome);
+            if (last.TryGetValue((role, actor), out var previous) && previous == (state, outcome)) return;
+            last[(role, actor)] = (state, outcome);
+            if (outcome == "retired" || state == "off") last.Remove((role, actor));
             if (entries.Count == 48) entries.Dequeue();
-            entries.Enqueue(new(++next, (long)clock.GetElapsedTime(started).TotalMilliseconds, role, state, outcome));
+            entries.Enqueue(new(++next, (long)clock.GetElapsedTime(started).TotalMilliseconds, role, state, outcome, actor));
         }
     }
 
@@ -52,6 +53,7 @@ internal sealed class OverlayPresentation
     private static readonly string[] SkyStates = ["active", "listening", "working", "speaking", "paused"];
     private static readonly string[] DesktopStates = ["planning", "working", "waiting", "checking"];
     private readonly string session, actor, role;
+    private readonly int actorNumber;
     private readonly IOverlayWire wire;
     private readonly OverlayJournal journal;
     private readonly TimeProvider clock;
@@ -69,18 +71,22 @@ internal sealed class OverlayPresentation
     private bool retired, started;
     private long stateVersion, pinEpoch, epoch;
 
-    internal OverlayPresentation(IOverlayWire wire, Guid session, bool sky, OverlayJournal journal, TimeProvider clock)
+    internal OverlayPresentation(IOverlayWire wire, Guid session, bool sky, OverlayJournal journal, TimeProvider clock, int actorNumber = 0)
     {
         this.wire = wire;
         this.session = session.ToString("N");
         this.journal = journal;
         this.clock = clock;
+        this.actorNumber = actorNumber;
         actor = Guid.NewGuid().ToString("N");
         role = sky ? "sky" : "desktop";
         desired = sky ? "active" : "working";
-        timer = clock.CreateTimer(_ => Schedule(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        if (ExecutionContext.IsFlowSuppressed()) timer = NewTimer();
+        else using (ExecutionContext.SuppressFlow()) timer = NewTimer();
         if (sky) Start();
     }
+
+    private ITimer NewTimer() => clock.CreateTimer(_ => Schedule(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
 
     internal void Start()
     {
@@ -88,7 +94,7 @@ internal sealed class OverlayPresentation
         {
             if (started || retired) return;
             started = true;
-            journal.Add(role, desired, "selected");
+            journal.Add(role, desired, "selected", actorNumber);
             timer.Change(TimeSpan.Zero, TimeSpan.FromSeconds(1));
         }
     }
@@ -102,7 +108,7 @@ internal sealed class OverlayPresentation
             desired = next;
             if (next == "paused") ++epoch;
             ++stateVersion;
-            if (started) journal.Add(role, next, "requested");
+            if (started) journal.Add(role, next, "requested", actorNumber);
         }
         Schedule();
     }
@@ -113,7 +119,8 @@ internal sealed class OverlayPresentation
         {
             if (!started || retired || Interlocked.Exchange(ref worker, 1) != 0) return;
         }
-        _ = Tick();
+        if (ExecutionContext.IsFlowSuppressed()) _ = Tick();
+        else using (ExecutionContext.SuppressFlow()) _ = Tick();
     }
 
     private async Task Tick()
@@ -146,10 +153,11 @@ internal sealed class OverlayPresentation
                 var opened = await Call(["open", session, actor, role], stop.Token);
                 lease = Handle(opened);
                 if (lease == null) throw new IOException();
-                journal.Add(role, state, "opened");
+                journal.Add(role, state, "opened", actorNumber);
                 sequence = 0;
                 sent = 0;
             }
+            stop.Token.ThrowIfCancellationRequested();
             if (action)
             {
                 if (target != null && state != "paused") await BindAsync(target, stop.Token);
@@ -166,17 +174,18 @@ internal sealed class OverlayPresentation
             lock (sync) if (retired || stateVersion != version) return "superseded";
             var result = await Call(["update", lease!, ++sequence, state, pin ?? "", pin == null ? 0 : x, pin == null ? 0 : y], stop.Token);
             sent = Stopwatch.GetTimestamp();
+            stop.Token.ThrowIfCancellationRequested();
             string? outcome = result.GetArrayLength() == 2 && result[1].ValueKind == JsonValueKind.String ? result[1].GetString() : null;
             if (outcome is not ("indicator" or "cursor" or "throttled") || outcome == "cursor" && pin == null)
                 throw new IOException();
             if (outcome != "cursor") pin = null;
-            lock (sync) if (!retired && stateVersion == version) journal.Add(role, state, outcome);
+            lock (sync) if (!retired && stateVersion == version) journal.Add(role, state, outcome, actorNumber);
             return outcome;
         }
         catch (Exception error) when (Recoverable(error))
         {
             if (entered) pin = null;
-            lock (sync) if (!retired && stateVersion == version) journal.Add(role, state, "unavailable");
+            lock (sync) if (!retired && stateVersion == version) journal.Add(role, state, "unavailable", actorNumber);
             return "unavailable";
         }
         finally { if (entered) gate.Release(); }
@@ -232,7 +241,7 @@ internal sealed class OverlayPresentation
         {
             if (retired) return Task.CompletedTask;
             retired = true;
-            journal.Add(role, desired, "retired");
+            journal.Add(role, desired, "retired", actorNumber);
         }
         timer.Dispose();
         return CloseAsync();
@@ -248,10 +257,10 @@ internal sealed class OverlayPresentation
             {
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
                 await Call(["close", lease], deadline.Token);
-                journal.Add(role, "off", "closed");
+                journal.Add(role, "off", "closed", actorNumber);
             }
         }
-        catch (Exception error) when (Recoverable(error)) { journal.Add(role, "off", "unavailable"); }
+        catch (Exception error) when (Recoverable(error)) { journal.Add(role, "off", "unavailable", actorNumber); }
         finally { lease = pin = null; gate.Release(); }
     }
 

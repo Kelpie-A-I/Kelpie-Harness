@@ -5,7 +5,7 @@ namespace Kelpie.Runtime.Autonomous;
 public sealed class ControlLease
 {
     private sealed record Scene(string Revision, string? Context, ControlView View);
-    private sealed record Epoch(long Id, CancellationToken Token, long? SkyId = null, CancellationToken SkyToken = default);
+    private sealed record Epoch(long Id, CancellationToken Token, long? SkyId = null, CancellationToken SkyToken = default, Guid? Actor = null);
     private sealed class SurfaceOperation(bool forSky, CancellationToken caller)
     {
         private readonly CancellationTokenSource cancellation = CancellationTokenSource.CreateLinkedTokenSource(caller);
@@ -35,6 +35,8 @@ public sealed class ControlLease
     private readonly DesktopAdapter? overlayDesktop;
     private readonly OverlayJournal? overlayJournal;
     private OverlayPresentation? desktopOverlay, skyOverlay;
+    private readonly Dictionary<Guid, OverlayPresentation> actorOverlays = [];
+    private int nextActor;
     private Task retiredVisuals = Task.CompletedTask;
     private CancellationTokenSource current = new();
     private CancellationTokenSource sky = new();
@@ -80,7 +82,27 @@ public sealed class ControlLease
     }
 
     private OverlayPresentation? NewOverlay(bool sky) => overlayDesktop == null ? null :
-        new(overlayDesktop.Overlay!, Id, sky, overlayJournal!, clock);
+        new(overlayDesktop.Overlay!, Id, sky, overlayJournal!, clock, sky ? 0 : ++nextActor);
+
+    private OverlayPresentation? ForActor(Guid? actor, bool create = false)
+    {
+        if (!actor.HasValue) return desktopOverlay;
+        if (actorOverlays.TryGetValue(actor.Value, out var existing)) return existing;
+        if (!create || overlayDesktop == null || actorOverlays.Count >= 6) return null;
+        var added = NewOverlay(false)!;
+        actorOverlays.Add(actor.Value, added);
+        return added;
+    }
+
+    private void RetireActors()
+    {
+        foreach (var entry in actorOverlays.Values)
+        {
+            OverlayPresentation? actor = entry;
+            Retire(ref actor);
+        }
+        actorOverlays.Clear();
+    }
 
     private void Retire(ref OverlayPresentation? overlay)
     {
@@ -151,6 +173,7 @@ public sealed class ControlLease
                     previous = BeginEpoch();
                     activeSurface?.Cancel();
                     Retire(ref desktopOverlay);
+                    RetireActors();
                     if (phase == ControlPhase.Active && AllowsActions) desktopOverlay = NewOverlay(false);
                     if (skyAttached && phase is ControlPhase.Paused or ControlPhase.Active)
                     {
@@ -271,13 +294,13 @@ public sealed class ControlLease
         catch (AggregateException) { }
     }
 
-    private Epoch Enter(bool sky = false)
+    private Epoch Enter(bool sky = false, Guid? actor = null)
     {
         CheckExpiry();
         lock (sync)
         {
             Active(sky);
-            return Current(sky);
+            return Current(sky) with { Actor = actor };
         }
     }
 
@@ -326,6 +349,9 @@ public sealed class ControlLease
     public Task<ControlView> ObserveAsync(CancellationToken token, bool sky = false) =>
         ObserveAsync(Enter(sky), token);
 
+    internal Task<ControlView> ObserveForGrantAsync(Guid actor, CancellationToken token) =>
+        ObserveAsync(Enter(actor: actor), token);
+
     private Task<ControlView> ObserveAsync(Epoch epoch, CancellationToken token) =>
         SurfaceCall(epoch, ct => ObserveCoreAsync(epoch, ct), token);
 
@@ -344,7 +370,7 @@ public sealed class ControlLease
         OverlayPresentation? checking;
         lock (sync)
         {
-            checking = epoch.SkyId == null ? desktopOverlay : null;
+            checking = epoch.SkyId == null ? ForActor(epoch.Actor) : null;
             checking?.State("checking");
         }
         try { observation = await target.Adapter.ObserveAsync(token); }
@@ -463,8 +489,8 @@ public sealed class ControlLease
         return true;
     }
 
-    internal Task ActFromApprovedToolAsync(ControlRequest request, CancellationToken token) =>
-        ActAsync(Enter(), request, token);
+    internal Task ActFromApprovedToolAsync(ControlRequest request, CancellationToken token, Guid? actor = null) =>
+        ActAsync(Enter(actor: actor), request, token);
 
     private Task<bool> ActAsync(Epoch epoch, ControlRequest request, CancellationToken token) =>
         SurfaceCall(epoch, async ct =>
@@ -480,7 +506,7 @@ public sealed class ControlLease
                 var approved = Validate(request);
                 action = new(approved.Scene.Revision, request.ElementId, request.Verb, request.Text);
                 presentation = epoch.SkyId.HasValue ? skyCursor : cursor;
-                overlay = epoch.SkyId.HasValue ? skyOverlay : desktopOverlay;
+                overlay = epoch.SkyId.HasValue ? skyOverlay : ForActor(epoch.Actor, create: true);
                 overlay?.State("working");
                 actionInProgress = true;
                 scene = null;
@@ -491,7 +517,12 @@ public sealed class ControlLease
                 if (overlay != null) await overlayDesktop!.ActAsync(action, null, overlay, ct);
                 else if (presentation != null) await desktop!.ActAsync(action, presentation, ct);
                 else if (browserCursor != null) await browser!.ActAsync(action, browserCursor, ct);
-                else await target.Adapter.ActAsync(action, ct);
+                else
+                {
+                    if (overlayDesktop != null && epoch.Actor.HasValue)
+                        await Kelpie.ExecutionTrace.ReportOverlayAsync("unavailable", System.Diagnostics.Stopwatch.GetTimestamp());
+                    await target.Adapter.ActAsync(action, ct);
+                }
                 ct.ThrowIfCancellationRequested();
                 lock (sync) Verify(epoch);
                 return true;

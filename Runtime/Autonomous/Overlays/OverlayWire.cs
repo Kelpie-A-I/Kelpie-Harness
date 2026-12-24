@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -16,6 +15,7 @@ internal sealed class OverlayWire(OverlayRendererOptions options) : IOverlayWire
 {
     private readonly SemaphoreSlim gate = new(1);
     private Process? process;
+    private VerifiedOverlayExecutable? executable;
     private bool closed;
     private long failedAt;
 
@@ -25,7 +25,8 @@ internal sealed class OverlayWire(OverlayRendererOptions options) : IOverlayWire
         try
         {
             if (closed) throw new ObjectDisposedException(nameof(OverlayWire));
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            token.ThrowIfCancellationRequested();
+            using var deadline = new CancellationTokenSource();
             deadline.CancelAfter(TimeSpan.FromSeconds(2));
             try
             {
@@ -40,6 +41,7 @@ internal sealed class OverlayWire(OverlayRendererOptions options) : IOverlayWire
                         version != 1 || hello[2].GetString() != "kelpie-overlay-v1") throw new IOException("Incompatible overlay renderer.");
                     failedAt = 0;
                 }
+                if (token.IsCancellationRequested) throw new CallerCancelled(token);
                 var result = await Exchange(process, request, deadline.Token);
                 if (result.GetArrayLength() == 2 && result[0].ValueKind == JsonValueKind.String && result[0].GetString() == "error" &&
                     result[1].ValueKind == JsonValueKind.String && result[1].GetString() == "Disconnected")
@@ -50,12 +52,14 @@ internal sealed class OverlayWire(OverlayRendererOptions options) : IOverlayWire
                 return result;
             }
             catch (OverlayBackoff) { throw; }
+            catch (CallerCancelled) { throw new OperationCanceledException(token); }
             catch { failedAt = Stopwatch.GetTimestamp(); Drop(); throw; }
         }
         finally { gate.Release(); }
     }
 
     private sealed class OverlayBackoff : IOException { }
+    private sealed class CallerCancelled(CancellationToken token) : OperationCanceledException(token);
 
     private static async Task<JsonElement> Exchange(Process process, object[] request, CancellationToken token)
     {
@@ -89,16 +93,11 @@ internal sealed class OverlayWire(OverlayRendererOptions options) : IOverlayWire
             !string.Equals(Environment.GetEnvironmentVariable("XDG_SESSION_TYPE"), "wayland", StringComparison.OrdinalIgnoreCase) ||
             !(Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP") ?? "").Split(':').Contains("GNOME", StringComparer.OrdinalIgnoreCase)))
             throw new IOException("This renderer needs a local GNOME Wayland seat.");
-        var path = gnome ? "/usr/bin/python3" : options.Executable!;
-        if (!gnome)
-        {
-            using var binary = File.OpenRead(path);
-            if (!Convert.ToHexString(SHA256.HashData(binary)).Equals(options.Sha256, StringComparison.OrdinalIgnoreCase))
-                throw new IOException("The configured renderer no longer matches its trusted digest.");
-        }
+        if (!gnome) executable = VerifiedOverlayExecutable.Open(options.Executable!, options.Sha256!);
+        var path = gnome ? "/usr/bin/python3" : executable!.Path;
         var config = new ProcessStartInfo(path)
         {
-            WorkingDirectory = Path.GetDirectoryName(path)!, UseShellExecute = false, CreateNoWindow = true,
+            WorkingDirectory = gnome ? "/usr/bin" : "/", UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
             StandardInputEncoding = new UTF8Encoding(false)
         };
@@ -117,23 +116,38 @@ internal sealed class OverlayWire(OverlayRendererOptions options) : IOverlayWire
         }
         else config.ArgumentList.Add("--kelpie-overlay-stdio-v1");
         var child = Process.Start(config) ?? throw new IOException("The local overlay was not started.");
-        _ = Drain(child);
+        if (ExecutionContext.IsFlowSuppressed()) _ = Drain(child);
+        else using (ExecutionContext.SuppressFlow()) _ = Drain(child);
         return child;
     }
 
     private static async Task Drain(Process child)
     {
-        try { await child.StandardError.BaseStream.CopyToAsync(Stream.Null); }
-        catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException) { }
+        try
+        {
+            var buffer = new byte[1024];
+            int remaining = 64 * 1024;
+            while (remaining > 0)
+            {
+                int read = await child.StandardError.BaseStream.ReadAsync(buffer.AsMemory(0, Math.Min(remaining, buffer.Length)));
+                if (read == 0) break;
+                remaining -= read;
+            }
+        }
+        catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException or OperationCanceledException) { }
     }
 
     private void Drop()
     {
-        if (process == null) return;
-        try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
-        catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception) { }
-        process.Dispose();
-        process = null;
+        try
+        {
+            if (process == null) return;
+            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+            catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            process.Dispose();
+            process = null;
+        }
+        finally { executable?.Dispose(); executable = null; }
     }
 
     public async ValueTask DisposeAsync()
