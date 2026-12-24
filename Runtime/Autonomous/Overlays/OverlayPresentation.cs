@@ -61,12 +61,13 @@ internal sealed class OverlayPresentation
     private readonly ITimer timer;
     private string desired;
     private string? lease, pin;
+    private (int Pid, string Window, string Title)? subject;
     private double x, y;
     private long aimed, sent;
     private uint sequence;
     private int worker;
     private bool retired, started;
-    private long stateVersion;
+    private long stateVersion, pinEpoch, epoch;
 
     internal OverlayPresentation(IOverlayWire wire, Guid session, bool sky, OverlayJournal journal, TimeProvider clock)
     {
@@ -99,6 +100,7 @@ internal sealed class OverlayPresentation
         {
             if (retired || desired == next) return;
             desired = next;
+            if (next == "paused") ++epoch;
             ++stateVersion;
             if (started) journal.Add(role, next, "requested");
         }
@@ -150,9 +152,10 @@ internal sealed class OverlayPresentation
             }
             if (action)
             {
-                pin = null;
                 if (target != null && state != "paused") await BindAsync(target, stop.Token);
+                else pin = null;
             }
+            lock (sync) if (pinEpoch != epoch) pin = null;
             if (state == "paused" || pin != null && clock.GetElapsedTime(aimed) > TimeSpan.FromMilliseconds(1600))
                 pin = null;
             if (sent != 0 && state != "paused")
@@ -181,9 +184,17 @@ internal sealed class OverlayPresentation
 
     private async Task BindAsync(OverlayTarget target, CancellationToken token)
     {
-        var bound = await Call(["bind", lease!, target.Pid, target.Title], token);
-        var handle = Handle(bound);
-        if (handle == null) return;
+        long observedEpoch;
+        lock (sync) observedEpoch = epoch;
+        var identity = (target.Pid, target.Window, target.Title);
+        string? handle = subject == identity && pinEpoch == observedEpoch ? pin : null;
+        pin = null;
+        if (handle == null)
+        {
+            var bound = await Call(["bind", lease!, target.Pid, target.Title], token);
+            handle = Handle(bound);
+            if (handle == null) return;
+        }
         var mapped = await Call(["map", lease!, handle, target.Pid, target.Window], token);
         if (mapped.GetArrayLength() != 5 || !Number(mapped[1], 1, 65535, out int width) ||
             !Number(mapped[2], 1, 65535, out int height) || !Number(mapped[3], -65535, 65535, out int dx) ||
@@ -193,7 +204,7 @@ internal sealed class OverlayPresentation
         var nx = rect.X + rect.Width / 2 + dx;
         var ny = rect.Y + rect.Height / 2 + dy;
         if (!(nx >= 0 && ny >= 0 && nx < 65535 && ny < 65535)) return;
-        (pin, x, y, aimed) = (handle, nx, ny, clock.GetTimestamp());
+        (pin, x, y, aimed, pinEpoch, subject) = (handle, nx, ny, clock.GetTimestamp(), observedEpoch, identity);
     }
 
     private async Task<JsonElement> Call(object[] request, CancellationToken token)

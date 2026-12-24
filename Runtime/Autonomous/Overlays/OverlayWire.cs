@@ -17,6 +17,7 @@ internal sealed class OverlayWire(OverlayRendererOptions options) : IOverlayWire
     private readonly SemaphoreSlim gate = new(1);
     private Process? process;
     private bool closed;
+    private long failedAt;
 
     public async Task<JsonElement> CallAsync(object[] request, CancellationToken token)
     {
@@ -26,32 +27,53 @@ internal sealed class OverlayWire(OverlayRendererOptions options) : IOverlayWire
             if (closed) throw new ObjectDisposedException(nameof(OverlayWire));
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(TimeSpan.FromSeconds(2));
-            if (process is not { HasExited: false })
-            {
-                Drop();
-                process = Start();
-            }
             try
             {
-                var line = JsonSerializer.Serialize(request);
-                if (line.Length > 4094) throw new InvalidDataException("Invalid overlay request.");
-                await process.StandardInput.WriteLineAsync(line.AsMemory(), deadline.Token);
-                await process.StandardInput.FlushAsync(deadline.Token);
-                var bytes = new byte[1024];
-                int i = 0;
-                do
+                if (process is not { HasExited: false })
                 {
-                    if (i == bytes.Length || await process.StandardOutput.BaseStream.ReadAsync(bytes.AsMemory(i, 1), deadline.Token) != 1)
-                        throw new IOException("The local overlay connection ended.");
-                } while (bytes[i++] != (byte)'\n');
-                using var reply = JsonDocument.Parse(bytes.AsMemory(0, i), new() { MaxDepth = 3 });
-                if (reply.RootElement.ValueKind != JsonValueKind.Array || reply.RootElement.GetArrayLength() is < 1 or > 5)
-                    throw new IOException("Invalid local overlay reply.");
-                return reply.RootElement.Clone();
+                    if (failedAt != 0 && Stopwatch.GetElapsedTime(failedAt) < TimeSpan.FromSeconds(4))
+                        throw new OverlayBackoff();
+                    Drop();
+                    process = Start();
+                    var hello = await Exchange(process, ["hello"], deadline.Token);
+                    if (hello.GetArrayLength() != 3 || hello[0].GetString() != "ok" || !hello[1].TryGetInt32(out int version) ||
+                        version != 1 || hello[2].GetString() != "kelpie-overlay-v1") throw new IOException("Incompatible overlay renderer.");
+                    failedAt = 0;
+                }
+                var result = await Exchange(process, request, deadline.Token);
+                if (result.GetArrayLength() == 2 && result[0].ValueKind == JsonValueKind.String && result[0].GetString() == "error" &&
+                    result[1].ValueKind == JsonValueKind.String && result[1].GetString() == "Disconnected")
+                {
+                    Drop();
+                    return JsonSerializer.SerializeToElement(new[] { "error", "UnknownLease" });
+                }
+                return result;
             }
-            catch { Drop(); throw; }
+            catch (OverlayBackoff) { throw; }
+            catch { failedAt = Stopwatch.GetTimestamp(); Drop(); throw; }
         }
         finally { gate.Release(); }
+    }
+
+    private sealed class OverlayBackoff : IOException { }
+
+    private static async Task<JsonElement> Exchange(Process process, object[] request, CancellationToken token)
+    {
+        var line = JsonSerializer.Serialize(request);
+        if (line.Length > 4094) throw new InvalidDataException("Invalid overlay request.");
+        await process.StandardInput.WriteLineAsync(line.AsMemory(), token);
+        await process.StandardInput.FlushAsync(token);
+        var bytes = new byte[1024];
+        int i = 0;
+        do
+        {
+            if (i == bytes.Length || await process.StandardOutput.BaseStream.ReadAsync(bytes.AsMemory(i, 1), token) != 1)
+                throw new IOException("The local overlay connection ended.");
+        } while (bytes[i++] != (byte)'\n');
+        using var reply = JsonDocument.Parse(bytes.AsMemory(0, i), new() { MaxDepth = 3 });
+        if (reply.RootElement.ValueKind != JsonValueKind.Array || reply.RootElement.GetArrayLength() is < 1 or > 5)
+            throw new IOException("Invalid local overlay reply.");
+        return reply.RootElement.Clone();
     }
 
     private Process Start()

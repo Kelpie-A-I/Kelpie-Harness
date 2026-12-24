@@ -63,6 +63,8 @@ class DesktopBus:
 
     def run(self, message):
         match message:
+            case ["hello"]:
+                return [1, "kelpie-overlay-v1"]
             case ["open", session, agent, kind]:
                 lease, _ = self.call("Open", "(usss)", [1, session, agent, kind], "(su)")
                 return [lease]
@@ -98,7 +100,9 @@ def main():
         except GLib.Error as err:
             name = Gio.DBusError.get_remote_error(err) or ""
             code = name.rsplit(".", 1)[-1]
-            result = ["error", code if code in {"NotOwner", "UnknownLease", "Unavailable", "AtCapacity", "SkyAlreadyOpen"} else "Unavailable"]
+            if code in {"NameHasNoOwner", "ServiceUnknown", "Disconnected"}:
+                code = "Disconnected"
+            result = ["error", code if code in {"Disconnected", "NotOwner", "UnknownLease", "Unavailable", "AtCapacity", "SkyAlreadyOpen"} else "Unavailable"]
         except (ValueError, TypeError, OverflowError):
             result = ["error", "Unavailable"]
         print(json.dumps(result, separators=(",", ":")), flush=True)

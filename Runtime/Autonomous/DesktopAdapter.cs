@@ -28,6 +28,7 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
     private View? latest;
     private int disposed;
 
+    private sealed record VerifiedWindow(string DisplayTitle, string? ExactTitle);
     private sealed record Entry(string QualifiedRef, string ReferenceFingerprint, ControlElement Control, OverlayRect? Bounds, string? SourceTitle);
     private sealed record View(string Session, string Revision, Dictionary<string, Entry> Entries, string Title, string? ExactTitle);
 
@@ -126,7 +127,7 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
                 cursorSessions.Add(cursor);
                 cursorScope = await cursor.StartAsync(stop.Token);
             }
-            var current = await RefreshAsync(cursorScope ?? session, stop.Token);
+            var current = await RefreshAsync(cursorScope ?? session, stop.Token, overlay != null);
             if (!current.Entries.TryGetValue(action.ElementId, out var fresh) ||
                 !SameControl(entry.Control, fresh.Control))
                 throw new InvalidOperationException("The selected desktop control or its live state changed.");
@@ -172,7 +173,7 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
         await gate.WaitAsync(stop.Token);
         try
         {
-            string title = await VerifyWindowAsync(stop.Token) ?? string.Empty;
+            string title = (await VerifyWindowAsync(stop.Token)).DisplayTitle;
             var image = await capture.CaptureAsync(binding, title, stop.Token);
             stop.Token.ThrowIfCancellationRequested();
             return image;
@@ -214,10 +215,10 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
         await Kelpie.ExecutionTrace.ReportOverlayAsync(outcome, started);
     }
 
-    private async Task<View> RefreshAsync(string scope, CancellationToken token)
+    private async Task<View> RefreshAsync(string scope, CancellationToken token, bool includeGeometry = false)
     {
         var before = await VerifyWindowAsync(token);
-        string[] geometry = Overlay == null ? [] : ["--include-bounds"];
+        string[] geometry = includeGeometry ? ["--include-bounds"] : [];
         using var observation = await RunAsync("snapshot",
             ["--surface=window", $"--app={binding.Application}", $"--window-id={binding.WindowId}",
                 "--max-depth=16", "--interactive-only", .. geometry, "--timeout-ms=3000"], null, token, scope);
@@ -233,11 +234,11 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
         var entries = Get(map.RootElement, "inner");
         if (entries.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException("The desktop reference map is unavailable.");
-        var controls = ParseTree(Get(data, "tree"), entries, revision, token);
+        var controls = ParseTree(Get(data, "tree"), entries, revision, token, includeGeometry);
         var after = await VerifyWindowAsync(token);
         token.ThrowIfCancellationRequested();
         string? title = ReadString(window, "title");
-        string? exact = Bounded(title!) && title == before && title == after ? title : null;
+        string? exact = Bounded(title) && title == before.ExactTitle && title == after.ExactTitle ? title : null;
         return new View(scope, revision, controls, Display(title, 180), exact);
     }
 
@@ -255,7 +256,7 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
         previous.Focused == current.Focused && previous.Enabled == current.Enabled &&
         previous.Actions.SequenceEqual(current.Actions);
 
-    private async Task<string?> VerifyWindowAsync(CancellationToken token)
+    private async Task<VerifiedWindow> VerifyWindowAsync(CancellationToken token)
     {
         using var list = await RunAsync("list-windows", [$"--app={binding.Application}", "--timeout-ms=1500"], null, token);
         var data = list.RootElement.GetProperty("data");
@@ -268,8 +269,9 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
             Get(owners[0], "accessible").ValueKind == JsonValueKind.False)
             throw new InvalidOperationException("The authorized desktop window is unavailable or its process changed.");
         var title = ReadString(owners[0], "title");
-        return Bounded(title!) && data.EnumerateArray().Count(window => HasPid(window, binding.ProcessId) &&
+        var exact = Bounded(title) && data.EnumerateArray().Count(window => HasPid(window, binding.ProcessId) &&
             ReadString(window, "title") == title) == 1 ? title : null;
+        return new(Display(title, 256), exact);
     }
 
     private async Task<JsonDocument> RunAsync(string command, string[] parameters, string? input, CancellationToken token,
@@ -291,7 +293,7 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
         return result;
     }
 
-    private Dictionary<string, Entry> ParseTree(JsonElement root, JsonElement map, string revision, CancellationToken token)
+    private Dictionary<string, Entry> ParseTree(JsonElement root, JsonElement map, string revision, CancellationToken token, bool includeGeometry)
     {
         var entries = new Dictionary<string, Entry>(StringComparer.Ordinal);
         int seen = 0;
@@ -341,7 +343,7 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
                         string id = "d-" + Digest(JsonSerializer.Serialize(new { context, path, role, rawName, identity, description }));
                         if (!entries.TryAdd(id, new Entry(qualifiedRef, Digest(saved.GetRawText()),
                                 new ControlElement(id, displayRole, name, [.. verbs], states.Contains("focused"), enabled),
-                                Overlay == null ? null : OverlayRect.FromWindowReference(saved), ReadString(saved, "source_window_title"))))
+                                includeGeometry ? OverlayRect.FromWindowReference(saved) : null, ReadString(saved, "source_window_title"))))
                             throw new InvalidDataException("The desktop accessibility node identity was ambiguous.");
                     }
                 }

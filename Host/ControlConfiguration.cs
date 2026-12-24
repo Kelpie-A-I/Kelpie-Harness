@@ -36,15 +36,15 @@ internal static class ControlConfiguration
         try
         {
             foreach (var entry in targets)
-                {
+            {
                 if (entry.Desktop?.Overlay != null)
                 {
                     var requested = entry.Desktop.Overlay;
-                    if (requested.Backend == "gnome" && requested is { Executable: null, Sha256: null }) { }
-                    else if (requested.Backend == "companion" && requested.Executable is { } executable &&
+                    if (requested.Backend == "companion" && requested.Executable is { } executable &&
                         requested.Sha256 is { Length: 64 } hash && hash.All(char.IsAsciiHexDigit))
                         requested = requested with { Executable = TrustedFile(executable, workspace, 160 * 1024 * 1024), Sha256 = hash.ToUpperInvariant() };
-                    else throw new InvalidDataException("Invalid local overlay renderer configuration.");
+                    else if (requested is not { Backend: "gnome", Executable: null, Sha256: null })
+                        throw new InvalidDataException("Invalid local overlay renderer configuration.");
                     if (selection != null && selection != requested)
                         throw new InvalidDataException("A local seat can use only one overlay renderer.");
                     selection = requested;

@@ -50,6 +50,7 @@ public sealed class ControlLease
     private int observingSky;
     private int interpreting;
     private bool voiceAttached;
+    private long voiceIdentity;
 
     internal ControlLease(ControlTarget target, ControlTargetInfo info, SemaphoreSlim surface, ControlOpen options,
         TimeProvider clock)
@@ -220,16 +221,17 @@ public sealed class ControlLease
             if (!info.CanUseVoice || !AllowsActions || voiceAttached)
                 throw new ControlUnavailableException("Voice needs an authorized active Sky session and a free audio channel.");
             voiceAttached = true;
-            var identity = skyVersion;
+            var identity = ++voiceIdentity;
             return new SkyVoiceAttachment(sky.Token, state =>
             {
-                lock (sync) if (voiceAttached && skyVersion == identity && phase == ControlPhase.Active) skyOverlay?.State(state);
+                lock (sync) if (voiceAttached && voiceIdentity == identity && skyAttached && phase == ControlPhase.Active) skyOverlay?.State(state);
             }, () =>
             {
                 lock (sync)
                 {
+                    if (voiceIdentity != identity) return;
                     voiceAttached = false;
-                    if (skyVersion == identity && phase == ControlPhase.Active) skyOverlay?.State("active");
+                    if (voiceIdentity == identity && skyAttached && phase == ControlPhase.Active) skyOverlay?.State("active");
                 }
             });
         }
