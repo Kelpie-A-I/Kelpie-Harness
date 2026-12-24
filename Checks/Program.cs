@@ -1,6 +1,7 @@
 using Kelpie;
 if (args is ["--offline-bench" or "--offline-bench-native"]) { Environment.ExitCode = await OfflineDecisionBench.Run(args[0] == "--offline-bench-native"); return; }
 if (args is ["--autonomous-sim"]) { await AutonomousMatrix.Run(); return; }
+if (args is ["--multi-file-engineering-live"]) { Environment.ExitCode = await MultiFileEngineeringBench.LiveRun(); return; }
 if (args is ["--engineering-bench"]) { Environment.ExitCode = await EngineeringBench.Run(); return; }
 if (args is ["--code-comparison"]) { Environment.ExitCode = await CodeComparison.Run(); return; }
 if (args is ["--sdk-bench"]) { Environment.ExitCode = await DecisionSdkBench.Run(); return; }
@@ -185,6 +186,8 @@ Check(transient.Attempts == 3 && recovered.OfType<Delta>().Single().Text == "ok"
 if (args is ["--portable"]) return;
 await ExecutionTraceChecks.Native(Check);
 await DecisionChecks.Run(Check, true);
+using (var engineeringDeadline = new CancellationTokenSource(TimeSpan.FromMinutes(2)))
+    await MultiFileEngineeringBench.Native(Check, engineeringDeadline.Token);
 await McpCodeModeChecks.RunNative(Check, default);
 await Modes.Run(Check);
 await Workflows.Run(Check);
