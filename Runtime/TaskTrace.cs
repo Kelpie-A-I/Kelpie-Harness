@@ -54,7 +54,9 @@ internal sealed class TaskTrace(Guid id, ActionMode mode)
             if (inference.Kind == "decision") decisions++;
             else llm++;
             if (inference.Status == "failed") failures++;
-            if (inference.Status == "completed" && trace is { Id: Guid origin, OutputCalls: { } output })
+            if ((inference.Status == "completed" ||
+                 inference.Status == "failed" && trace?.Source == CodeModeHelp.InvalidArgumentsSource) &&
+                trace is { Id: Guid origin, OutputCalls: { } output })
             {
                 foreach (string call in output)
                 {

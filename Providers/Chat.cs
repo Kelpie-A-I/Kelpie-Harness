@@ -39,7 +39,27 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
     private sealed class Partial
     {
         public string? Id, Name;
+        public bool IdentityChanged;
         public readonly StringBuilder Arguments = new();
+    }
+
+    private static Request ParseTerminalCall(Partial call, bool recoverable)
+    {
+        string arguments = call.Arguments.ToString();
+        Request Rejection() => new(new ReadCall(call.Id!, "codemode", "")
+        {
+            RejectedCodeArgumentBytes = Encoding.UTF8.GetByteCount(arguments)
+        });
+        try
+        {
+            using var json = JsonDocument.Parse(arguments);
+            var parsed = Functions.Parse(call.Id ?? Guid.NewGuid().ToString("N"), call.Name, json.RootElement);
+            return recoverable && string.IsNullOrWhiteSpace(parsed.Resource) ? Rejection() : new Request(parsed);
+        }
+        catch (Exception error) when (recoverable && error is JsonException or InvalidDataException)
+        {
+            return Rejection();
+        }
     }
 
     public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
@@ -83,6 +103,11 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             if (data == "[DONE]")
             {
                 if (finish == "length" && calls.Count == 0) throw new ContextOverflowException("Generation reached its limit.");
+                bool recoverable = finish == "tool_calls" && calls.Count == 1 && calls.TryGetValue(0, out var candidate) &&
+                    !candidate.IdentityChanged && candidate.Name == "codemode" &&
+                    candidate.Id is { Length: > 0 and <= 256 } candidateId &&
+                    !string.IsNullOrWhiteSpace(candidateId) && !candidateId.Any(char.IsControl) &&
+                    instructions?.Tools?.ContainsKey("codemode") == true;
                 // Some providers close a forced function stream with stop. Only accept this
                 // when explicitly opted in by the provider capability, and only for one
                 // explicitly requested, advertised function. Arguments still go through
@@ -96,11 +121,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
                 if (finish is not ("stop" or "tool_calls") || calls.Count > 0 && finish != "tool_calls")
                     throw new InvalidDataException("Incomplete generation.");
                 foreach (var call in calls.Values)
-                {
-                    using var json = JsonDocument.Parse(call.Arguments.ToString());
-                    yield return new Request(Functions.Parse(call.Id ?? Guid.NewGuid().ToString("N"),
-                        call.Name, json.RootElement));
-                }
+                    yield return ParseTerminalCall(call, recoverable);
                 yield break;
             }
 
@@ -132,9 +153,19 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
                 var index = fragment.GetProperty("index").GetInt32();
                 if (index is < 0 or >= 32) throw new InvalidDataException();
                 if (!calls.TryGetValue(index, out var part)) calls[index] = part = new();
-                if (fragment.TryGetProperty("id", out var id)) part.Id = id.GetString();
+                if (fragment.TryGetProperty("id", out var id))
+                {
+                    string? value = id.GetString();
+                    part.IdentityChanged |= string.IsNullOrWhiteSpace(value) || part.Id != null && value != part.Id;
+                    part.Id = value;
+                }
                 if (!fragment.TryGetProperty("function", out var function)) continue;
-                if (function.TryGetProperty("name", out var name)) part.Name = name.GetString();
+                if (function.TryGetProperty("name", out var name))
+                {
+                    string? value = name.GetString();
+                    part.IdentityChanged |= string.IsNullOrWhiteSpace(value) || part.Name != null && value != part.Name;
+                    part.Name = value;
+                }
                 if (function.TryGetProperty("arguments", out var args)) part.Arguments.Append(args.GetString());
                 if (part.Arguments.Length > 65536) throw new InvalidDataException();
             }

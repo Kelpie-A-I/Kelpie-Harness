@@ -307,12 +307,18 @@ internal sealed class CodeMode
                     outputs[key] = output;
                     output = output[..(limit / 2)] + $"\n[Full output: {key}]\n" + output[^(limit / 2)..];
                 }
+                string? failureSource = null;
                 if (!success)
                 {
                     trace?.WorkerFailure(message);
+                    string category = ScriptAttemptTrace.WorkerFailureCategory(message);
+                    failureSource = "code_mode_" + category;
                     output += "\nScript error: " + message.GetProperty("error").GetString();
+                    output += category == "compiler" && jobs.Count == 0
+                        ? "\nCompiler diagnostics were reported; correct the C# script. No brokered operations were requested."
+                        : "\nEarlier brokered operations may have completed. Verify their outcomes before repeating writes or external actions.";
                 }
-                return new(call.Id, success, output, call.Name) { ArtifactKey = key };
+                return new(call.Id, success, output, call.Name) { ArtifactKey = key, FailureSource = failureSource };
             }
             throw new IOException("Worker exited.");
         }

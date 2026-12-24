@@ -2,6 +2,9 @@ namespace Kelpie;
 
 internal static class CodeModeHelp
 {
+    internal const string InvalidArgumentsSource = "invalid_code_arguments";
+    internal const string InvalidArguments = "Code Mode arguments were rejected before execution. Send exactly one JSON property code containing a C# async method body string. No script or brokered operation ran.";
+
     internal const string ReadExample = """
         var inputs = new System.Collections.Generic.List<string>();
         foreach (var key in new[] { "first", "second" }) inputs.Add(await Tools.Read(key));
@@ -30,8 +33,10 @@ internal static class CodeModeHelp
 
     internal static string Describe(DecisionEngine? engine)
     {
-        const string tools = "Run a C# async method body without Markdown fences. Keep scripts short and direct without redundant commentary. " +
-            "Task<string> Tools.Read(string path); Task<JsonElement> Tools.Call(string name, object? args = null); " +
+        const string tools = "Call codemode with exactly one JSON property code (string), a C# async method body without Markdown fences. Keep scripts short and direct. " +
+            "Task<string> Tools.Read(string path); Task<JsonElement> Tools.Call(string name, object? args = null). Use Tools.Read for read resources or files, not MCP. " +
+            "Call MCP tools with their exact advertised name via Tools.Call; if arguments are unclear, use DescribeTool or DescribeNamespace before calling. " +
+            "A failed script can have completed earlier brokered operations; verify their results before repeating writes or external actions. " +
             "AllTools, Namespaces, ListTools(ns?), SearchTools(query, limit?, ns?), DescribeTool(name), DescribeNamespace(name), Text(value), Store(key, value), Load<T>(key) and return. " +
             "For a collection, read each input once in a single loop. Never sample a key in a separate script when reads are limited. Process all items and return the requested final format in the same script. " +
             "If a result is uncertain, include the relevant source text in the script output instead of a placeholder. " +

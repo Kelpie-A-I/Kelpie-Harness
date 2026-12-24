@@ -6,6 +6,38 @@ argument named `code`. Supply an async method body without Markdown fences.
 Code Mode uses no Node.js, QuickJS, Microsoft Agent Framework or
 Microsoft.Extensions.AI packages.
 
+## Recovering invalid calls
+
+The Chat Completions adapter can report malformed arguments as a failed
+Code Mode attempt rather than aborting the session. This applies only to a
+complete terminal singleton `codemode` call that was advertised, with an
+unambiguous nonblank call ID. The ID is reserved and paired with a failed
+result. The canonical call retains an empty, non-executable code placeholder
+and a rejection marker, not the raw malformed arguments. Future provider
+requests encode the empty string and the truthful failure. The original
+argument byte count still contributes to estimated token budget enforcement.
+
+No worker, broker, approval, replay journal, or pending-effect checkpoint
+runs for that rejected call. The model can submit a new corrected call within
+the existing call, turn, token and approval ceilings. A mixed batch, unstable
+identity, disabled function, interrupted stream or repeated call ID is not
+recovered by this path. This does not retry any tool automatically.
+
+Compiler diagnostics can be corrected without repeating operations when the
+host observed no brokered requests. A script that fails after requesting
+operations may already have caused effects; check their outcomes rather than
+assuming rollback. The trace records the fixed failure category, not the
+script or raw diagnostics. Distinguish a functionally corrected task from a
+strict run with no failed tool attempts; this recovery never changes a failed
+attempt to success.
+
+Run `dotnet run --no-build -c Release --project Checks -- --code-mode-reliability`
+for the portable regression and `--code-mode-reliability-native` for native
+worker/approval acceptance on a properly isolated host. These are scripted
+provider fixtures, not evidence of improved real LLM-generated scripts.
+Repeat the paired live benchmark separately with authorized credentials and
+a working native sandbox before claiming a model-quality improvement.
+
 ## Example
 
 ```csharp

@@ -63,6 +63,8 @@ static void Check(bool condition, string description)
 
 if (args is ["--codex-quota-fixture", var quotaMode]) { await ExecutionTraceChecks.CodexQuotaFixture(quotaMode); return; }
 if (args is ["--task-observability"]) { await TaskObservationChecks.Run(Check); return; }
+if (args is ["--code-mode-reliability"]) { await CodeModeReliabilityChecks.Run(Check); return; }
+if (args is ["--code-mode-reliability-native"]) { await CodeModeReliabilityChecks.Run(Check); await CodeModeReliabilityChecks.Native(Check, default); return; }
 if (args is ["--trace-native"]) { await ExecutionTraceChecks.Native(Check); return; }
 if (args is ["--wsl-policy"]) { await WslPolicy.Run(Check); return; }
 if (args is ["--soak"]) { await Endurance.Soak(Check); return; }
@@ -155,6 +157,7 @@ await CachePolicyChecks.Run(Check);
 await PlanChecks.Run(Check);
 await Reconnection.Run(Check);
 await McpCodeModeChecks.Run(Check, default);
+await CodeModeReliabilityChecks.Run(Check);
 await Endurance.Run(Check, 48);
 Check(WslRunner.DrivePath(@"C:\test path\example") == "/mnt/c/test path/example", "WSL preserves drive path boundaries");
 foreach (string path in new[] { @"\\server\root", @"D:\..\other", @"C:\folder:stream" })
@@ -186,6 +189,7 @@ if (args is ["--portable"]) return;
 await ExecutionTraceChecks.Native(Check);
 await DecisionChecks.Run(Check, true);
 await McpCodeModeChecks.RunNative(Check, default);
+await CodeModeReliabilityChecks.Native(Check, default);
 await Modes.Run(Check);
 await Workflows.Run(Check);
 

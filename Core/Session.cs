@@ -147,10 +147,12 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     {
         token.ThrowIfCancellationRequested();
         var id = Guid.NewGuid();
-        var trace = new ExecutionTrace(id, ExecutionTrace.Current, System.Diagnostics.Stopwatch.GetTimestamp());
+        bool rejected = call.RejectedCodeArgumentBytes != null;
+        var trace = new ExecutionTrace(id, ExecutionTrace.Current, System.Diagnostics.Stopwatch.GetTimestamp(),
+            Source: rejected ? CodeModeHelp.InvalidArgumentsSource : null);
         using var scope = ExecutionTrace.Enter(id);
         await EmitAsync(new("tool_execution_start", Call: call) { Trace = trace });
-        var mutates = workspace.MayMutate(call);
+        var mutates = !rejected && workspace.MayMutate(call);
         bool affectsDecisions = mutates || call.Name is "todo" or "subagent" or "subagent_start";
         if (affectsDecisions)
         {
@@ -169,7 +171,12 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 CodeExposure.On => deferredMcp,
                 _ => false
             };
-            if (deferredMcp)
+            if (rejected)
+            {
+                token.ThrowIfCancellationRequested();
+                result = new(call.Id, false, CodeModeHelp.InvalidArguments);
+            }
+            else if (deferredMcp)
                 result = new(call.Id, false, "MCP tools are deferred to codemode. Call them inside codemode via Tools.Call (use DescribeNamespace, SearchTools, or DescribeTool).");
             else if (options.EvaluationOnly || blocked || hooks?.BeforeTool != null && !await hooks.BeforeTool(call, token))
                 result = new(call.Id, false, "Tool disabled by session policy.");
@@ -227,7 +234,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         }
         result = result with { Id = call.Id, Tool = call.Name };
         await EmitAsync(new("tool_execution_end", Message: result, Call: call)
-        { Trace = trace with { Ended = System.Diagnostics.Stopwatch.GetTimestamp() } });
+        { Trace = trace with { Ended = System.Diagnostics.Stopwatch.GetTimestamp(),
+            Source = result.FailureSource ?? trace.Source } });
         return result;
     }
 
@@ -568,6 +576,13 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                                 if (string.IsNullOrWhiteSpace(request.Call.Id) ||
                                     !ids.Add(request.Call.Id) || ids.Count > options.MaxCalls)
                                     throw new InvalidDataException("Invalid call ID or tool limit exceeded.");
+                                if (calls.Any(call => call.RejectedCodeArgumentBytes != null) ||
+                                    request.Call.RejectedCodeArgumentBytes is int rejectedBytes &&
+                                    (calls.Count != 0 || rejectedBytes is < 0 or > 262144 || request.Call.Name != "codemode" ||
+                                     request.Call.Resource.Length != 0 || options.EvaluationOnly || options.CodeMode == CodeExposure.Off ||
+                                     turnGuide.Tools?.ContainsKey("codemode") != true || request.Call.Id.Length > 256 ||
+                                     request.Call.Id.Any(char.IsControl)))
+                                    throw new InvalidDataException("Invalid rejected Code Mode request.");
                                 calls.Add(request.Call);
                                 break;
                             default:
@@ -593,7 +608,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     await AddAsync(result);
                 }
 
-                if (calls.Count > 0) ToolBatchStarting?.Invoke(Snapshot());
+                if (calls.Any(call => call.RejectedCodeArgumentBytes == null)) ToolBatchStarting?.Invoke(Snapshot());
                 if (options.ParallelReads && calls.Count > 1 && (calls.All(workspace.CanRunInParallel) ||
                     !options.AllowSubagentWrites && calls.All(c => c.Name == "subagent")))
                 {

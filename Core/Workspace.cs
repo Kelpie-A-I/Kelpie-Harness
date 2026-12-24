@@ -273,7 +273,7 @@ public sealed class Workspace(IReadOnlyDictionary<string, ReadGrant> grants,
         token.ThrowIfCancellationRequested();
         var requestedCall = call;
         Result Denied() => new(call.Id, false, "Invalid or unauthorized request.");
-        if (string.IsNullOrWhiteSpace(call.Id) || string.IsNullOrWhiteSpace(call.Resource)
+        if (call.RejectedCodeArgumentBytes != null || string.IsNullOrWhiteSpace(call.Id) || string.IsNullOrWhiteSpace(call.Resource)
             || call.Resource.Length > 262144) return Denied();
 
         if (call.Name == "semantic_find")

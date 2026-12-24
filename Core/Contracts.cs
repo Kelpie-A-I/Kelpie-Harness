@@ -55,11 +55,15 @@ public sealed record Result(string Id, bool Success, string Text, string Tool = 
     internal string? DecisionScreeningProvider { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     internal bool ScreenOutput { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal string? FailureSource { get; init; }
 }
 
 public sealed record ReadCall(string Id, string Name, string Resource)
 {
     public string? ThoughtSignature { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public int? RejectedCodeArgumentBytes { get; init; }
 }
 public abstract record ModelEvent;
 public sealed record Usage(long InputTokens, long OutputTokens, long CachedTokens = 0) : ModelEvent
