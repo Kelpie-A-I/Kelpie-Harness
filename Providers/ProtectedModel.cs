@@ -15,6 +15,8 @@ internal sealed class ProtectedModel(ILanguageModel inner) : ILanguageModel, ITo
         using var guard = new CredentialOutputScope();
         var text = new StringBuilder();
         int size = 0;
+        Usage? receipt = null;
+        Exception? failure = null;
         List<ModelEvent> verified = [];
         try
         {
@@ -28,6 +30,8 @@ internal sealed class ProtectedModel(ILanguageModel inner) : ILanguageModel, ITo
                     _ => throw new InvalidDataException()
                 };
                 if (size > limit || verified.Count >= 16384) throw new InvalidDataException();
+                if (item is Usage measured && (measured.InputTokens >= 0 || measured.OutputTokens >= 0))
+                    receipt = measured with { StreamedTextTokens = null };
                 if (item is Delta delta) text.Append(delta.Text);
                 if (item is Request request)
                 {
@@ -39,12 +43,33 @@ internal sealed class ProtectedModel(ILanguageModel inner) : ILanguageModel, ITo
                 verified.Add(item is Usage usage ? usage with { StreamedTextTokens = null } : item);
             }
             CredentialOutputScope.CheckEncoded(text.ToString());
+            token.ThrowIfCancellationRequested();
         }
-        catch (ContextOverflowException) { throw new ContextOverflowException(ContextOverflowException.CannotFit); }
+        catch (ContextOverflowException) { failure = new ContextOverflowException(ContextOverflowException.CannotFit); }
         catch (HttpRequestException ex) when (ex.StatusCode is System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.UnprocessableEntity)
-        { throw new HttpRequestException("The authenticated request was rejected.", null, ex.StatusCode); }
-        catch (Exception ex) when (ex is not (OperationCanceledException or UnauthorizedAccessException))
-        { throw new ProtectedOutputException(); }
-        foreach (var item in verified) { token.ThrowIfCancellationRequested(); yield return item; }
+        { failure = new HttpRequestException("The authenticated request was rejected.", null, ex.StatusCode); }
+        catch (OperationCanceledException ex)
+        { failure = new OperationCanceledException("The authenticated request was cancelled.", token.IsCancellationRequested ? token : ex.CancellationToken); }
+        catch (UnauthorizedAccessException ex)
+        {
+            failure = ex.InnerException == null &&
+                ex.Message is "Credential access denied." or "Credential grant changed during an operation."
+                ? ex : new UnauthorizedAccessException("Credential access denied.");
+        }
+        catch (Exception) { failure = new ProtectedOutputException(); }
+        if (failure != null)
+        {
+            if (receipt != null) yield return receipt with { GenerationNanoseconds = null };
+            throw failure;
+        }
+        bool deliveredReceipt = false;
+        foreach (var item in verified)
+        {
+            if (token.IsCancellationRequested && !deliveredReceipt && receipt != null)
+                yield return receipt with { GenerationNanoseconds = null };
+            token.ThrowIfCancellationRequested();
+            if (item is Usage) deliveredReceipt = true;
+            yield return item;
+        }
     }
 }

@@ -75,6 +75,7 @@ internal static class CredentialVaultChecks
                 await ExerciseGrants(store, info, secret, next, endpoint, check);
                 await DispatchBoundaries(store, info, next, endpoint, previousSession, check);
                 await VaultRecoveryChecks.Run(store, info, endpoint, check);
+                await VaultRecoveryChecks.TerminalReceipt(store, info, endpoint, check);
                 store.Authorize(project, info.Id, previousSession, null);
             }
             check(await Failed(() => { using var wrong = new CredentialVault(directory, "test", RandomNumberGenerator.GetBytes(32)); }) &&
@@ -125,6 +126,7 @@ internal static class CredentialVaultChecks
             await StreamingGuard(secret, check);
             await DecodedOutputs(secret, check);
             await VaultRecoveryChecks.ErrorProjection(secret, check);
+            await VaultRecoveryChecks.ReceiptProjection(secret, check);
             VaultRecoveryChecks.StoragePolicy(check);
         }
         finally { CryptographicOperations.ZeroMemory(secret); CryptographicOperations.ZeroMemory(next); CryptographicOperations.ZeroMemory(key); Directory.Delete(root, true); }
