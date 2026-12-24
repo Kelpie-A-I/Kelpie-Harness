@@ -65,7 +65,7 @@ internal static class MultiFileEngineeringBench
         {
             var run = await RunOne(new(new Scripted(code), true), null, code, 0, null, token);
             check(run.Evidence.Passed && run.Failure == null,
-                $"Multi-file arithmetic repair and helper rename: {(code ? "Code Mode" : "direct tools")}, evidence={run.Evidence}");
+                $"Multi-file arithmetic repair and helper rename: {(code ? "Code Mode" : "direct tools")}, evidence={run.Evidence}, failure={run.Failure ?? "none"}");
         }
     }
 
@@ -122,15 +122,19 @@ internal static class MultiFileEngineeringBench
         long elapsed = 0;
         int? before = httpCount?.Invoke();
         string? failure = null;
+        string stage = "seed";
         try
         {
             await File.WriteAllTextAsync(Path.Combine(root, "Line.cs"), Line, token);
             await File.WriteAllTextAsync(Path.Combine(root, "Invoice.cs"), Invoice, token);
             await File.WriteAllTextAsync(Path.Combine(root, "README.md"), NotTouched, token);
             var isolatedVerifier = new Workspace(new Dictionary<string, ReadGrant>());
+            stage = "verify-baseline";
             var knownBad = await Behavior(isolatedVerifier, Line, Invoice, seed, token);
             if (knownBad != "False") throw new InvalidDataException("The baseline must compile and fail behavioral checks.");
 
+            evidence = evidence with { BrokenBefore = true };
+            stage = "session";
             int contracts = 0;
             var grants = new Dictionary<string, ReadGrant>
             {
@@ -141,8 +145,8 @@ internal static class MultiFileEngineeringBench
             var models = new ModelCatalog("coding", new Dictionary<string, ModelProfile> { ["coding"] = model });
             var session = new Session(models, workspace, advisor,
                 report: e => { if (e.Inference != null) measurements.Add(e.Inference); });
-            var options = new TurnOptions("coding", CodeMode: code ? CodeExposure.On : CodeExposure.Off,
-                Reasoning: "low", MaxCalls: 12, MaxTurns: 8, SharedTokenBudget: 32000)
+            var options = new TurnOptions("coding", CodeMode: code ? CodeExposure.Only : CodeExposure.Off,
+                Reasoning: model.SupportsReasoning ? "low" : null, MaxCalls: 12, MaxTurns: 8, SharedTokenBudget: 32000)
                 { DecisionPolicy = new(MaxRequests: 6) };
             var timer = Stopwatch.StartNew();
             try
@@ -152,6 +156,7 @@ internal static class MultiFileEngineeringBench
             }
             finally { elapsed = timer.ElapsedMilliseconds; }
 
+            stage = "artifacts";
             var files = Directory.GetFileSystemEntries(root).Select(Path.GetFileName).Order(StringComparer.Ordinal).ToArray();
             string line = await File.ReadAllTextAsync(Path.Combine(root, "Line.cs"), token);
             string invoice = await File.ReadAllTextAsync(Path.Combine(root, "Invoice.cs"), token);
@@ -163,12 +168,14 @@ internal static class MultiFileEngineeringBench
                 Strip(invoice) == Strip(FixedInvoice);
             var returns = session.History.OfType<Result>().ToArray();
             var diff = workspace.TaskDiff().Files.Select(f => f.Path).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
-            bool toolPath = code ? returns.Any(r => r.Tool == "codemode" && r.Success) :
+            bool toolPath = code ? returns.Any(r => r.Tool == "codemode" && r.Success) &&
+                !returns.Any(r => r.Tool is "edit" or "write") :
                 returns.Count(r => r.Tool == "edit" && r.Success) >= 2;
+            stage = "verify-result";
             evidence = new(true, changed, untouched, changed && await Behavior(isolatedVerifier, line, invoice, seed, token) == "True",
                 contracts >= 1, toolPath, diff.SequenceEqual(Paths.Take(2)), returns.All(r => r.Success));
         }
-        catch (Exception e) when (e is not OutOfMemoryException) { failure = e.GetType().Name; }
+        catch (Exception e) when (e is not OutOfMemoryException) { failure = stage + ":" + e.GetType().Name; }
         finally { Directory.Delete(root, true); }
         return new(advisor == null ? "baseline" : "advisor", code ? "script" : "direct", seed, elapsed,
             evidence, measurements.ToArray(), httpCount?.Invoke() - before, failure);

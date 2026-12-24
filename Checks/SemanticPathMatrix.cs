@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using Kelpie;
+using Kelpie.Providers;
 
 internal static class SemanticPathMatrix
 {
@@ -82,14 +84,80 @@ internal static class SemanticPathMatrix
     private static string Arguments(string query) =>
         JsonSerializer.Serialize(new { query, path = "././" + Folder + "/.", pattern = "*.md", limit = 3 });
 
+    private static async Task Seed(string root, CancellationToken token)
+    {
+        var directory = Directory.CreateDirectory(Path.Combine(root, Folder));
+        foreach (var (name, excerpt) in Corpus) await File.WriteAllTextAsync(Path.Combine(directory.FullName, name), excerpt, token);
+    }
+
+    internal static async Task<int> LiveRun()
+    {
+        if (SubQ.ApiKey is not string key || SubQ.ChatModel == null || SubQ.DecisionModel == null)
+        {
+            Console.Error.WriteLine("Live semantic checks need securely provisioned SubQ credentials and model identifiers.");
+            return 2;
+        }
+        string root = Directory.CreateTempSubdirectory("kelpie-real-relevance-").FullName;
+        if (OperatingSystem.IsMacOS() && root.StartsWith("/var/", StringComparison.Ordinal)) root = "/private" + root;
+        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        try
+        {
+            await Seed(root, stop.Token);
+            var probe = new Workspace(new Dictionary<string, ReadGrant>(), sandbox: new Sandbox(SandboxScope.ReadOnly, root));
+            var listed = await probe.ExecuteAsync(new("preflight", "find", JsonSerializer.Serialize(new { path = Folder, pattern = "*.md" })), stop.Token, true);
+            if (!listed.Success || !listed.Text.Normalize(NormalizationForm.FormC).Contains(Relevant, StringComparison.Ordinal))
+            {
+                Console.Error.WriteLine("Isolated filesystem listing failed before any provider request.");
+                return 2;
+            }
+            var limit = new Live.Limited(32);
+            using var http = new HttpClient(limit) { Timeout = TimeSpan.FromSeconds(30) };
+            var model = SubQ.Profile(http, key).Provider;
+            bool passed = true;
+            foreach (string query in new[] { RealQuery, MissingQuery })
+            foreach (bool enabled in new[] { query == MissingQuery, query != MissingQuery })
+            {
+                var snap = enabled ? new Snap(http, key) : null;
+                var sandbox = new Sandbox(SandboxScope.ReadOnly, root) { RetrievalDecisionProvider = snap?.DecisionModelId };
+                var workspace = new Workspace(new Dictionary<string, ReadGrant>(), sandbox: sandbox);
+                var decisions = new List<InferenceMeasurement>();
+                var engine = snap == null ? null : new DecisionEngine(snap, new(MaxRequests: 4), new(), a =>
+                {
+                    if (a.Inference is { } row) decisions.Add(row);
+                    return Task.CompletedTask;
+                });
+                var chat = new List<Usage>();
+                var judge = new SemanticJudge(engine, model, 8000, u => { chat.Add(u); return Task.CompletedTask; });
+                int previous = limit.Count;
+                var timer = Stopwatch.StartNew();
+                var result = await SemanticFileSearch.RunAsync(new("search", "semantic_find", Arguments(query)),
+                    sandbox, judge, (call, ct) => workspace.ExecuteAsync(call, ct, true), stop.Token);
+                timer.Stop();
+                string source = "unavailable";
+                if (result.Success)
+                {
+                    using var payload = JsonDocument.Parse(result.Text);
+                    source = payload.RootElement.GetProperty("source").GetString() ?? source;
+                }
+                bool correct = result.Success && Matches(result, query, source);
+                bool routed = enabled ? source is "mixed" or "decision_model" : source == "session_model";
+                passed &= correct && routed;
+                Console.WriteLine(JsonSerializer.Serialize(new { kind = "trial", scenario = query == RealQuery ? "relevant" : "absent",
+                    model = SubQ.ChatModel, advisor = snap?.DecisionModelId, source, correct, routed,
+                    ms = timer.ElapsedMilliseconds, httpAttempts = limit.Count - previous, chat, decisions }));
+            }
+            return passed ? 0 : 1;
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     internal static async Task Run(Action<bool, string> check, bool native, CancellationToken token)
     {
         string root = Directory.CreateTempSubdirectory("kelpie-relevance-").FullName;
         if (OperatingSystem.IsMacOS() && root.StartsWith("/var/", StringComparison.Ordinal)) root = "/private" + root;
         try
         {
-            var directory = Directory.CreateDirectory(Path.Combine(root, Folder));
-            foreach (var (name, excerpt) in Corpus) await File.WriteAllTextAsync(Path.Combine(directory.FullName, name), excerpt, token);
+            await Seed(root, token);
             foreach (var query in new[] { RealQuery, MissingQuery })
             {
                 foreach (var mode in new[] { "session", "decision", "outage", "mixed" })
