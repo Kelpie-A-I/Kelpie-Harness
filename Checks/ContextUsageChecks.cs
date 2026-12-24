@@ -2,6 +2,7 @@ using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text;
 using Kelpie.Providers;
+using Kelpie.Runtime;
 using System.Text.Json;
 using Kelpie;
 
@@ -14,6 +15,8 @@ internal static class ContextUsageChecks
         await Compaction(check);
         await Boundary(check);
         await PartialUsage(check);
+        await InterruptedUsage(check);
+        await InterruptedRetry(check);
         await Auxiliary(check);
     }
 
@@ -150,6 +153,188 @@ internal static class ContextUsageChecks
                 check(snapshot.CategoryAllocationStatus == "withinReportedInput" &&
                     snapshot.Categories["history"].PercentOfWindow > 0 && snapshot.DifferenceFromEstimate >= 0,
                     "Compatible estimated categories retain explicitly estimated window shares");
+        }
+    }
+
+    private static async Task InterruptedUsage(Action<bool, string> check)
+    {
+        foreach (string ending in new[] { "length", "filter", "eof", "read", "json", "tool", "cancel" })
+        foreach (string shape in new[] { "full", "input", "output", "split", "none" })
+        {
+            using var cancel = new CancellationTokenSource();
+            var wire = new InterruptedWire(ending, shape, cancel);
+            using var client = new HttpClient(wire);
+            var provider = new Chat(client, new Uri("https://fixture.invalid/chat"), "fixture");
+            var conversation = new Conversation("fixture", new("wire", new Dictionary<string, ModelProfile>
+            {
+                ["wire"] = new(provider, true) { ContextLimit = 8192 }
+            }), new Dictionary<string, ReadGrant>());
+            var registry = new Shared();
+            registry.Open(conversation);
+            var receipts = new List<Usage>();
+            using var subscription = conversation.Agent.Subscribe(activity =>
+            {
+                if (activity.Measured != null) receipts.Add(activity.Measured);
+                return ValueTask.CompletedTask;
+            });
+            bool failed = false;
+            try
+            {
+                await conversation.RunAsync("Synthetic interrupted counter", new(CodeMode: CodeExposure.Off), cancel.Token);
+            }
+            catch (ContextOverflowException) when (ending == "length") { failed = true; }
+            catch (InvalidDataException) when (ending == "filter") { failed = true; }
+            catch (EndOfStreamException) when (ending == "eof") { failed = true; }
+            catch (IOException) when (ending == "read") { failed = true; }
+            catch (JsonException) when (ending is "json" or "tool") { failed = true; }
+            catch (OperationCanceledException) when (ending == "cancel") { failed = true; }
+
+            var task = registry.ObserveSession("fixture", conversation.Id)!.Tasks.Single();
+            var timeline = registry.ObserveTask("fixture", conversation.Id, task.Id, 0, 256)!;
+            var report = timeline.Events.Select(e => e.Inference).OfType<InferenceMeasurement>().Single();
+            var usage = timeline.Usage.Single();
+            var snapshot = conversation.Agent.LastContextUsage!;
+            bool hasInput = shape is "full" or "input" or "split", hasOutput = shape is "full" or "output" or "split";
+            long? input = hasInput ? 220 : null, output = hasOutput ? 25 : null;
+            string status = ending == "cancel" ? "cancelled" : "failed";
+            check(failed && wire.Calls == 1 && task.Status == status && report.Status == status &&
+                snapshot.RequestNumber == 1 && snapshot.ReportedInputTokens == input &&
+                (!hasInput || snapshot.Occupied.Source == "reported") &&
+                report.InputTokens == input && report.OutputTokens == output &&
+                usage.Requests == 1 && usage.InputTokens == input && usage.OutputTokens == output &&
+                usage.FailedRequests == (ending == "cancel" ? 0 : 1) &&
+                usage.CancelledRequests == (ending == "cancel" ? 1 : 0) &&
+                usage.UnknownInputRequests == (hasInput ? 0 : 1) &&
+                usage.UnknownOutputRequests == (hasOutput ? 0 : 1) &&
+                report.ResponseTiming?.ProviderGeneration == null && report.ResponseTiming?.ObservedStream == null &&
+                receipts.Count == (shape == "none" ? 0 : 1) &&
+                (receipts.Count == 0 || receipts[0].InputTokens == (input ?? -1) && receipts[0].OutputTokens == (output ?? -1)) &&
+                (hasInput && hasOutput ? conversation.ReportedUsage["wire"] is { InputTokens: 220, OutputTokens: 25 } :
+                    conversation.ReportedUsage.Count == 0) &&
+                !conversation.Agent.History.OfType<Assistant>().Any() &&
+                !JsonSerializer.Serialize(timeline).Contains("Synthetic interrupted counter", StringComparison.Ordinal),
+                $"Chat retains exactly one {shape} receipt on {ending}, without inferring success or revealing data");
+        }
+    }
+
+    private static async Task InterruptedRetry(Action<bool, string> check)
+    {
+        var wire = new RetryWire();
+        using var client = new HttpClient(wire);
+        var provider = new Chat(client, new Uri("https://fixture.invalid/chat"), "fixture");
+        int reads = 0, receipts = 0, retries = 0;
+        var evidence = new string('x', 5000);
+        var conversation = new Conversation("fixture", new("wire", new Dictionary<string, ModelProfile>
+        {
+            ["wire"] = new(provider, true)
+        }), new Dictionary<string, ReadGrant>
+        {
+            ["report"] = new(_ => { reads++; return Task.FromResult(evidence); }, false)
+        });
+        conversation.Agent.Restore(conversation.Agent.Capture() with { Messages =
+            [new User("keep this constraint"), new Assistant(new string('o', 7000), []),
+             new User("recent task"), new Assistant("recent evidence", [])] });
+        var registry = new Shared();
+        registry.Open(conversation);
+        using var subscription = conversation.Agent.Subscribe(activity =>
+        {
+            if (activity.Measured != null) receipts++;
+            if (activity.Kind == "context_retry") retries++;
+            return ValueTask.CompletedTask;
+        });
+        var result = await conversation.RunAsync("inspect report", new(CodeMode: CodeExposure.Off));
+        var task = registry.ObserveSession("fixture", conversation.Id)!.Tasks.Single();
+        var timeline = registry.ObserveTask("fixture", conversation.Id, task.Id, 0, 256)!;
+        var reports = timeline.Events.Select(e => e.Inference).OfType<InferenceMeasurement>().ToArray();
+        var snapshot = conversation.Agent.LastContextUsage!;
+        check(result == "success" && reads == 1 && wire.Calls == 4 && receipts == 4 && retries == 1 &&
+            task.Status == "completed" && reports.Length == 4 &&
+            reports.Count(x => x.Status == "failed" && x.InputTokens == 220 && x.OutputTokens == 25) == 1 &&
+            reports.Count(x => x.Status == "completed" && x.Purpose == "ContextCompaction" && x.InputTokens == 999) == 1 &&
+            timeline.Usage.Single() is { Requests: 4, FailedRequests: 1, InputTokens: 1619, OutputTokens: 37 } &&
+            conversation.ReportedUsage["wire"] is { InputTokens: 1619, OutputTokens: 37 } &&
+            snapshot.RequestNumber == 3 && snapshot.ReportedInputTokens == 300 &&
+            snapshot.Categories["compaction"].Tokens > 0 &&
+            conversation.Agent.History.OfType<Result>().Single().Text == evidence,
+            "Overflow without a delta retains its receipt, retries once and keeps only the latest primary context");
+    }
+
+    private sealed class RetryWire : HttpMessageHandler
+    {
+        internal int Calls { get; private set; }
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            var body = await request.Content!.ReadAsStringAsync(token);
+            string data = ++Calls switch
+            {
+                1 => """
+                    data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{\"resource\":\"report\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":2}}
+                    data: [DONE]
+                    """,
+                2 when body.Contains(new string('x', 5000)) => """
+                    data: {"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":220,"completion_tokens":25}}
+                    data: [DONE]
+                    """,
+                3 when body.Contains("Update a concise handoff") && body.Contains(new string('o', 100)) => """
+                    data: {"choices":[{"delta":{"content":"summary of earlier evidence"},"finish_reason":"stop"}],"usage":{"prompt_tokens":999,"completion_tokens":3}}
+                    data: [DONE]
+                    """,
+                4 when body.Contains("summary of earlier evidence") && body.Contains(new string('x', 5000)) => """
+                    data: {"choices":[{"delta":{"content":"success"},"finish_reason":"stop"}],"usage":{"prompt_tokens":300,"completion_tokens":7}}
+                    data: [DONE]
+                    """,
+                _ => throw new InvalidDataException()
+            };
+            return new(HttpStatusCode.OK) { Content = new StringContent(data, Encoding.UTF8, "text/event-stream") };
+        }
+    }
+
+    private sealed class InterruptedWire(string ending, string shape, CancellationTokenSource cancel) : HttpMessageHandler
+    {
+        internal int Calls { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Calls++;
+            var chunks = new List<string>();
+            string? finish = ending == "length" ? "length" : ending == "filter" ? "content_filter" :
+                ending == "tool" ? "tool_calls" : null;
+            var tool = new[] { new { index = 0, id = "fixture-call", function = new { name = "read", arguments = "{" } } };
+            object delta = ending == "tool" ? new { content = "partial", tool_calls = tool } : new { content = "partial" };
+            chunks.Add(JsonSerializer.Serialize(new { choices = new[] { new { delta, finish_reason = finish } } }));
+            if (shape == "full")
+                chunks.Add("{\"choices\":[],\"usage\":{\"prompt_tokens\":220,\"completion_tokens\":25}}");
+            else
+            {
+                if (shape is "input" or "split")
+                    chunks.Add("{\"choices\":[],\"usage\":{\"prompt_tokens\":220}}");
+                if (shape is "output" or "split")
+                    chunks.Add("{\"choices\":[],\"usage\":{\"completion_tokens\":25}}");
+            }
+            if (ending is "length" or "filter" or "tool") chunks.Add("[DONE]");
+            if (ending == "json") chunks.Add("{");
+            string body = string.Concat(chunks.Select(chunk => "data: " + chunk + "\n"));
+            HttpContent content = ending is "read" or "cancel" ?
+                new StreamContent(new InterruptedStream(Encoding.UTF8.GetBytes(body), ending == "cancel" ? cancel : null)) :
+                new StringContent(body, Encoding.UTF8, "text/event-stream");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+        }
+    }
+
+    private sealed class InterruptedStream(byte[] body, CancellationTokenSource? cancel) : MemoryStream(body)
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+        {
+            if (Position == Length)
+            {
+                if (cancel != null)
+                {
+                    cancel.Cancel();
+                    token.ThrowIfCancellationRequested();
+                    throw new OperationCanceledException(cancel.Token);
+                }
+                throw new IOException("Synthetic response interrupted.");
+            }
+            return base.ReadAsync(buffer, token);
         }
     }
 

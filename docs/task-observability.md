@@ -215,6 +215,7 @@ and records no completed-task execution trace.
 | Goal, retries and failures | Attempt and status markers; single usage receipt per logical request | Portable retries, failures and cancellation; authenticated Goal smoke |
 | Retention and recovery | Gaps, stable sequence, cumulative counts, encrypted checkpoint | Portable wide-task and restart checks plus Host restart |
 | [Current context usage](context-usage.md) | Read-only view of an existing request after projection. It performs no operation, sends no inference and emits no duplicate span. | Session context checks plus authenticated Host reads that leave a completed task trace unchanged |
+| Interrupted Chat Completions receipt | Existing LLM inference span records the last merged usage even on overflow, filtered completion, premature EOF, invalid frame or tool arguments, interrupted read and cancellation. Terminal status stays failed or cancelled, and failed streams do not produce throughput samples or complete messages. | Context usage checks through Conversation and completed-task timeline, covering complete, split, partial and absent provider counters on each termination |
 | Subscription and API limits | Opt-in Codex app-server stdio transport versus API header snapshots (read-only Host query; no task trace) | Schema fixtures, stdio subprocess fixture, retry fixture and authenticated default/opt-in HTTP responses |
 
 ## Validate locally

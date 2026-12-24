@@ -1,5 +1,6 @@
 using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
 
@@ -43,6 +44,29 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
     }
 
     public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
+        [EnumeratorCancellation] CancellationToken token)
+    {
+        Usage? reportedUsage = null;
+        bool deliveredUsage = false;
+        await using var stream = ReadStreamAsync(history, usage => reportedUsage = usage, token).GetAsyncEnumerator(token);
+        while (true)
+        {
+            bool more;
+            ExceptionDispatchInfo? failure = null;
+            try { more = await stream.MoveNextAsync(); }
+            catch (Exception error) { failure = ExceptionDispatchInfo.Capture(error); more = false; }
+            if (!more)
+            {
+                if (!deliveredUsage && reportedUsage != null) yield return reportedUsage;
+                failure?.Throw();
+                yield break;
+            }
+            if (stream.Current is Usage) deliveredUsage = true;
+            yield return stream.Current;
+        }
+    }
+
+    private async IAsyncEnumerable<ModelEvent> ReadStreamAsync(IReadOnlyList<Message> history, Action<Usage> reportUsage,
         [EnumeratorCancellation] CancellationToken token)
     {
         if (endpoint.Scheme != "https" && (!endpoint.IsLoopback || key != null || resolveKey != null))
@@ -124,6 +148,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
                         : (reportedUsage ?? new(-1, -1)) with { OutputTokens = knownOutput };
                     long? knownText = textTokens ?? (outputTokens < 0 ? reportedUsage?.StreamedTextTokens : null);
                     reportedUsage = latest with { StreamedTextTokens = knownText <= knownOutput ? knownText : null };
+                    reportUsage(reportedUsage);
                 }
             }
             if (!chunk.RootElement.TryGetProperty("choices", out var choices)) continue;

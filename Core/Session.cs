@@ -565,7 +565,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     await foreach (var item in StreamWithRecovery(name, profile, usedCompaction,
                         requestContext, requestLimit, options.ReserveTokens, !options.EvaluationOnly, ProjectRequest, token))
                     {
-                        token.ThrowIfCancellationRequested();
+                        if (item is not Usage) token.ThrowIfCancellationRequested();
                         switch (item)
                         {
                             case Usage usage:
