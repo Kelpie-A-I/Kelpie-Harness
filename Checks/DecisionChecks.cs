@@ -84,6 +84,7 @@ internal static class DecisionChecks
         await SharedDecisionChecks.Run(check, ct);
         await FollowUpChecks.Run(check, native, ct);
         await SemanticRetrievalChecks.Run(check, native, ct);
+        await SemanticPathMatrix.Run(check, native, ct);
         if (!native) await SemanticContextChecks.Run(check, ct);
         await DecisionReviewChecks.Run(check, native, ct);
         var binary = new NarrowAdvisor(new(DecisionOperation.Binary, MaxQuestionsPerRequest: 2));
