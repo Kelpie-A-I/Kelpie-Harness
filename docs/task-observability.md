@@ -227,3 +227,17 @@ python3 Checks/task_observability_host.py "$(command -v dotnet)" Host/bin/Releas
 
 The native test requires the platform's normal process isolation. The Host smoke requires port 5248 to be free, starts its own loopback
 fixture providers, and sends no requests to paid or real models.
+
+### Long-session recovery
+
+An authenticated Host checkpoint can reuse a model-authored context handoff.
+The first eligible task records one `context_handoff_restored` event, without
+notes, prompt content, extra usage or a synthetic model span. Any actual
+inference still records its own span. The portable `--context-recovery` check
+covers repeated restart, mismatched model identities, missing or excluded
+handoffs, the canonical history and absence of private text from the timeline.
+
+For a process-level check, build the solution in Release and run
+`python3 -B Checks/context_recovery_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll`.
+It binds loopback only and requires port 5248 to be free. No provider keys
+or paid calls are used.

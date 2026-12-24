@@ -63,6 +63,7 @@ static void Check(bool condition, string description)
 
 if (args is ["--codex-quota-fixture", var quotaMode]) { await ExecutionTraceChecks.CodexQuotaFixture(quotaMode); return; }
 if (args is ["--task-observability"]) { await TaskObservationChecks.Run(Check); return; }
+if (args is ["--context-recovery"]) { await ContextRecoveryChecks.Run(Check); return; }
 if (args is ["--trace-native"]) { await ExecutionTraceChecks.Native(Check); return; }
 if (args is ["--wsl-policy"]) { await WslPolicy.Run(Check); return; }
 if (args is ["--soak"]) { await Endurance.Soak(Check); return; }
@@ -147,6 +148,7 @@ await AutonomousDesktopChecks.Run(Check);
 await AutonomousSkyIntentChecks.Run(Check);
 await AutonomousMatrix.Run();
 await Workflows.Recovery(Check);
+await ContextRecoveryChecks.Run(Check);
 await Profiles.Run(Check);
 await Subscriptions.Run(Check);
 await NativeChecks.Run(Check);

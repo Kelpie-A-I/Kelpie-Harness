@@ -182,8 +182,14 @@ actual window. An optional `contextTurns` value requests an earlier semantic
 checkpoint and `keepRecentTokens` tunes what remains recent; neither permits a
 local-only truncation. `summarizeOverflow` remains accepted for compatibility.
 Summary requests have bounded tokens and time, and count against the active
-model's usage and shared token budget. Reset, restore and model changes
-invalidate the rolling checkpoint. An empty, oversized, nonshrinking,
+model's usage and shared token budget. Ordinary state copies, forks, reset and
+model changes invalidate the rolling checkpoint. A protected Host restart
+may resume a bounded, model-authored handoff for the same named profile,
+provider and model. This reuses no live approvals or grants. The canonical
+history remains intact; the original user constraint and recent complete
+tool groups remain available. Old or plaintext snapshots, unknown identities,
+invalid turn boundaries and policies that disable generative compaction do
+not permit handoff reuse. An empty, oversized, nonshrinking,
 tool-emitting, or failed summary does not replace history. If a provider
 rejects a request before output, one smaller semantic retry is allowed; if it
 still cannot safely fit, shorten the pending input or start a fresh session.
