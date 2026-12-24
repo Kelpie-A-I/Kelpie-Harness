@@ -157,8 +157,13 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             canonical &= !DuplicateFields(delta);
             if (delta.TryGetProperty("content", out var content) && content.GetString() is { } text)
                 yield return new Delta(text);
-            if (!delta.TryGetProperty("tool_calls", out var batch) || batch.ValueKind != JsonValueKind.Array)
+            if (!delta.TryGetProperty("tool_calls", out var batch) || batch.ValueKind == JsonValueKind.Null)
                 continue;
+            if (batch.ValueKind != JsonValueKind.Array)
+            {
+                canonical = false;
+                continue;
+            }
             var fragmentIndices = new HashSet<int>();
             foreach (var fragment in batch.EnumerateArray())
             {
@@ -186,7 +191,11 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
                     part.IdentityChanged |= string.IsNullOrWhiteSpace(value) || part.Name != null && value != part.Name;
                     part.Name = value;
                 }
-                if (function.TryGetProperty("arguments", out var args)) part.Arguments.Append(args.GetString());
+                if (function.TryGetProperty("arguments", out var args))
+                {
+                    canonical &= args.ValueKind == JsonValueKind.String;
+                    part.Arguments.Append(args.GetString());
+                }
                 if (part.Arguments.Length > 65536) throw new InvalidDataException();
             }
         }

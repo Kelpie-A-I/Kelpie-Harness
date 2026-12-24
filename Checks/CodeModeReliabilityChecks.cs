@@ -146,6 +146,9 @@ internal static class CodeModeReliabilityChecks
             ("nonzero-choice", Call(Bad).Replace("\"choices\":[{", "\"choices\":[{\"index\":1,", StringComparison.Ordinal), CodeExposure.Only),
             ("wrong-type", Call(Bad).Replace("\"type\":\"function\"", "\"type\":\"other\"", StringComparison.Ordinal), CodeExposure.Only),
             ("missing-type", Call(Bad).Replace("\"type\":\"function\",", "", StringComparison.Ordinal), CodeExposure.Only),
+            ("non-array-tool-calls", "data: {\"choices\":[{\"delta\":{\"tool_calls\":{\"index\":1}},\"finish_reason\":null}]}\n" + Call(Bad), CodeExposure.Only),
+            ("null-arguments-fragment", Frame(null, new { index = 0, id = "bad-call", type = "function",
+                function = new { name = "codemode", arguments = (string?)null } }) + Call(Bad), CodeExposure.Only),
             ("duplicate-fragment", Frame("tool_calls", Fragment(0, "bad-call", "codemode", ""), Fragment(0, "bad-call", "codemode", Bad)) + End(), CodeExposure.Only),
             ("duplicate-arguments-field", Call(Bad).Replace("\"arguments\":", "\"arguments\":\"\",\"arguments\":", StringComparison.Ordinal), CodeExposure.Only),
             ("nonzero-index", Frame("tool_calls", Fragment(1, "bad", "codemode", Bad)) + End(), CodeExposure.Only),
@@ -233,7 +236,8 @@ internal static class CodeModeReliabilityChecks
             check(failed && wire.Calls == 1, "A provider violation of forced tool choice cannot become Code Mode recovery");
         }
 
-        using (var wire = new Wire((_, _) => Frame(null, Fragment(0, "bad-call", "codemode", Bad[..5])) +
+        using (var wire = new Wire((_, _) => "data: {\"choices\":[{\"delta\":{\"tool_calls\":null},\"finish_reason\":null}]}\n" +
+            Frame(null, Fragment(0, "bad-call", "codemode", Bad[..5])) +
             Frame("tool_calls", new { index = 0, function = new { arguments = Bad[5..] } }) + End()))
         using (var client = new HttpClient(wire))
         {
