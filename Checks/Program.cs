@@ -62,6 +62,7 @@ static void Check(bool condition, string description)
 }
 
 if (args is ["--codex-quota-fixture", var quotaMode]) { await ExecutionTraceChecks.CodexQuotaFixture(quotaMode); return; }
+if (args is ["--overlays"]) { await OverlayChecks.Run(Check); return; }
 if (args is ["--task-observability"]) { await TaskObservationChecks.Run(Check); return; }
 if (args is ["--trace-native"]) { await ExecutionTraceChecks.Native(Check); return; }
 if (args is ["--wsl-policy"]) { await WslPolicy.Run(Check); return; }
@@ -144,6 +145,7 @@ await DiffObservationChecks.Portable(Check);
 await AutonomousControlChecks.Run(Check);
 await AutonomousBrowserChecks.Run(Check);
 await AutonomousDesktopChecks.Run(Check);
+await OverlayChecks.Run(Check);
 await AutonomousSkyIntentChecks.Run(Check);
 await AutonomousMatrix.Run();
 await Workflows.Recovery(Check);

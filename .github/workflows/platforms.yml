@@ -29,6 +29,9 @@ jobs:
       - name: Verify authenticated task trace contract
         if: runner.os == 'Linux'
         run: python3 -B Checks/task_observability_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
+      - name: Verify authenticated local overlay control
+        if: runner.os == 'Linux'
+        run: python3 -B Checks/overlay_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
       - name: Exercise Linux isolation
         if: runner.os == 'Linux'
         run: |
