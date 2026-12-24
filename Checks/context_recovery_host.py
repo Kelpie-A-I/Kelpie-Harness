@@ -4,6 +4,9 @@ import secrets
 import socket
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
+from time import monotonic, sleep
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -17,11 +20,13 @@ EVIDENCE = "HISTORIC-724"
 
 class Inference(BaseHTTPRequestHandler):
     summaries = 0
+    requests = 0
 
     def log_message(self, *_):
         pass
 
     def do_POST(self):
+        type(self).requests += 1
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = request["messages"]
         if "Update a concise handoff" in messages[0]["content"]:
@@ -34,7 +39,12 @@ class Inference(BaseHTTPRequestHandler):
             else:
                 assert any(EVIDENCE in m["content"] for m in messages if m["role"] == "assistant")
                 text = "resumed with evidence" if messages[-1]["content"] == "resume now" else "z" * 640
-        row = {"message": {"content": text}, "done": True, "eval_count": 6, "prompt_eval_count": 30}
+        message = {"content": text}
+        if messages[-1]["content"] == "request fixture choice":
+            message = {"content": "", "tool_calls": [
+                {"function": {"name": "ask_user", "arguments": {"question": "Which fixture label?"}}}
+            ]}
+        row = {"message": message, "done": True, "eval_count": 6, "prompt_eval_count": 30}
         data = (json.dumps(row) + "\n").encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson")
@@ -49,6 +59,32 @@ class Recovery(Smoke):
         self.host.wait(timeout=5)
         self.log.close()
         self.start()
+
+    def check_pending_recovery(self, send, session, recover, project):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(send, "request fixture choice")
+            deadline = monotonic() + 5
+            while not self.call("GET", session, 200)["pendingInteractions"]:
+                if monotonic() > deadline or pending.done():
+                    raise AssertionError("Expected a pending interaction")
+                sleep(.01)
+            assert self.call("POST", session, 409, {"kind": "send", "text": "busy"}) is None
+            self.restart()
+            try:
+                pending.result(timeout=5)
+            except (OSError, HTTPException):
+                pass
+            else:
+                raise AssertionError("An interrupted HTTP call unexpectedly completed")
+        self.call("POST", recover, 200, project)
+        assert self.call("GET", session, 200)["reviewRequired"]
+        count = Inference.requests
+        conflict = self.call("POST", session, 409, {"kind": "send", "text": "still blocked"})
+        assert conflict["code"] == "recovery_review_required"
+        assert conflict["nextCommand"] == "acknowledge_recovery" and "Inspect" in conflict["message"]
+        assert EVIDENCE not in json.dumps(conflict) and Inference.requests == count
+        self.call("POST", session, 204, {"kind": "acknowledge_recovery"})
+        assert send("resume now") == "resumed with evidence"
 
     def run(self):
         self.env.update(KELPIE_CHECKPOINTS=str(self.directory / "checkpoints"),
@@ -80,8 +116,11 @@ class Recovery(Smoke):
             assert sum(e["kind"] == "context_handoff_restored" for e in trace["events"]) == 1
             assert EVIDENCE not in json.dumps(trace)
             assert Inference.summaries - before <= 1
+            resumed_summaries = Inference.summaries - before
+            self.check_pending_recovery(send, session, recover, project)
             print(f"PASS authenticated Host: 161 turns, {before} summaries, two killed processes, "
-                  f"{Inference.summaries - before} new summaries, canonical history and private trace verified")
+                  f"{resumed_summaries} new summaries, canonical history and private trace verified; "
+                  "a third interruption required explicit review before inference")
         finally:
             self.stop()
 

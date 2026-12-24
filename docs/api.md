@@ -455,6 +455,10 @@ and on exit from a run. Before a tool batch it records a pending marker. If the 
 before results are committed or a damaged snapshot requires replica recovery,
 `reviewRequired` blocks further inference. Inspect external effects before
 sending `{"kind":"acknowledge_recovery"}` to the session command route.
+While review is required, a new inference returns HTTP 409 with the code
+`recovery_review_required`, a fixed explanation and `nextCommand`.
+Do not send that command automatically: verify any ambiguous external effect
+first. A request rejected because another turn is busy does not carry that code.
 This does not undo external changes or guarantee exactly-once remote writes.
 
 After a restart, use

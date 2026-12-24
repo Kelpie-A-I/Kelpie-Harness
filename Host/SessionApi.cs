@@ -15,6 +15,13 @@ internal static class SessionApi
     public sealed record BranchReturn(string Model, string? Focus = null);
     public sealed record Command(string Kind, string Text = "", Guid? Interaction = null, TurnOptions? Options = null);
 
+    private static IResult ReviewRequired() => Results.Conflict(new
+    {
+        code = "recovery_review_required",
+        message = "Inspect the recovered session and verify possible external effects before acknowledging recovery.",
+        nextCommand = "acknowledge_recovery"
+    });
+
     public static void MapSessions(this WebApplication app)
     {
         var secret = Environment.GetEnvironmentVariable("KELPIE_SESSION_TOKEN");
@@ -154,7 +161,7 @@ internal static class SessionApi
                     "\nReview prior session results and verify current state before acting. Do not repeat completed work." };
             }
 
-            if (worker.ReviewRequired) return Results.Conflict("Inspect the recovered session before continuing.");
+            if (worker.ReviewRequired) return ReviewRequired();
             // Evidence comes from independent read-only probes, never from assistant text.
             var criteria = goal.Checks.Select(check => new Criterion(check.Requirement, async token =>
             {
@@ -258,6 +265,7 @@ internal static class SessionApi
                 session.Save();
                 return Results.NoContent();
             }
+            catch (RecoveryReviewRequiredException) { return ReviewRequired(); }
             catch (InvalidOperationException) { return Results.Conflict(); }
             catch (ContextOverflowException) { return Results.UnprocessableEntity(ContextOverflowException.CannotFit); }
             catch (OperationCanceledException) { return Results.StatusCode(499); }

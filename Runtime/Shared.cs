@@ -3,6 +3,8 @@ using System.Threading.Channels;
 
 namespace Kelpie.Runtime;
 
+public sealed class RecoveryReviewRequiredException() : InvalidOperationException("Review external effects before continuing.");
+
 public sealed record Interaction(Guid Id, string Kind, string Text, string? Tool = null, Guid? SubagentId = null)
 {
     internal ReadCall? TraceCall { get; init; }
@@ -199,8 +201,8 @@ public sealed partial class Conversation
         TaskTrace trace;
         lock (sync)
         {
-            if (ReviewRequired) throw new InvalidOperationException("Review external effects before continuing.");
             if (current != null) throw new InvalidOperationException("Conversation is busy.");
+            if (ReviewRequired) throw new RecoveryReviewRequiredException();
             if (prompt == null && interrupted != null)
                 options = interrupted with { Model = options.Model ?? interrupted.Model };
             if (Mode is ActionMode.Ask or ActionMode.Plan)

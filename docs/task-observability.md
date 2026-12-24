@@ -240,4 +240,6 @@ handoffs, the canonical history and absence of private text from the timeline.
 For a process-level check, build the solution in Release and run
 `python3 -B Checks/context_recovery_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll`.
 It binds loopback only and requires port 5248 to be free. No provider keys
-or paid calls are used.
+or paid calls are used. A separate interrupted pending interaction verifies
+that a review-required rejection returns actionable metadata and makes no
+inference call. A rejected command does not create a new execution trace.
