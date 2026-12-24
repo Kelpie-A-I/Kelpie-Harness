@@ -6,7 +6,7 @@ internal static class ControlConfiguration
 {
     private sealed record Browser(Uri Endpoint, string TargetId, bool Visible);
     private sealed record Desktop(string Executable, string Application, string WindowId, int ProcessId, string ProcessInstance,
-        string? CaptureLibrary = null);
+        string? CaptureLibrary = null, OverlayRendererOptions? Overlay = null);
     private sealed record Target(string Id, string Owner, [property: JsonRequired] ControlTargetKind Kind, Browser? Browser = null,
         Desktop? Desktop = null, bool AllowActions = false, bool AllowScreenshot = false, string? DecisionProvider = null,
         ControlVerb[]? Actions = null, bool ScreenObservations = false, string? ObservationDecisionProvider = null,
@@ -31,21 +31,41 @@ internal static class ControlConfiguration
         if (targets.Length is 0 or > 32 || targets.Any(entry => entry == null))
             throw new InvalidDataException("Expected one to 32 control target definitions.");
         var configured = new List<ControlTarget>();
+        OverlayRendererOptions? selection = null;
+        IOverlayWire? wire = null;
         try
         {
             foreach (var entry in targets)
-                configured.Add(Create(entry, workspace));
-            return new(configured);
+                {
+                if (entry.Desktop?.Overlay != null)
+                {
+                    var requested = entry.Desktop.Overlay;
+                    if (requested.Backend == "gnome" && requested is { Executable: null, Sha256: null }) { }
+                    else if (requested.Backend == "companion" && requested.Executable is { } executable &&
+                        requested.Sha256 is { Length: 64 } hash && hash.All(char.IsAsciiHexDigit))
+                        requested = requested with { Executable = TrustedFile(executable, workspace, 160 * 1024 * 1024), Sha256 = hash.ToUpperInvariant() };
+                    else throw new InvalidDataException("Invalid local overlay renderer configuration.");
+                    if (selection != null && selection != requested)
+                        throw new InvalidDataException("A local seat can use only one overlay renderer.");
+                    selection = requested;
+                    wire ??= new OverlayWire(requested);
+                }
+                configured.Add(Create(entry, workspace, entry.Desktop?.Overlay == null ? null : wire));
+            }
+            if (wire != null && targets.Any(t => t.Desktop is { Overlay: null }))
+                throw new InvalidDataException("All desktop targets on a seat must select the same overlay renderer.");
+            return new(configured, ownedRenderer: wire);
         }
         catch
         {
+            if (wire != null) _ = wire.DisposeAsync();
             foreach (var entry in configured)
                 if (entry.Adapter is IAsyncDisposable resource) _ = resource.DisposeAsync();
             throw;
         }
     }
 
-    private static ControlTarget Create(Target entry, string? workspace)
+    private static ControlTarget Create(Target entry, string? workspace, IOverlayWire? wire)
     {
         string key;
         IControlAdapter adapter;
@@ -64,7 +84,7 @@ internal static class ControlConfiguration
             var capture = desktop.CaptureLibrary == null || !DesktopAdapter.SupportsExactWindowCapture
                 ? null : TrustedFile(desktop.CaptureLibrary, workspace, 160 * 1024 * 1024);
             adapter = new DesktopAdapter(binary, new DesktopWindowBinding(desktop.Application, desktop.WindowId,
-                desktop.ProcessId, desktop.ProcessInstance), capture);
+                desktop.ProcessId, desktop.ProcessInstance), capture, wire, desktop.Overlay?.Backend);
             key = $"desktop:{desktop.ProcessId}:{desktop.ProcessInstance}:{desktop.WindowId}";
         }
         else throw new InvalidDataException("Control targets must use an explicitly attached visible browser or a dedicated desktop window.");

@@ -149,6 +149,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         var id = Guid.NewGuid();
         var trace = new ExecutionTrace(id, ExecutionTrace.Current, System.Diagnostics.Stopwatch.GetTimestamp());
         using var scope = ExecutionTrace.Enter(id);
+        using var reports = ExecutionTrace.ReportTo(EmitAsync);
         await EmitAsync(new("tool_execution_start", Call: call) { Trace = trace });
         var mutates = workspace.MayMutate(call);
         bool affectsDecisions = mutates || call.Name is "todo" or "subagent" or "subagent_start";

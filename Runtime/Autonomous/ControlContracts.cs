@@ -46,7 +46,11 @@ public sealed record ControlCommandInput([property: JsonRequired] Guid View, [pr
 }
 public sealed record ControlReview(Guid Id, ControlRequest Command, string ElementName);
 public sealed record ControlStatus(Guid Id, ControlTargetInfo Target, ControlPhase Phase,
-    bool SkyAttached, bool AllowsActions, bool AllowsScreenshot, DateTimeOffset ExpiresAt);
+    bool SkyAttached, bool AllowsActions, bool AllowsScreenshot, DateTimeOffset ExpiresAt)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public OverlayStatus? Overlay { get; init; }
+}
 public sealed record ControlOpen(string Target, string Owner, bool Consent, bool AllowActions = false,
     bool AllowScreenshot = false, bool Sky = false, int Minutes = 15, bool ShowCursor = true);
 

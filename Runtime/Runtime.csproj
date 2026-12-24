@@ -7,5 +7,6 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
-  <ItemGroup><InternalsVisibleTo Include="Checks" /></ItemGroup>
+  <ItemGroup><InternalsVisibleTo Include="Checks" /><InternalsVisibleTo Include="Host" /></ItemGroup>
+  <ItemGroup><EmbeddedResource Include="Autonomous/Overlays/gnome_bus.py" LogicalName="Kelpie.Overlay.Gnome" /></ItemGroup>
 </Project>

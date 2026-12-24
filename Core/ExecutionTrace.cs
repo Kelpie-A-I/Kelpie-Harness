@@ -6,7 +6,29 @@ internal sealed record ExecutionTrace(Guid? Id = null, Guid? ParentId = null, lo
     ModelIdentity? Model = null)
 {
     private static readonly AsyncLocal<Guid?> Parent = new();
+    private static readonly AsyncLocal<Func<Activity, Task>?> Reports = new();
     internal static Guid? Current => Parent.Value;
+
+    internal static IDisposable ReportTo(Func<Activity, Task> report)
+    {
+        var previous = Reports.Value;
+        Reports.Value = report;
+        return new ReportScope(previous);
+    }
+
+    internal static Task ReportOverlayAsync(string outcome, long started)
+    {
+        if (Current == null || Reports.Value == null || outcome is not ("cursor" or "indicator" or "unavailable" or "throttled" or "superseded"))
+            return Task.CompletedTask;
+        var trace = new ExecutionTrace(Guid.NewGuid(), Current, started, System.Diagnostics.Stopwatch.GetTimestamp(),
+            outcome, Name: "overlay");
+        return Reports.Value(new("overlay_presentation") { Trace = trace });
+    }
+
+    private sealed class ReportScope(Func<Activity, Task>? previous) : IDisposable
+    {
+        public void Dispose() => Reports.Value = previous;
+    }
 
     internal static IDisposable Enter(Guid id)
     {
