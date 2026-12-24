@@ -1,77 +1,40 @@
-name: Platform checks
+name: macOS 15 ARM64 alternate validation (DO NOT MERGE)
 on:
   pull_request:
-    branches: [develop, main]
-    types: [opened, reopened, synchronize, ready_for_review]
-  workflow_dispatch:
+    branches: [develop]
+    types: [synchronize]
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: kelpie-macos-alternate-pr-11
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
-  core:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  macos-15-arm64:
+    if: github.event.pull_request.number == 11 && github.event.pull_request.head.repo.full_name == 'Kelpie-A-I/Kelpie-Harness' && github.event.pull_request.head.ref == 'validate/combined-20261224'
+    runs-on: macos-15
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout exact combined candidate
+        uses: actions/checkout@v4
         with:
+          ref: a3d65c3622088aabc38c7bfb3cd2378de6c07c53
           persist-credentials: false
+      - name: Verify tested source tree and native runner
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 'a3d65c3622088aabc38c7bfb3cd2378de6c07c53'
+          test "$(git rev-parse 'HEAD^{tree}')" = '23a87691dad074c925916d46930b93db081dc4c1'
+          test -z "$(git status --porcelain)"
+          test "$(uname -m)" = arm64
+          test "$(sw_vers -productVersion | cut -d. -f1)" = 15
+          printf 'Validated source tree: %s\n' "$(git rev-parse 'HEAD^{tree}')"
+          sw_vers
+          uname -m
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - run: dotnet --info
       - run: dotnet build -c Release -warnaserror
       - run: dotnet run --no-build -c Release --project Checks -- --portable
-      - name: Verify authenticated task trace contract
-        if: runner.os == 'Linux'
-        run: python3 -B Checks/task_observability_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
-      - name: Verify authenticated local overlay control
-        if: runner.os == 'Linux'
-        run: python3 -B Checks/overlay_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
-      - name: Verify scoped credential use over local TLS
-        if: runner.os == 'Linux'
-        run: python3 -B Checks/credential_vault_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
-      - name: Exercise Linux isolation
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap util-linux
-          if ! bwrap --unshare-user --ro-bind / / /usr/bin/true; then
-            # Permit namespaces for bubblewrap on the CI host without changing the global AppArmor setting.
-            sudo apparmor_parser -r <<'PROFILE'
-          abi <abi/4.0>,
-          include <tunables/global>
-          profile kelpie-ci-bwrap /usr/bin/bwrap flags=(unconfined) {
-            userns,
-          }
-          PROFILE
-          fi
-          bwrap --unshare-user --ro-bind / / /usr/bin/true
-          dotnet run --no-build -c Release --project Checks
-      - name: Benchmark native Code Mode fixtures
-        if: runner.os == 'Linux'
-        shell: bash
-        timeout-minutes: 4
-        run: dotnet run --no-build -c Release --project Checks -- --offline-bench-native
       - name: Exercise desktop isolation
-        if: runner.os != 'Linux'
         run: dotnet run --no-build -c Release --project Checks -- --native
-      - name: Exercise WSL 2 isolation
-        if: runner.os == 'Windows'
-        timeout-minutes: 8
-        shell: pwsh
-        env:
-          KELPIE_RUNNER: wsl
-          KELPIE_WSL_DISTRO: Ubuntu-24.04
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          wsl.exe --install --distribution Ubuntu-24.04 --no-launch --web-download
-          wsl.exe -d Ubuntu-24.04 -u root --exec bash .github/workflows/setup-wsl.sh
-          wsl.exe --terminate Ubuntu-24.04
-          Start-Sleep -Seconds 5
-          wsl.exe -d Ubuntu-24.04 --exec id
-          dotnet run --no-build -c Release --project Checks -- --wsl
