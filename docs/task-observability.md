@@ -215,6 +215,7 @@ and records no completed-task execution trace.
 | Goal, retries and failures | Attempt and status markers; single usage receipt per logical request | Portable retries, failures and cancellation; authenticated Goal smoke |
 | Retention and recovery | Gaps, stable sequence, cumulative counts, encrypted checkpoint | Portable wide-task and restart checks plus Host restart |
 | Desktop and Sky overlay | One terminal presentation outcome under each observed task tool action, independent of input delivery; private HTTP-only lifecycle is a bounded per-lease journal, not an invented task | Portable, HTTP/stdio, private D-Bus acceptance; no titles, pins, raw coordinates or animation events |
+| Multiple desktop presentation actors | Confirmed tool spans remain in their originating authorized main conversations; bounded journal exposes lease-local actor ordinals, never renderer handles | Shared-surface actor isolation, explicit approval, anti-replay, cancel/drain and redaction tests |
 | Subscription and API limits | Opt-in Codex app-server stdio transport versus API header snapshots (read-only Host query; no task trace) | Schema fixtures, stdio subprocess fixture, retry fixture and authenticated default/opt-in HTTP responses |
 
 ## Validate locally

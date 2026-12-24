@@ -11,7 +11,7 @@ import time
 import zipfile
 from xml.sax.saxutils import escape
 
-from desktop_control_local import call, run_host
+from desktop_control_local import call, require_cursor, run_host
 
 
 def archive(dotnet, host, base):
@@ -60,7 +60,25 @@ def until(check, name):
     raise AssertionError(name)
 
 
+def manual_assertions():
+    event = {"role": "sky", "sequence": 2, "state": "working", "result": "cursor"}
+    require_cursor({"overlay": {"events": [event]}}, "sky", 1)
+    for status, watermark in [
+        ({}, 0),
+        ({"overlay": {"events": [event]}}, 2),
+        ({"overlay": {"events": [dict(event, result="indicator")]}}, 1),
+        ({"overlay": {"events": [dict(event, role="desktop")]}}, 1)
+    ]:
+        try:
+            require_cursor(status, "sky", watermark)
+        except RuntimeError:
+            continue
+        raise AssertionError("Visual acceptance incorrectly accepted absent, stale or unrelated cursor")
+    print("PASS manual acceptance requires a newly mapped cursor for the expected role")
+
+
 def main(dotnet, host, test_bus):
+    manual_assertions()
     here = Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory(prefix="kelpie-overlay-check-") as tmp, ExitStack() as stack:
         root = Path(tmp)

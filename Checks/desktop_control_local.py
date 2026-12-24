@@ -120,6 +120,13 @@ def run_host(dotnet, assembly, directory, targets, config):
                     host.wait(2)
 
 
+def require_cursor(status, role, watermark):
+    events = (status.get("overlay") or {}).get("events", [])
+    if not any(event.get("role") == role and event.get("sequence", 0) > watermark and event.get("result") == "cursor"
+               and event.get("state") == "working" for event in events):
+        raise RuntimeError("No verified cursor for this approved action; an absent, stale or indicator-only overlay is not a pass.")
+
+
 def run_lease(token, sky, visible_cursor, expect_cursor=False):
     lease = call(token, "POST", ROOT, {"target": "local-window", "owner": OWNER, "consent": True,
                  "allowActions": True, "sky": sky, "showCursor": visible_cursor, "minutes": 5}, 201)
@@ -166,6 +173,8 @@ def run_lease(token, sky, visible_cursor, expect_cursor=False):
         pending = review(current, candidates[0])
         print(f"One native action awaits your approval: Activate {pending['elementName']!r}.")
         approved = input("Type approve to send once (Enter to decline): ").strip() == "approve"
+        before = call(token, "GET", path) if expect_cursor else {}
+        watermark = max((event["sequence"] for event in (before.get("overlay") or {}).get("events", [])), default=0)
         result = call(token, "POST", path + "/confirm", {"id": pending["id"], "approved": approved})
         if result.get("executed") is not approved:
             raise RuntimeError("Unexpected approval response.")
@@ -174,13 +183,15 @@ def run_lease(token, sky, visible_cursor, expect_cursor=False):
         print("PASS: the review cannot be replayed.")
         if approved:
             status = call(token, "GET", path)
+            if expect_cursor:
+                require_cursor(status, "sky" if sky else "desktop", watermark)
             if overlay := status.get("overlay"):
                 role = "sky" if sky else "desktop"
                 states = [event["result"] for event in overlay["events"] if event["role"] == role]
                 print("Overlay:", ", ".join(states))
-                if expect_cursor and "cursor" not in states:
-                    raise RuntimeError("No verified cursor presentation; do not treat an indicator as a pointer.")
             input("Press Enter to end the lease after inspecting the result: ")
+        elif expect_cursor:
+            raise RuntimeError("SKIPPED visual acceptance: the action was declined; no mapped cursor was tested.")
     finally:
         call(token, "POST", path + "/signal", {"signal": "Stop"})
 
