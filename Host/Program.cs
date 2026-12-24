@@ -1,6 +1,12 @@
 using Kelpie.Providers;
 using Kelpie.Runtime;
 
+if (args.Length > 0 && args[0] is "--overlay-verify" or "--overlay-install")
+{
+    Environment.ExitCode = await OverlayInstallCommand.RunAsync(args);
+    return;
+}
+
 if (args.Length > 0 && args[0].StartsWith("--chatgpt-", StringComparison.Ordinal))
 {
     Environment.ExitCode = await PlanCommand.RunAsync(args);
