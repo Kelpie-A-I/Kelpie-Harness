@@ -59,7 +59,8 @@ internal static class VaultRequestChecks
         var root = DirectoryPath();
         try
         {
-            using var vault = new CredentialVault(root, "synthetic", new byte[32]);
+            var directory = Path.Combine(root, "state");
+            using var vault = new CredentialVault(directory, "synthetic", new byte[32]);
             var session = ConversationFor(vault, Args());
             var disabled = new Workspace(new Dictionary<string, ReadGrant>());
             check(session.Permissions.Tools(false).ContainsKey("request_credential") &&
@@ -150,7 +151,8 @@ internal static class VaultRequestChecks
             check(cancelled.PendingInteractions.Count == 0 &&
                 Denied(() => vault.CompleteFields("test", cancelRequest.Id, cancelled, null, Target, values)) &&
                 vault.List("test").Length == 2, "Cancellation closes the interaction before late admin submission");
-            check(Directory.GetFiles(root, "*.vault").All(path =>
+            var encryptedFiles = Directory.GetFiles(directory, "*.vault");
+            check(encryptedFiles.Length == 3 && encryptedFiles.All(path =>
             {
                 byte[] data = File.ReadAllBytes(path);
                 return new[] { Value, Login, Password }.All(secret => data.AsSpan().IndexOf(secret) == -1);
@@ -200,7 +202,8 @@ internal static class VaultRequestChecks
         var root = DirectoryPath();
         try
         {
-            using var vault = new CredentialVault(root, "synthetic", new byte[32]);
+            var directory = Path.Combine(root, "state");
+            using var vault = new CredentialVault(directory, "synthetic", new byte[32]);
             var session = ConversationFor(vault, """
                 var result = await Tools.Call("request_credential", new { purpose = "mcp", target = "fixture", endpoint = "https://fixture.invalid/mcp", fields = new[] { "Chave de API" } });
                 return result;
