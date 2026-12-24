@@ -150,6 +150,7 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
                     usage = new(Count(counts, "promptTokenCount"), Count(counts, "candidatesTokenCount") +
                         Count(counts, "thoughtsTokenCount"), Count(counts, "cachedContentTokenCount"))
                     {
+                        InputCountIncomplete = !counts.TryGetProperty("promptTokenCount", out _),
                         UnreportedCacheInput = counts.TryGetProperty("cachedContentTokenCount", out _) ? 0 : Count(counts, "promptTokenCount")
                     };
                 if (!item.TryGetProperty("candidates", out var candidates) || candidates.GetArrayLength() == 0) continue;
@@ -181,6 +182,7 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
                     var cached = Count(start, "cache_read_input_tokens");
                     var writes = Count(start, "cache_creation_input_tokens");
                     usage = new(Count(start, "input_tokens") + writes + cached, 0, cached) {
+                        InputCountIncomplete = !start.TryGetProperty("input_tokens", out _),
                         CacheWriteTokens = writes,
                         UnreportedCacheInput = start.TryGetProperty("cache_read_input_tokens", out _) ? 0 : Count(start, "input_tokens")
                     };

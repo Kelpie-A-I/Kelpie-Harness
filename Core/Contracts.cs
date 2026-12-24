@@ -6,7 +6,10 @@ namespace Kelpie;
 [System.Text.Json.Serialization.JsonDerivedType(typeof(Assistant), "assistant")]
 [System.Text.Json.Serialization.JsonDerivedType(typeof(Result), "result")]
 [System.Text.Json.Serialization.JsonDerivedType(typeof(Instructions), "instructions")]
-public abstract record Message;
+public abstract record Message
+{
+    internal bool Compacted { get; init; }
+}
 public sealed record User(string Text) : Message
 {
     // Set only on a projected copy. Hooks and consumers can still access the exact user input.
@@ -64,6 +67,8 @@ public sealed record ReadCall(string Id, string Name, string Resource)
 public abstract record ModelEvent;
 public sealed record Usage(long InputTokens, long OutputTokens, long CachedTokens = 0) : ModelEvent
 {
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool InputCountIncomplete { get; init; }
     public long CacheWriteTokens { get; init; }
     public long UnreportedCacheInput { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]

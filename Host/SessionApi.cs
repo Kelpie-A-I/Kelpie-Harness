@@ -39,6 +39,13 @@ internal static class SessionApi
         }));
 
         api.MapTaskObservability();
+        api.MapGet("/{id:guid}/context-usage", (Guid id, string project, Shared state, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            if (string.IsNullOrWhiteSpace(project)) return Results.BadRequest();
+            if (!state.TryGet(id, out var session) || session.Project != project) return Results.NotFound();
+            return Results.Ok(new { snapshot = session.Agent.LastContextUsage });
+        });
 
         var prices = app.Services.GetRequiredService<Configuration>().Prices;
         foreach (var price in prices.Values) price.Estimate(new Usage(0, 0));

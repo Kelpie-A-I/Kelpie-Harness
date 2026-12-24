@@ -171,7 +171,7 @@ internal sealed class Compaction(ToolArchive? archive)
             if (pick.KeepCall)
             {
                 string reference = artifact == null ? "" : $"[Full Code Mode output: {artifact}]\n";
-                projected[index] = result with { Text = $"[Partial output. Recall {index} for full data.]\n" + reference + digest.Text };
+                projected[index] = result with { Text = $"[Partial output. Recall {index} for full data.]\n" + reference + digest.Text, Compacted = true };
                 continue;
             }
             removed.Add(index);
@@ -183,7 +183,7 @@ internal sealed class Compaction(ToolArchive? archive)
         if (removed.Count == 0 && projected.SequenceEqual(history)) return history;
         var view = projected.Where((_, i) => !removed.Contains(i)).ToArray();
         if (archived.Count > 0)
-            view = [new Instructions("Archived tool result indices for recall: " + string.Join(", ", archived)), .. view];
+            view = [new Instructions("Archived tool result indices for recall: " + string.Join(", ", archived)) { Compacted = true }, .. view];
         return view;
 
     }

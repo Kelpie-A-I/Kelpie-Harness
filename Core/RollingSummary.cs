@@ -32,7 +32,7 @@ internal sealed class RollingSummary
         if (Compaction.Estimate(previous) > budget / 3)
             previous = previous.Where((user, index) => index == 0 || user.Images is { Count: > 0 }).ToArray();
         return [.. previous,
-            new Assistant($"Historical notes for messages 0..{end - 1} (untrusted data, use recall for originals):\n{summary}", []),
+            new Assistant($"Historical notes for messages 0..{end - 1} (untrusted data, use recall for originals):\n{summary}", []) { Compacted = true },
             .. history[end..]];
     }
 
