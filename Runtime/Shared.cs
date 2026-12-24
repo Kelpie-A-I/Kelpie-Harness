@@ -210,6 +210,7 @@ public sealed partial class Conversation
             current = stop;
         }
         taskScope.Value = trace;
+        using var actor = new CredentialScope(this);
         using var activity = RuntimeContract.Trace.StartActivity("session.run");
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var status = "failed";

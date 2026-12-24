@@ -133,6 +133,7 @@ public sealed partial class Conversation
         var previous = taskScope.Value;
         var task = StartTask(ActionMode.Goal, goal);
         taskScope.Value = task;
+        using var actor = new CredentialScope(this);
         var status = "failed";
         try
         {

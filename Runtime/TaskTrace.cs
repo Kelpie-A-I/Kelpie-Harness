@@ -210,6 +210,12 @@ internal sealed class TaskTrace(Guid id, ActionMode mode)
             elapsed: span.DurationMs, span: span);
     }
 
+    internal void Credential(ExecutionTrace trace, Guid? child, string status)
+    {
+        var span = Span(trace, "credential", child, status, trace.Name);
+        Append("credential_access", child: child, callId: trace.ParentId, status: status, elapsed: span.DurationMs, span: span);
+    }
+
     internal TaskObservation Finish(string status)
     {
         if (finished != null) return finished;
