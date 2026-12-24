@@ -62,9 +62,15 @@ internal sealed class RunBudget(long limit)
                 reserved += extra;
                 yield return item;
             }
-            if (usage is { InputTokens: >= 0, OutputTokens: >= 0 } &&
-                (usage.InputTokens > 0 || usage.OutputTokens > 0))
-                budget.Charge(checked(usage.InputTokens + usage.OutputTokens - reserved), reported: true);
+            if (usage != null)
+            {
+                long inputEstimate = reserved - (bytes + 3) / 4;
+                long outputEstimate = reserved - inputEstimate;
+                long input = !usage.InputCountIncomplete && usage.InputTokens >= 0 ? usage.InputTokens : inputEstimate;
+                long output = usage.OutputTokens >= 0 ? usage.OutputTokens : outputEstimate;
+                if (input > 0 || output > 0)
+                    budget.Charge(checked(input + output - reserved), reported: true);
+            }
         }
     }
 }

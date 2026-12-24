@@ -10,6 +10,14 @@ public sealed record ContextUsage(long RequestNumber, string Model, int? Capacit
 {
     public ContextAllocation Occupied => ReportedInputTokens is long actual ? Allocation(actual, "reported") :
         HasUnpricedContent ? Allocation(null, "unknown") : Allocation(EstimatedSubtotalTokens, "estimated");
+    public string CategoryAllocationStatus => ReportedInputTokens < EstimatedSubtotalTokens ? "exceedsReportedInput" :
+        HasUnpricedContent ? "partialEstimate" : ReportedInputTokens == null ? "estimateOnly" : "withinReportedInput";
+    internal ContextUsage WithReportedInput(long tokens)
+    {
+        if (tokens >= EstimatedSubtotalTokens) return this with { ReportedInputTokens = tokens };
+        var rows = Categories.ToDictionary(pair => pair.Key, pair => pair.Value with { PercentOfWindow = null });
+        return this with { ReportedInputTokens = tokens, Categories = rows.AsReadOnly() };
+    }
     public long? DifferenceFromEstimate => ReportedInputTokens - EstimatedSubtotalTokens;
     public long? AvailableInputTokens => CapacityTokens.HasValue && Occupied.Tokens is long used
         ? Math.Max(0, InputBudgetTokens - used) : null;

@@ -1,4 +1,7 @@
+using System.Net;
 using System.Runtime.CompilerServices;
+using System.Text;
+using Kelpie.Providers;
 using System.Text.Json;
 using Kelpie;
 
@@ -10,6 +13,8 @@ internal static class ContextUsageChecks
             await Exercise(check, advisor);
         await Compaction(check);
         await Boundary(check);
+        await PartialUsage(check);
+        await Auxiliary(check);
     }
 
     private static async Task Exercise(Action<bool, string> check, IDecisionModel? advisor)
@@ -46,10 +51,14 @@ internal static class ContextUsageChecks
         check(rows["attachments"] is { Source: "unknown", PercentOfWindow: null, Tokens: null } &&
             rows["toolResults"].Tokens == (marker.Length + 3) / 4 && rows["skills"].Tokens == 3 &&
             rows["toolDefinitions"].Tokens > 0 && rows["compaction"].Tokens == 0 && first.HasUnpricedContent &&
-            rows["history"].PercentOfWindow == 100d * rows["history"].Tokens / 8192 &&
             rows.Values.Sum(row => row.Tokens) == first.EstimatedSubtotalTokens &&
             first.EstimatedSubtotalTokens + first.DifferenceFromEstimate == first.ReportedInputTokens,
             "Attachment, skill and read result have exclusive sources with reconcilable estimates");
+        check(first.EstimatedSubtotalTokens > first.ReportedInputTokens &&
+            first.DifferenceFromEstimate < 0 && first.CategoryAllocationStatus == "exceedsReportedInput" &&
+            rows.Values.All(row => row.PercentOfWindow == null) &&
+            first.Occupied.PercentOfWindow == 100d * 102 / 8192,
+            "Overestimated categories retain their own units without a misleading stacked-window percentage");
         check(!JsonSerializer.Serialize(first).Contains(marker, StringComparison.Ordinal) &&
             !JsonSerializer.Serialize(first).Contains("AQ==", StringComparison.Ordinal),
             "The context contract contains neither raw tool output nor image payloads");
@@ -69,7 +78,8 @@ internal static class ContextUsageChecks
         await session.RunAsync("No measurement", options with { Model = "one", Skills = [], Images = null }).ToArrayAsync();
         var estimate = session.LastContextUsage!;
         check(estimate.Occupied.Source == "estimated" && estimate.Occupied.Tokens == estimate.EstimatedSubtotalTokens &&
-            estimate.ReportedInputTokens == null && !estimate.HasUnpricedContent,
+            estimate.ReportedInputTokens == null && !estimate.HasUnpricedContent &&
+            estimate.Categories["history"].PercentOfWindow == 100d * estimate.Categories["history"].Tokens / 8192,
             "Unmeasured text-only requests expose an explicitly estimated subtotal and headroom");
     }
 
@@ -105,6 +115,101 @@ internal static class ContextUsageChecks
         check(result.Categories["instructions"].Tokens == 3 && result.Categories["history"].Tokens == 1 &&
             result.Categories["skills"].Tokens == 0 && result.Categories["toolDefinitions"].Tokens == 0,
             "Only material present after final request hooks counts, without stale skill provenance");
+    }
+
+    private static async Task PartialUsage(Action<bool, string> check)
+    {
+        foreach (bool ollama in new[] { false, true })
+        foreach (string shape in new[] { "input", "output", "split", "none" })
+        {
+            using var client = new HttpClient(new PartialWire(ollama, shape));
+            ILanguageModel model = ollama ? new Ollama(client, "fixture", new Uri("http://127.0.0.1/api/chat")) :
+                new Chat(client, new Uri("https://fixture.invalid/chat"), "fixture");
+            var measured = new List<InferenceMeasurement>();
+            var receipts = new List<Usage>();
+            var session = new Session(new ModelCatalog("wire", new Dictionary<string, ModelProfile>
+            {
+                ["wire"] = new(model, true) { ContextLimit = 8192 }
+            }), new Workspace(new Dictionary<string, ReadGrant>()), report: activity =>
+            {
+                if (activity.Inference != null) measured.Add(activity.Inference);
+                if (activity.Measured != null) receipts.Add(activity.Measured);
+            });
+            await session.RunAsync("Synthetic partial counter", new(CodeMode: CodeExposure.Off)).ToArrayAsync();
+            var report = measured.Single();
+            bool hasInput = shape is "input" or "split", hasOutput = shape is "output" or "split";
+            var snapshot = session.LastContextUsage!;
+            check(snapshot.ReportedInputTokens == (hasInput ? 400L : (long?)null) &&
+                report.InputTokens == snapshot.ReportedInputTokens &&
+                report.OutputTokens == (hasOutput ? 9L : (long?)null) &&
+                receipts.Count == (shape == "none" ? 0 : 1) &&
+                (!hasInput || snapshot.Occupied.Source == "reported") &&
+                (hasOutput || report.ResponseTiming?.ProviderGeneration == null),
+                $"{(ollama ? "Ollama" : "Chat")} keeps {shape} counters independent in context and trace");
+            if (hasInput)
+                check(snapshot.CategoryAllocationStatus == "withinReportedInput" &&
+                    snapshot.Categories["history"].PercentOfWindow > 0 && snapshot.DifferenceFromEstimate >= 0,
+                    "Compatible estimated categories retain explicitly estimated window shares");
+        }
+    }
+
+    private static async Task Auxiliary(Action<bool, string> check)
+    {
+        var model = new Fixture();
+        var reports = new List<InferenceMeasurement>();
+        var session = new Session(new ModelCatalog("primary", new Dictionary<string, ModelProfile>
+        {
+            ["primary"] = new(model, true) { ContextLimit = 8192 },
+            ["reviewer"] = new(model) { ContextLimit = 4096 }
+        }), new Workspace(new Dictionary<string, ReadGrant>()), report: activity =>
+        {
+            if (activity.Inference != null) reports.Add(activity.Inference);
+        });
+        await session.RunAsync("First task", new(Model: "primary", CodeMode: CodeExposure.Off)).ToArrayAsync();
+        var snapshot = session.LastContextUsage;
+        await session.RunAsync("Review", new(Model: "reviewer", EvaluationOnly: true)).ToArrayAsync();
+        check(ReferenceEquals(snapshot, session.LastContextUsage) && snapshot?.Model == "primary" &&
+            snapshot.RequestNumber == 1 && snapshot.Categories["toolDefinitions"].Tokens > 0 &&
+            reports.Count == 2 && reports[0].Identity.Profile == "primary" &&
+            reports[1].Identity.Profile == "reviewer" && reports[1].Purpose == "GoalEvidence" &&
+            reports.Select(x => x.InputTokens).SequenceEqual(new long?[] { 101, 102 }),
+            "An auxiliary Goal assessment on the same Session never replaces primary context or loses its separate inference");
+        await session.RunAsync("Next", new(Model: "primary", CodeMode: CodeExposure.Off)).ToArrayAsync();
+        check(session.LastContextUsage!.RequestNumber == 2,
+            "Auxiliary Goal calls do not increment the primary request counter");
+    }
+
+    private sealed class PartialWire(bool ollama, string shape) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            bool hasInput = shape is "input" or "split", hasOutput = shape is "output" or "split";
+            var body = new Dictionary<string, object>
+            {
+                ["message"] = new { content = "ok" }, ["done"] = true, ["eval_duration"] = 500000000
+            };
+            if (hasInput) body["prompt_eval_count"] = 400;
+            if (hasOutput) body["eval_count"] = 9;
+            var chunks = new List<string> { JsonSerializer.Serialize(new
+            {
+                choices = new[] { new { delta = new { content = "ok" }, finish_reason = "stop" } }
+            }) };
+            if (hasInput) chunks.Add(JsonSerializer.Serialize(new
+            {
+                choices = Array.Empty<object>(), usage = new { prompt_tokens = 400, prompt_tokens_details = new { cached_tokens = 100 } }
+            }));
+            if (hasOutput) chunks.Add(JsonSerializer.Serialize(new
+            {
+                choices = Array.Empty<object>(), usage = new { completion_tokens = 9 }
+            }));
+            chunks.Add("[DONE]");
+            string wire = ollama ? JsonSerializer.Serialize(body) + "\n" :
+                string.Join("", chunks.Select(chunk => "data: " + chunk + "\n"));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(wire, Encoding.UTF8, ollama ? "application/x-ndjson" : "text/event-stream")
+            });
+        }
     }
 
     private sealed class Advisor : IDecisionModel

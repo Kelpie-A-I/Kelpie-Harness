@@ -110,7 +110,7 @@ internal static class ControlApi
         }
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(20));
-        long input = 0, output = 0;
+        long? input = 0, output = 0;
         DecisionUsage? decisionUsage = null;
         var policy = config.ConfiguredDecisionPolicy;
         async Task<(ControlIntentResolution Answer, ControlRequest? Command)> Resolve(ControlView view, CancellationToken ct)
@@ -118,8 +118,8 @@ internal static class ControlApi
             var choice = await ControlIntent.ResolveAsync(intent.Text, view.Elements, profile?.Provider, advisor,
                 lease.DecisionProvider, ct, policy, usage =>
                 {
-                    input += usage.InputTokens;
-                    output += usage.OutputTokens;
+                    input = usage.InputCountIncomplete || usage.InputTokens < 0 ? null : input + usage.InputTokens;
+                    output = usage.OutputTokens < 0 ? null : output + usage.OutputTokens;
                     return Task.CompletedTask;
                 }, usage => decisionUsage = usage,
                 intent.ShareScreenshotWithModel ? ct => lease.CaptureAsync(true, ct, forSky, view.Id) : null);

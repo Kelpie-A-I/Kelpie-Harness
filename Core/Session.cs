@@ -252,7 +252,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         => LoopAsync(null, options, token);
 
     private async IAsyncEnumerable<ModelEvent> StreamWithRecovery(string name, ModelProfile profile, bool compacted,
-        IReadOnlyList<Message> input, int requestLimit, int reserve, Func<Instructions, int, Task<Message[]>> retry,
+        IReadOnlyList<Message> input, int requestLimit, int reserve, bool primary, Func<Instructions, int, Task<Message[]>> retry,
         [EnumeratorCancellation] CancellationToken token)
     {
         long previous = long.MaxValue;
@@ -271,9 +271,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             try
             {
                 bool started = false;
-                var snapshot = ContextAccounting.Capture(Interlocked.Increment(ref contextRequest), name,
-                    profile.ContextLimit, requestLimit, reserve, request);
-                Volatile.Write(ref contextUsage, snapshot);
+                var snapshot = primary ? ContextAccounting.Capture(Interlocked.Increment(ref contextRequest), name,
+                    profile.ContextLimit, requestLimit, reserve, request) : null;
+                if (snapshot != null) Volatile.Write(ref contextUsage, snapshot);
                 await using var stream = profile.Provider.StreamAsync(request, token).GetAsyncEnumerator(token);
                 while (true)
                 {
@@ -311,8 +311,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     if (stream.Current is Usage usage)
                     {
                         measured = usage;
-                        if (!usage.InputCountIncomplete && usage.InputTokens >= 0)
-                            Volatile.Write(ref contextUsage, snapshot with { ReportedInputTokens = usage.InputTokens });
+                        if (snapshot != null && !usage.InputCountIncomplete && usage.InputTokens >= 0)
+                            Volatile.Write(ref contextUsage, snapshot.WithReportedInput(usage.InputTokens));
                     }
                     if (stream.Current is Delta or Request) started = true;
                     yield return stream.Current;
@@ -563,7 +563,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 {
                     var requestContext = await ProjectRequest(turnGuide, requestLimit);
                     await foreach (var item in StreamWithRecovery(name, profile, usedCompaction,
-                        requestContext, requestLimit, options.ReserveTokens, ProjectRequest, token))
+                        requestContext, requestLimit, options.ReserveTokens, !options.EvaluationOnly, ProjectRequest, token))
                     {
                         token.ThrowIfCancellationRequested();
                         switch (item)

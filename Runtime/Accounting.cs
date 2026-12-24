@@ -25,7 +25,7 @@ public sealed partial class Conversation
 
     internal static void Accumulate(Dictionary<string, Usage> ledger, string model, Usage usage)
     {
-        if (usage.InputTokens < 0 || usage.OutputTokens < 0) return;
+        if (usage.InputCountIncomplete || usage.InputTokens < 0 || usage.OutputTokens < 0) return;
         var old = ledger.GetValueOrDefault(model) ?? new Usage(0, 0);
         long unknown = Math.Clamp(usage.UnreportedCacheInput, 0, usage.InputTokens);
         long hits = Math.Clamp(usage.CachedTokens, 0, usage.InputTokens - unknown);

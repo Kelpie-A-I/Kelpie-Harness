@@ -90,7 +90,9 @@ class Inference(BaseHTTPRequestHandler):
                 {"function": {"name": "read", "arguments": {"resource": "note"}}}
             ]}
         body = {"message": message, "done": True}
-        if not text.startswith("No usage"):
+        if text.startswith("Input only"):
+            body.update(prompt_eval_count=13)
+        elif not text.startswith("No usage"):
             body.update(prompt_eval_count=13, eval_count=5)
         self.reply(body, stream=True)
 
@@ -228,6 +230,17 @@ class Observability(Smoke):
             assert mcp["parentId"] == tool["id"] and mcp["status"] == "completed"
             assert skill["name"] == "trace-audit" and skill["source"] == "explicit" and skill["status"] == "completed"
             assert SECRET not in json.dumps(trace)
+
+            partial = "/sessions/" + self.call("POST", "/sessions/", 200, {"project": "partial"})["id"]
+            self.send(partial, "Input only")
+            window = self.call("GET", partial + "/context-usage?project=partial", 200)["snapshot"]
+            assert window["reportedInputTokens"] == 13 and window["occupied"]["source"] == "reported"
+            assert window["categoryAllocationStatus"] == "exceedsReportedInput" and window["differenceFromEstimate"] < 0
+            assert all(row["percentOfWindow"] is None for row in window["categories"].values())
+            partial_usage = self.call("GET", partial + "/tasks?project=partial", 200)["usage"][0]
+            assert partial_usage["inputTokens"] == 13 and partial_usage["outputTokens"] is None
+            assert partial_usage["unknownInputRequests"] == 0 and partial_usage["unknownOutputRequests"] == 1
+            assert partial_usage["responseTiming"]["providerGeneration"] is None
 
             timed = "/sessions/" + self.call("POST", "/sessions/", 200, {"project": "timing"})["id"]
             timed_tasks = timed + "/tasks?project=timing"

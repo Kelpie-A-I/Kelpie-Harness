@@ -98,7 +98,7 @@ internal sealed class PromptCacheManager(TimeProvider? time = null)
         lock (states)
         {
             var old = states.GetValueOrDefault(request.Alias)?.Metrics;
-            long input = usage is { InputTokens: > 0, UnreportedCacheInput: >= 0 } &&
+            long input = usage is { InputCountIncomplete: false, InputTokens: > 0, UnreportedCacheInput: >= 0 } &&
                 usage.UnreportedCacheInput <= usage.InputTokens ? usage.InputTokens - usage.UnreportedCacheInput : 0;
             long hit = usage?.CachedTokens ?? 0;
             if (hit < 0 || hit > input) input = hit = 0;

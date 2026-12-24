@@ -105,8 +105,10 @@ public sealed partial class Conversation
         }
         if (activity?.Measured is Usage usage)
         {
-            RuntimeContract.Tokens.Add(usage.InputTokens, new KeyValuePair<string, object?>("direction", "input"));
-            RuntimeContract.Tokens.Add(usage.OutputTokens, new KeyValuePair<string, object?>("direction", "output"));
+            if (!usage.InputCountIncomplete && usage.InputTokens >= 0)
+                RuntimeContract.Tokens.Add(usage.InputTokens, new KeyValuePair<string, object?>("direction", "input"));
+            if (usage.OutputTokens >= 0)
+                RuntimeContract.Tokens.Add(usage.OutputTokens, new KeyValuePair<string, object?>("direction", "output"));
         }
     }
 
