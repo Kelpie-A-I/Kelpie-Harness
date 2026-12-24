@@ -30,7 +30,7 @@ Compiler diagnostics include the compiler code, physical script line and column
 when available, known BCL source/target types, and fixed correction guidance.
 They do not echo raw diagnostic arguments, user-defined identifiers or mapped
 filenames. Fix compile errors before dispatch; a failed compile never starts
-brokered operations. A runtime, deadline or protocol failure includes a bounded
+brokered operations. A runtime, deadline, protocol or aggregate store rejection includes a bounded
 summary of observed tool outcomes (returned success, returned failure or blocked,
 or no confirmed result). These are broker receipts, not proof of rollback or
 external effect state. Verify effects before repeating writes or external

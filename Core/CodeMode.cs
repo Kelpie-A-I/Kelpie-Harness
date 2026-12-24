@@ -301,7 +301,7 @@ internal sealed class CodeMode
                     var values = message.GetProperty("store");
                     if (values.GetRawText().Length > 1048576 ||
                         values.EnumerateObject().Any(x => x.Value.GetRawText().Length > 262144))
-                        return new(call.Id, false, "Script store limit exceeded.");
+                        return new(call.Id, false, "Script store limit exceeded. " + nestedOutcomes.FailureHint());
                     store.Clear();
                     foreach (var entry in values.EnumerateObject()) store[entry.Name] = entry.Value.Clone();
                 }

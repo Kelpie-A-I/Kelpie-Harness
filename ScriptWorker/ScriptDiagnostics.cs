@@ -41,22 +41,17 @@ internal static class ScriptDiagnostics
         string types = "";
         if (model != null && expression != null)
         {
-            foreach (var node in expression.AncestorsAndSelf().OfType<ExpressionSyntax>())
-            {
-                var info = model.GetTypeInfo(node);
-                ITypeSymbol? target = info.ConvertedType;
-                if (node.Parent is EqualsValueClauseSyntax { Parent: VariableDeclaratorSyntax { Parent: VariableDeclarationSyntax declaration } })
-                    target = model.GetTypeInfo(declaration.Type).Type;
-                else if (node.Parent is AssignmentExpressionSyntax assignment && assignment.Right == node)
-                    target = model.GetTypeInfo(assignment.Left).Type;
-                string? from = KnownType(compilation, info.Type);
-                string? to = KnownType(compilation, target);
-                if (from != null && to != null && from != to)
-                {
-                    types = $" ({from} to {to})";
-                    break;
-                }
-            }
+            var info = model.GetTypeInfo(expression);
+            ITypeSymbol? target = info.ConvertedType;
+            if (expression.Parent is EqualsValueClauseSyntax { Parent: VariableDeclaratorSyntax { Parent: VariableDeclarationSyntax declaration } })
+                target = model.GetTypeInfo(declaration.Type).Type;
+            else if (expression.Parent is AssignmentExpressionSyntax assignment && assignment.Right == expression)
+                target = model.GetTypeInfo(assignment.Left).Type;
+            string? from = KnownType(compilation, info.Type);
+            string? to = KnownType(compilation, target);
+            if (target != null && from != null && to != null && from != to &&
+                !model.ClassifyConversion(expression, target).IsImplicit)
+                types = $" ({from} to {to})";
         }
         return "No implicit conversion" + types + ". Match the awaited helper's declared return type. " +
             "Tools.Call returns JsonElement; use ValueKind and GetString() for a string element, or an appropriate typed accessor. " +

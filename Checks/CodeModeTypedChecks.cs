@@ -93,6 +93,11 @@ internal static class CodeModeTypedChecks
             invalid.Diagnostic.Contains("GetString()", StringComparison.Ordinal) &&
             !invalid.Diagnostic.Contains(Sensitive, StringComparison.Ordinal),
             "Real compiler identifies the JsonElement-to-string mismatch without echoing script identifiers");
+        var misleading = await Compile("object boxed = new int[] { new Version() }; return boxed;");
+        check(!misleading.Success && misleading.Diagnostic.Contains("CS0029", StringComparison.Ordinal) &&
+            !misleading.Diagnostic.Contains("No implicit conversion (", StringComparison.Ordinal) &&
+            !misleading.Diagnostic.Contains("Version", StringComparison.Ordinal),
+            "Compiler diagnostic never invents a type pair from an unrelated legal ancestor conversion");
         var missingAwait = await Compile("string value = Tools.Read(\"fixture\"); return value;");
         check(!missingAwait.Success && missingAwait.Diagnostic.Contains("Task<string> to string", StringComparison.Ordinal),
             "Real compiler identifies missing await as Task<string> versus string");

@@ -358,6 +358,18 @@ internal static class CodeModeReliabilityChecks
             runtime.Text.Contains("mcp__fixture_effect: returned success x1", StringComparison.Ordinal),
             "Native runtime failure reports possible prior effects without replaying them");
 
+        var rejectedStore = await errorWorkspace.ExecuteAsync(new("store-limit", "codemode", """
+            await Tools.Call("mcp__fixture_effect", new {});
+            for (int i = 0; i < 5; i++) Store("value-" + i, new string('x', 220000));
+            return "done";
+            """), token);
+        check(!rejectedStore.Success && operations == 2 && approvalsForErrors == 2 &&
+            rejectedStore.Text.Contains("Script store limit exceeded.", StringComparison.Ordinal) &&
+            rejectedStore.Text.Contains("mcp__fixture_effect: returned success x1", StringComparison.Ordinal) &&
+            rejectedStore.Text.Contains("Verify their outcomes before repeating writes or external actions.", StringComparison.Ordinal) &&
+            errorWorkspace.Scripts.Snapshot().Count == 0,
+            "Native oversized aggregate store rejects after one approved effect without losing its receipt or committing state");
+
         await CodeModeTypedChecks.Native(check, token);
         await NativeCompilerRecovery(check, token);
         await NativeFiles(check, token);
