@@ -1,6 +1,6 @@
 # Desktop overlay presentation
 
-Sky should be recognizable before it performs its first action. Its badge shows active, listening, working, speaking or paused. A pointer is separate: it needs an approved window and a freshly identified element. For Agent Desktop, each active target has a separate renderer lease. Two agents can display different pointers at once without moving the operating system pointer. The renderer owns movement interpolation, reduced motion, contrast and scaling; the Harness does not transmit animation frames.
+Sky should be recognizable before it performs its first action. Its badge shows active, listening, working, speaking or paused. A pointer is separate: it needs an approved window and a freshly identified element. For Agent Desktop, each active target has a separate renderer lease; its state follows planning, checking the bound window, approved work and waiting. Two agents can display different pointers at once without moving the operating system pointer. The renderer owns movement interpolation, reduced motion, contrast and scaling; the Harness does not transmit animation frames.
 
 ## Enable on a local seat
 

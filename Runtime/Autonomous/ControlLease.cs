@@ -340,7 +340,15 @@ public sealed class ControlLease
                 return Copy(scene.View);
             }
         }
-        var observation = await target.Adapter.ObserveAsync(token);
+        SurfaceObservation observation;
+        OverlayPresentation? checking;
+        lock (sync)
+        {
+            checking = epoch.SkyId == null ? desktopOverlay : null;
+            checking?.State("checking");
+        }
+        try { observation = await target.Adapter.ObserveAsync(token); }
+        finally { checking?.State("waiting"); }
         token.ThrowIfCancellationRequested();
         var elements = Normalize(observation);
         var title = observation.Title == null ? null : Scrub(observation.Title, 200);
@@ -473,6 +481,7 @@ public sealed class ControlLease
                 action = new(approved.Scene.Revision, request.ElementId, request.Verb, request.Text);
                 presentation = epoch.SkyId.HasValue ? skyCursor : cursor;
                 overlay = epoch.SkyId.HasValue ? skyOverlay : desktopOverlay;
+                overlay?.State("working");
                 actionInProgress = true;
                 scene = null;
             }
@@ -487,7 +496,18 @@ public sealed class ControlLease
                 lock (sync) Verify(epoch);
                 return true;
             }
-            finally { lock (sync) actionInProgress = false; }
+            finally
+            {
+                lock (sync)
+                {
+                    actionInProgress = false;
+                    if (phase == ControlPhase.Active && version == epoch.Id)
+                    {
+                        if (!epoch.SkyId.HasValue) overlay?.State("waiting");
+                        else if (skyAttached && skyVersion == epoch.SkyId && !voiceAttached) overlay?.State("active");
+                    }
+                }
+            }
         }, token);
 
     public Task<ControlScreenshot> CaptureAsync(bool consent, CancellationToken token, bool sky = false,
@@ -563,7 +583,21 @@ public sealed class ControlLease
                 if (!AllowsActions || pending != null || actionInProgress)
                     throw new ControlUnavailableException("The session cannot accept a new action intent.");
             }
-            return await EvaluateAsync(resolve, answer => (answer.Answer,
+            return await EvaluateAsync(async (view, ct) =>
+            {
+                OverlayPresentation? planning;
+                lock (sync)
+                {
+                    planning = forSky ? voiceAttached ? null : skyOverlay : desktopOverlay;
+                    planning?.State(forSky ? "working" : "planning");
+                }
+                try { return await resolve(view, ct); }
+                finally
+                {
+                    lock (sync)
+                        if (phase == ControlPhase.Active) planning?.State(forSky ? "active" : "waiting");
+                }
+            }, answer => (answer.Answer,
                 answer.Command == null ? null : ProposeInner(answer.Command, forSky)),
                 static answer => answer.Command != null, forSky, token);
         }

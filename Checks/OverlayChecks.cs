@@ -97,6 +97,10 @@ internal static class OverlayChecks
         var roles = wire.Calls.Where(a => Equals(a[0], "open")).ToArray();
         check(roles.Count(a => Equals(a[3], "desktop")) == 2 && roles.Select(a => (string)a[2]).Distinct().Count() == roles.Length &&
             cli.CursorCommands.IsEmpty && other.CursorCommands.IsEmpty, "Two authorized desktop agents and Sky use distinct visual identities without a duplicate native overlay");
+        await second.PlanSurfaceAsync((_, _) => Task.FromResult<(bool, ControlRequest?)>((true, null)), default);
+        var states = second.Status.Overlay!.Events.Select(e => e.State).ToHashSet();
+        check(states.IsSupersetOf(["working", "checking", "waiting", "planning"]),
+            "Desktop reports actual planning, verification, approved work and waiting transitions");
         var earlierBinds = wire.Calls.Count(a => Equals(a[0], "bind"));
         other.VisualX = 56;
         await Click(second);

@@ -64,13 +64,19 @@ internal sealed class OverlayWire(OverlayRendererOptions options) : IOverlayWire
         await process.StandardInput.WriteLineAsync(line.AsMemory(), token);
         await process.StandardInput.FlushAsync(token);
         var bytes = new byte[1024];
-        int i = 0;
-        do
+        int used = 0;
+        while (true)
         {
-            if (i == bytes.Length || await process.StandardOutput.BaseStream.ReadAsync(bytes.AsMemory(i, 1), token) != 1)
-                throw new IOException("The local overlay connection ended.");
-        } while (bytes[i++] != (byte)'\n');
-        using var reply = JsonDocument.Parse(bytes.AsMemory(0, i), new() { MaxDepth = 3 });
+            if (used == bytes.Length) throw new InvalidDataException("Oversized local overlay reply.");
+            int read = await process.StandardOutput.BaseStream.ReadAsync(bytes.AsMemory(used), token);
+            if (read == 0) throw new IOException("The local overlay connection ended.");
+            int end = Array.IndexOf(bytes, (byte)'\n', used, read);
+            used += read;
+            if (end < 0) continue;
+            if (end != used - 1) throw new InvalidDataException("Unexpected data after local overlay reply.");
+            break;
+        }
+        using var reply = JsonDocument.Parse(bytes.AsMemory(0, used), new() { MaxDepth = 3 });
         if (reply.RootElement.ValueKind != JsonValueKind.Array || reply.RootElement.GetArrayLength() is < 1 or > 5)
             throw new IOException("Invalid local overlay reply.");
         return reply.RootElement.Clone();
