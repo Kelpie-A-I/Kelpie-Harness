@@ -17,6 +17,9 @@ internal static class ContextUsageChecks
         await PartialUsage(check);
         await InterruptedUsage(check);
         await InterruptedRetry(check);
+        await InterruptedBudget(check);
+        await BudgetStopsRetry(check);
+        await ExtremeCounters(check);
         await Auxiliary(check);
     }
 
@@ -158,7 +161,7 @@ internal static class ContextUsageChecks
 
     private static async Task InterruptedUsage(Action<bool, string> check)
     {
-        foreach (string ending in new[] { "length", "filter", "eof", "read", "json", "tool", "cancel" })
+        foreach (string ending in new[] { "length", "filter", "eof", "read", "json", "tool", "cancel", "error" })
         foreach (string shape in new[] { "full", "input", "output", "split", "none" })
         {
             using var cancel = new CancellationTokenSource();
@@ -182,7 +185,7 @@ internal static class ContextUsageChecks
             {
                 await conversation.RunAsync("Synthetic interrupted counter", new(CodeMode: CodeExposure.Off), cancel.Token);
             }
-            catch (ContextOverflowException) when (ending == "length") { failed = true; }
+            catch (ContextOverflowException) when (ending is "length" or "error") { failed = true; }
             catch (InvalidDataException) when (ending == "filter") { failed = true; }
             catch (EndOfStreamException) when (ending == "eof") { failed = true; }
             catch (IOException) when (ending == "read") { failed = true; }
@@ -259,7 +262,155 @@ internal static class ContextUsageChecks
             "Overflow without a delta retains its receipt, retries once and keeps only the latest primary context");
     }
 
-    private sealed class RetryWire : HttpMessageHandler
+    private static async Task InterruptedBudget(Action<bool, string> check)
+    {
+        var history = new Message[] { new User("x") };
+        long estimatedInput = Kelpie.Compaction.Estimate(history);
+        foreach (var (receipt, expected) in new (Usage Receipt, long Expected)[]
+        {
+            (new(500, 30), 530), (new(500, -1), 500), (new(-1, 500), estimatedInput + 500),
+            (new(long.MaxValue, 25), long.MaxValue)
+        })
+        {
+            var budget = new RunBudget(100);
+            var model = new BudgetFixture(receipt);
+            var tracked = budget.Track(model);
+            int count = 0;
+            bool original = false, denied = false;
+            try
+            {
+                await foreach (var item in tracked.StreamAsync(history, default))
+                    if (item is Usage) count++;
+            }
+            catch (EndOfStreamException error) when (error.Message == "fixture") { original = true; }
+            try { await tracked.StreamAsync(history, default).ToArrayAsync(); }
+            catch (InvalidOperationException error) when (error.Message == "Shared token budget exhausted.") { denied = true; }
+            check(original && denied && model.Calls == 1 && count == 1 && budget.Spent == expected,
+                "Interrupted shared budget reconciles measured and missing counters without masking the original exception or dispatching again");
+        }
+        foreach (var (receipt, estimate) in new (Usage? Receipt, long Estimate)[]
+        {
+            (new(0, 0), 0), (new(-1, -1), estimatedInput), (new(-1, 0), estimatedInput), (null, estimatedInput)
+        })
+        {
+            var budget = new RunBudget(100);
+            var model = new BudgetFixture(receipt);
+            var tracked = budget.Track(model);
+            int failures = 0;
+            for (int i = 0; i < 2; i++)
+            {
+                try { await tracked.StreamAsync(history, default).ToArrayAsync(); }
+                catch (EndOfStreamException error) when (error.Message == "fixture") { failures++; }
+            }
+            check(failures == 2 && model.Calls == 2 && budget.Spent == 2 * estimate,
+                "An explicit zero receipt refunds the reservation while missing counters retain estimates");
+        }
+        var normal = new RunBudget(100);
+        var normalProvider = new BudgetFixture(new(10, 20), false);
+        var normalModel = normal.Track(normalProvider);
+        var first = await normalModel.StreamAsync(history, default).ToArrayAsync();
+        var second = await normalModel.StreamAsync(history, default).ToArrayAsync();
+        check(normal.Spent == 60 && normalProvider.Calls == 2 &&
+            first is [Usage { InputTokens: 10, OutputTokens: 20 }] && second is [Usage { InputTokens: 10, OutputTokens: 20 }],
+            "Successful shared-budget requests still reconcile each receipt once and admit the next request");
+
+        var shared = new RunBudget(100);
+        var completed = new BudgetFixture(new(500, 30), false);
+        bool over = false;
+        try { await shared.Track(completed).StreamAsync(history, default).ToArrayAsync(); }
+        catch (InvalidOperationException error) when (error.Message == "Shared token budget exhausted.") { over = true; }
+        check(over && shared.Spent == 530 && completed.Calls == 1,
+            "A completed response exceeding the shared budget still fails closed");
+    }
+
+    private sealed class BudgetFixture(Usage? receipt, bool fail = true) : ILanguageModel
+    {
+        internal int Calls;
+        public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
+            [EnumeratorCancellation] CancellationToken token)
+        {
+            Calls++;
+            await Task.Yield();
+            if (receipt != null) yield return receipt;
+            if (fail) throw new EndOfStreamException("fixture");
+        }
+    }
+
+    private static async Task BudgetStopsRetry(Action<bool, string> check)
+    {
+        var wire = new RetryWire(true);
+        using var client = new HttpClient(wire);
+        var provider = new Chat(client, new Uri("https://fixture.invalid/chat"), "fixture");
+        int reads = 0;
+        var conversation = new Conversation("fixture", new("wire", new Dictionary<string, ModelProfile>
+        {
+            ["wire"] = new(provider, true)
+        }), new Dictionary<string, ReadGrant>
+        {
+            ["report"] = new(_ => { reads++; return Task.FromResult(new string('x', 5000)); }, false)
+        });
+        conversation.Agent.Restore(conversation.Agent.Capture() with { Messages =
+            [new User("keep this constraint"), new Assistant(new string('o', 7000), []),
+             new User("recent task"), new Assistant("recent evidence", [])] });
+        var registry = new Shared();
+        registry.Open(conversation);
+        bool denied = false;
+        try { await conversation.RunAsync("inspect report", new(CodeMode: CodeExposure.Off, SharedTokenBudget: 20000)); }
+        catch (InvalidOperationException error) when (error.Message == "Shared token budget exhausted.") { denied = true; }
+        var task = registry.ObserveSession("fixture", conversation.Id)!.Tasks.Single();
+        var timeline = registry.ObserveTask("fixture", conversation.Id, task.Id, 0, 256)!;
+        check(denied && task.Status == "failed" && wire.Calls == 2 && reads == 1 &&
+            conversation.Agent.TokensSpent == 100127 &&
+            conversation.Agent.LastContextUsage?.ReportedInputTokens == 100000 &&
+            conversation.ReportedUsage["wire"] is { InputTokens: 100100, OutputTokens: 27 } &&
+            timeline.Events.Any(e => e.Inference is { Status: "failed", InputTokens: 100000, OutputTokens: 25 }),
+            "A charged overflow exhausts the budget before compaction or retry reaches the provider");
+    }
+
+    private static async Task ExtremeCounters(Action<bool, string> check)
+    {
+        var wire = new ExtremeWire();
+        using var client = new HttpClient(wire);
+        var provider = new Chat(client, new Uri("https://fixture.invalid/chat"), "fixture");
+        var conversation = new Conversation("fixture", new("wire", new Dictionary<string, ModelProfile>
+        {
+            ["wire"] = new(provider, true)
+        }), new Dictionary<string, ReadGrant>());
+        var registry = new Shared();
+        registry.Open(conversation);
+        string text = await conversation.RunAsync("normal receipt", new(CodeMode: CodeExposure.Off));
+        bool original = false;
+        try { await conversation.RunAsync("oversized counter", new(CodeMode: CodeExposure.Off)); }
+        catch (EndOfStreamException) { original = true; }
+        var observation = registry.ObserveSession("fixture", conversation.Id)!;
+        var timeline = registry.ObserveTask("fixture", conversation.Id, observation.Tasks.First().Id, 0, 256)!;
+        check(text == "ok" && original && wire.Calls == 2 && timeline.Summary.Status == "failed" &&
+            timeline.Usage.Single() is { Requests: 1, InputTokens: long.MaxValue, OutputTokens: 1 } &&
+            observation.Usage.Single() is { Requests: 2, InputTokens: long.MaxValue, OutputTokens: 2 } &&
+            conversation.ReportedUsage["wire"] is { InputTokens: long.MaxValue, OutputTokens: 2 },
+            "Cumulative counters saturate consistently with task telemetry without masking an interrupted attempt");
+    }
+
+    private sealed class ExtremeWire : HttpMessageHandler
+    {
+        internal int Calls;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Calls++;
+            bool first = Calls == 1;
+            string data = JsonSerializer.Serialize(new
+            {
+                choices = new[] { new { delta = new { content = "ok" }, finish_reason = first ? "stop" : null } },
+                usage = new { prompt_tokens = first ? 1L : long.MaxValue, completion_tokens = 1 }
+            });
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("data: " + data + "\n" + (first ? "data: [DONE]\n" : ""))
+            });
+        }
+    }
+
+    private sealed class RetryWire(bool overBudget = false) : HttpMessageHandler
     {
         internal int Calls { get; private set; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
@@ -285,6 +436,7 @@ internal static class ContextUsageChecks
                     """,
                 _ => throw new InvalidDataException()
             };
+            if (overBudget && Calls == 2) data = data.Replace("\"prompt_tokens\":220", "\"prompt_tokens\":100000", StringComparison.Ordinal);
             return new(HttpStatusCode.OK) { Content = new StringContent(data, Encoding.UTF8, "text/event-stream") };
         }
     }
@@ -309,6 +461,12 @@ internal static class ContextUsageChecks
                     chunks.Add("{\"choices\":[],\"usage\":{\"prompt_tokens\":220}}");
                 if (shape is "output" or "split")
                     chunks.Add("{\"choices\":[],\"usage\":{\"completion_tokens\":25}}");
+            }
+            if (ending == "error")
+            {
+                const string error = "{\"error\":{\"code\":\"context_length_exceeded\"}";
+                if (shape == "none") chunks.Add(error + "}");
+                else chunks[^1] = error + "," + chunks[^1][1..];
             }
             if (ending is "length" or "filter" or "tool") chunks.Add("[DONE]");
             if (ending == "json") chunks.Add("{");

@@ -131,7 +131,6 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             }
 
             using var chunk = JsonDocument.Parse(data);
-            ContextErrors.Check(chunk.RootElement);
             if (chunk.RootElement.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
             {
                 long inputTokens = CacheUsage.ReadCount(usage, "prompt_tokens");
@@ -151,6 +150,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
                     reportUsage(reportedUsage);
                 }
             }
+            ContextErrors.Check(chunk.RootElement);
             if (!chunk.RootElement.TryGetProperty("choices", out var choices)) continue;
             if (choices.GetArrayLength() == 0) continue;
             var choice = choices[0];

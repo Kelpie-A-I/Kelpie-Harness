@@ -23,6 +23,8 @@ public sealed partial class Conversation
         get { lock (sync) return new(totals); }
     }
 
+    private static long AddCounter(long previous, long current) => current > long.MaxValue - previous ? long.MaxValue : previous + current;
+
     internal static void Accumulate(Dictionary<string, Usage> ledger, string model, Usage usage)
     {
         if (usage.InputCountIncomplete || usage.InputTokens < 0 || usage.OutputTokens < 0) return;
@@ -30,12 +32,12 @@ public sealed partial class Conversation
         long unknown = Math.Clamp(usage.UnreportedCacheInput, 0, usage.InputTokens);
         long hits = Math.Clamp(usage.CachedTokens, 0, usage.InputTokens - unknown);
         long writes = Math.Clamp(usage.CacheWriteTokens, 0, usage.InputTokens - unknown - hits);
-        ledger[model] = new(checked(old.InputTokens + usage.InputTokens),
-            checked(old.OutputTokens + usage.OutputTokens),
-            checked(old.CachedTokens + hits))
+        ledger[model] = new(AddCounter(old.InputTokens, usage.InputTokens),
+            AddCounter(old.OutputTokens, usage.OutputTokens),
+            AddCounter(old.CachedTokens, hits))
         {
-            CacheWriteTokens = checked(old.CacheWriteTokens + writes),
-            UnreportedCacheInput = checked(old.UnreportedCacheInput + unknown)
+            CacheWriteTokens = AddCounter(old.CacheWriteTokens, writes),
+            UnreportedCacheInput = AddCounter(old.UnreportedCacheInput, unknown)
         };
     }
 }
