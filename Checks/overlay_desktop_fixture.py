@@ -36,4 +36,3 @@ def agent(config):
         return 1
     print(json.dumps({"version": "2.7", "ok": True, "command": command, "data": data}))
     return 0
-

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from xml.sax.saxutils import escape
 
 from desktop_control_local import call, run_host
 
@@ -69,7 +70,11 @@ def main(dotnet, host, test_bus):
         config = {"HOME": str(root), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "DBUS_SESSION_BUS_ADDRESS": address,
                   "XDG_SESSION_TYPE": "wayland", "XDG_CURRENT_DESKTOP": "GNOME", "XDG_RUNTIME_DIR": str(root)}
         if test_bus:
-            daemon = launch(stack, ["/usr/bin/dbus-daemon", "--session", "--nofork", "--nopidfile", "--address=" + address], config)
+            bus_config = root / "bus.conf"
+            bus_config.write_text('<busconfig><type>session</type><listen>' + escape(address) + '</listen>' +
+                                  '<auth>EXTERNAL</auth><policy context="default"><allow own="*"/><allow send_destination="*"/>' +
+                                  '<allow receive_sender="*"/></policy></busconfig>')
+            daemon = launch(stack, ["/usr/bin/dbus-daemon", "--config-file=" + str(bus_config), "--nofork", "--nopidfile"], config)
             until(lambda: (root / "private-bus").is_socket() and daemon.poll() is None, "disposable bus")
             fixture = launch(stack, ["/usr/bin/python3", "-I", "-B", str(here / "overlay_bus_fixture.py"), root], config)
             until(lambda: (root / "service").exists() and fixture.poll() is None, "local renderer fixture")
