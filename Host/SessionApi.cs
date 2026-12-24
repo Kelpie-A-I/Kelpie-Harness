@@ -15,6 +15,13 @@ internal static class SessionApi
     public sealed record BranchReturn(string Model, string? Focus = null);
     public sealed record Command(string Kind, string Text = "", Guid? Interaction = null, TurnOptions? Options = null);
 
+    private static IResult ReviewRequired() => Results.Conflict(new
+    {
+        code = "recovery_review_required",
+        message = "Inspect the recovered session and verify possible external effects before acknowledging recovery.",
+        nextCommand = "acknowledge_recovery"
+    });
+
     public static void MapSessions(this WebApplication app)
     {
         var secret = Environment.GetEnvironmentVariable("KELPIE_SESSION_TOKEN");
@@ -39,6 +46,13 @@ internal static class SessionApi
         }));
 
         api.MapTaskObservability();
+        api.MapGet("/{id:guid}/context-usage", (Guid id, string project, Shared state, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            if (string.IsNullOrWhiteSpace(project)) return Results.BadRequest();
+            if (!state.TryGet(id, out var session) || session.Project != project) return Results.NotFound();
+            return Results.Ok(new { snapshot = session.Agent.LastContextUsage });
+        });
 
         var prices = app.Services.GetRequiredService<Configuration>().Prices;
         foreach (var price in prices.Values) price.Estimate(new Usage(0, 0));
@@ -155,7 +169,7 @@ internal static class SessionApi
                     "\nReview prior session results and verify current state before acting. Do not repeat completed work." };
             }
 
-            if (worker.ReviewRequired) return Results.Conflict("Inspect the recovered session before continuing.");
+            if (worker.ReviewRequired) return ReviewRequired();
             // Evidence comes from independent read-only probes, never from assistant text.
             var criteria = goal.Checks.Select(check => new Criterion(check.Requirement, async token =>
             {
@@ -259,6 +273,7 @@ internal static class SessionApi
                 session.Save();
                 return Results.NoContent();
             }
+            catch (RecoveryReviewRequiredException) { return ReviewRequired(); }
             catch (InvalidOperationException) { return Results.Conflict(); }
             catch (Kelpie.Runtime.Credentials.CredentialAccessDeniedException) { return Results.StatusCode(403); }
             catch (ProtectedOutputException) { return Results.StatusCode(502); }

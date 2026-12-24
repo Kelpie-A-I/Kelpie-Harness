@@ -71,13 +71,14 @@ public sealed class Ollama(HttpClient client, string model, Uri? endpoint = null
                     if (batch.Count == 0) throw new ContextOverflowException("Generation reached its limit.");
                     throw new InvalidDataException("Truncated response.");
                 }
-                if (root.TryGetProperty("prompt_eval_count", out var input) &&
-                    root.TryGetProperty("eval_count", out var output))
+                long input = CacheUsage.ReadCount(root, "prompt_eval_count");
+                long output = CacheUsage.ReadCount(root, "eval_count");
+                if (input >= 0 || output >= 0)
                 {
                     long? generation = root.TryGetProperty("eval_duration", out var duration) &&
                         duration.ValueKind == JsonValueKind.Number && duration.TryGetInt64(out var ns) && ns > 0 ? ns : null;
-                    yield return new Usage(input.GetInt64(), output.GetInt64())
-                        { UnreportedCacheInput = input.GetInt64(), GenerationNanoseconds = generation };
+                    yield return new Usage(input, output)
+                        { UnreportedCacheInput = Math.Max(0, input), GenerationNanoseconds = generation };
                 }
                 foreach (var call in batch) yield return new Request(call);
                 yield break;

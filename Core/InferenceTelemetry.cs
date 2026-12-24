@@ -93,7 +93,7 @@ public static class InferenceTelemetry
             }
             finally
             {
-                long? input = Count(last?.InputTokens), output = Count(last?.OutputTokens);
+                long? input = last?.InputCountIncomplete == true ? null : Count(last?.InputTokens), output = Count(last?.OutputTokens);
                 long? unreported = last == null || input == null ? null : Math.Clamp(last.UnreportedCacheInput, 0, input.Value);
                 long? read = unreported == null || unreported == input && input > 0 ? null :
                     Math.Clamp(last!.CachedTokens, 0, input!.Value - unreported.Value);

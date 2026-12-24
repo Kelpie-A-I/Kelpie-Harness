@@ -9,6 +9,8 @@ map, and streams a spoken reply. It does not capture audio devices itself,
 provision a VM, expose a public audio socket, or send continuous images/video.
 Use an already authorized connection to a VM's Host.
 
+On an opted-in [overlay seat](desktop-overlays.md), opening Sky displays an active badge before the first utterance. Microphone admission, processing and synthesis streaming drive the listening, working and speaking indicators; they are not hardware capture or physical playback acknowledgements.
+
 ## Opt in
 
 1. Set `allowVoice: true` on the trusted PersonalDesktop or DedicatedVm target.

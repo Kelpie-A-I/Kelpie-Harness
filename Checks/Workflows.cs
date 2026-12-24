@@ -100,7 +100,7 @@ internal static class Workflows
                 await repaired.RunAsync("should block", new());
                 check(false, "Unreviewed recovery executed");
             }
-            catch (InvalidOperationException) { check(true, "Unreviewed recovery blocks new inference"); }
+            catch (RecoveryReviewRequiredException) { check(true, "Unreviewed recovery blocks new inference with an explicit review reason"); }
             repaired.AcknowledgeRecovery();
             check(!new Shared(new CheckpointStore(path, key: key)).Recover(repaired.Id, Fresh("confidential-project")).ReviewRequired,
                 "Explicit review persists after another restart");

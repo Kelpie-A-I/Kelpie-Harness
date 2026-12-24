@@ -50,7 +50,7 @@ internal static class SkyVoiceApi
                     advisor = choice.Create(price?.Input, price?.Output) as IBatchDecisionModel;
                 }
                 var conversation = new SkyVoiceConnection(socket, lease, voice.Provider, profile.Provider,
-                    advisor, config.ConfiguredDecisionPolicy, session);
+                    advisor, config.ConfiguredDecisionPolicy, session, attachment);
                 await conversation.RunAsync();
             }
             catch (Exception e) when (e is IOException or InvalidDataException or OperationCanceledException or

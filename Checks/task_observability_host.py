@@ -90,7 +90,9 @@ class Inference(BaseHTTPRequestHandler):
                 {"function": {"name": "read", "arguments": {"resource": "note"}}}
             ]}
         body = {"message": message, "done": True}
-        if not text.startswith("No usage"):
+        if text.startswith("Input only"):
+            body.update(prompt_eval_count=13)
+        elif not text.startswith("No usage"):
             body.update(prompt_eval_count=13, eval_count=5)
         self.reply(body, stream=True)
 
@@ -152,6 +154,10 @@ class Observability(Smoke):
         try:
             session_id = self.call("POST", "/sessions/", 200, {"project": "review", "decisionModel": "advisor"})["id"]
             session = "/sessions/" + session_id
+            context_usage = session + "/context-usage?project=review"
+            self.call("GET", context_usage, 401, authorized=False)
+            self.call("GET", session + "/context-usage?project=other", 404)
+            assert self.call("GET", context_usage, 200) == {"snapshot": None}
             tasks = session + "/tasks?project=review"
             self.call("GET", tasks, 401, authorized=False)
             quota = "/sessions/subscription-quotas"
@@ -180,6 +186,12 @@ class Observability(Smoke):
                 assert SECRET not in json.dumps(approval)
                 assert any(e["kind"] == "tool_result" and e["status"] == "completed" for e in approval["events"])
                 assert next(row for row in approval["usage"] if row["kind"] == "llm")["inputTokens"] == 26
+                window = self.call("GET", context_usage, 200)["snapshot"]
+                assert window["requestNumber"] == 2 and window["reportedInputTokens"] == 13
+                assert window["categories"]["toolResults"]["tokens"] > 0 and SECRET not in json.dumps(window)
+                assert self.call("GET", timeline, 200) == approval
+                estimated = self.call("GET", other + "/context-usage?project=other", 200)["snapshot"]
+                assert estimated["occupied"]["source"] == "estimated" and estimated["capacityTokens"] is None
                 no_usage = self.call("GET", other + "/tasks?project=other", 200)["usage"][0]
                 assert no_usage["inputTokens"] is None and no_usage["unknownInputRequests"] == 1
                 assert no_usage["rateLimits"] is None
@@ -204,6 +216,10 @@ class Observability(Smoke):
             connector = "/sessions/" + self.call("POST", "/sessions/", 200,
                                                  {"project": "connector", "approval": "FullAccess"})["id"]
             self.send(connector, "Use trace connector", skills=["trace-audit"])
+            connector_context = self.call("GET", connector + "/context-usage?project=connector", 200)["snapshot"]
+            assert all(connector_context["categories"][key]["tokens"] > 0
+                       for key in ("skills", "toolDefinitions", "toolResults"))
+            assert SECRET not in json.dumps(connector_context)
             connector_id = self.call("GET", connector + "/tasks?project=connector", 200)["tasks"][0]["id"]
             trace = self.call("GET", f"{connector}/tasks/{connector_id}?project=connector", 200)
             assert trace["summary"]["traceCounts"]["toolCalls"] == 1
@@ -214,6 +230,17 @@ class Observability(Smoke):
             assert mcp["parentId"] == tool["id"] and mcp["status"] == "completed"
             assert skill["name"] == "trace-audit" and skill["source"] == "explicit" and skill["status"] == "completed"
             assert SECRET not in json.dumps(trace)
+
+            partial = "/sessions/" + self.call("POST", "/sessions/", 200, {"project": "partial"})["id"]
+            self.send(partial, "Input only")
+            window = self.call("GET", partial + "/context-usage?project=partial", 200)["snapshot"]
+            assert window["reportedInputTokens"] == 13 and window["occupied"]["source"] == "reported"
+            assert window["categoryAllocationStatus"] == "exceedsReportedInput" and window["differenceFromEstimate"] < 0
+            assert all(row["percentOfWindow"] is None for row in window["categories"].values())
+            partial_usage = self.call("GET", partial + "/tasks?project=partial", 200)["usage"][0]
+            assert partial_usage["inputTokens"] == 13 and partial_usage["outputTokens"] is None
+            assert partial_usage["unknownInputRequests"] == 0 and partial_usage["unknownOutputRequests"] == 1
+            assert partial_usage["responseTiming"]["providerGeneration"] is None
 
             timed = "/sessions/" + self.call("POST", "/sessions/", 200, {"project": "timing"})["id"]
             timed_tasks = timed + "/tasks?project=timing"

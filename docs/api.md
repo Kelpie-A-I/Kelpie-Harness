@@ -182,8 +182,19 @@ actual window. An optional `contextTurns` value requests an earlier semantic
 checkpoint and `keepRecentTokens` tunes what remains recent; neither permits a
 local-only truncation. `summarizeOverflow` remains accepted for compatibility.
 Summary requests have bounded tokens and time, and count against the active
-model's usage and shared token budget. Reset, restore and model changes
-invalidate the rolling checkpoint. An empty, oversized, nonshrinking,
+model's usage and shared token budget. Ordinary state copies, forks, reset and
+model changes invalidate the rolling checkpoint. A protected Host restart
+may resume a bounded, model-authored handoff for the same named profile,
+provider and model. This reuses no live approvals or grants. The canonical
+history remains intact; the original user constraint and recent complete
+tool groups remain available. Old or plaintext snapshots, unknown identities,
+invalid turn boundaries and policies that disable generative compaction do
+not permit handoff reuse. A temporary per-turn veto does not discard an
+authenticated handoff if the attempt leaves the canonical history and model
+binding unchanged. A compatible retry, including after another restart, can
+reuse it. Committing new history while the handoff is suspended or revoking
+generative compaction at session or operator level invalidates it.
+An empty, oversized, nonshrinking,
 tool-emitting, or failed summary does not replace history. If a provider
 rejects a request before output, one smaller semantic retry is allowed; if it
 still cannot safely fit, shorten the pending input or start a fresh session.
@@ -449,6 +460,10 @@ and on exit from a run. Before a tool batch it records a pending marker. If the 
 before results are committed or a damaged snapshot requires replica recovery,
 `reviewRequired` blocks further inference. Inspect external effects before
 sending `{"kind":"acknowledge_recovery"}` to the session command route.
+While review is required, a new inference returns HTTP 409 with the code
+`recovery_review_required`, a fixed explanation and `nextCommand`.
+Do not send that command automatically: verify any ambiguous external effect
+first. A request rejected because another turn is busy does not carry that code.
 This does not undo external changes or guarantee exactly-once remote writes.
 
 After a restart, use

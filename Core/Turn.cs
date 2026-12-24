@@ -68,7 +68,14 @@ internal static class Turn
         if (parallel) await Task.WhenAll(new[] { routing, skillTask, effortTask }.OfType<Task<string?>>());
         var first = await routing;
         catalog = catalog.OrderBy(x => x.Key, StringComparer.Ordinal).ToDictionary();
-        string text = "Allowed resource keys: " + JsonSerializer.Serialize(tools);
+        string text = string.IsNullOrWhiteSpace(options.SystemPrompt) ? "" : options.SystemPrompt + "\n";
+        List<PromptSection> sections = [];
+        void AppendSection(string category, string content)
+        {
+            sections.Add(new(text.Length, content, category));
+            text += content;
+        }
+        AppendSection(ContextAccounting.Tools, "Allowed resource keys: " + JsonSerializer.Serialize(tools));
         text += options.CodeMode == CodeExposure.Only
             ? "\nRead requested resources via Tools.Read with exact keys in codemode. Respect read counts across scripts. " +
               "For local classification, match likely synonyms and examples of each category, not just category names. " +
@@ -77,7 +84,7 @@ internal static class Turn
         if (options.CodeMode == CodeExposure.On)
         {
             text += "\nUse native tools for simple or few-item reads; use codemode for bulk processing or local transformations.";
-            if (!string.IsNullOrEmpty(mcpSummary)) text += "\n" + mcpSummary;
+            if (!string.IsNullOrEmpty(mcpSummary)) AppendSection(ContextAccounting.Tools, "\n" + mcpSummary);
         }
         text += options.Mode switch
         {
@@ -86,7 +93,6 @@ internal static class Turn
             ActionMode.Goal => "\nWork toward the objective. Track tasks and verify each criterion with evidence.",
             _ => ""
         };
-        if (!string.IsNullOrWhiteSpace(options.SystemPrompt)) text = options.SystemPrompt + "\n" + text;
         if (options.MaxSubagents > 0)
         {
             text += $"\nDelegate independent tasks using subagent. Limit {options.MaxSubagents} per run. " +
@@ -100,8 +106,8 @@ internal static class Turn
         }
         if (options.CodeMode == CodeExposure.Only)
         {
-            text += "\nUse tools inside codemode only. Available tools:\n" + CatalogFormatter.FormatBoundedTools(catalog);
-            if (!string.IsNullOrEmpty(mcpSummary)) text += "\n" + mcpSummary;
+            AppendSection(ContextAccounting.Tools, "\nUse tools inside codemode only. Available tools:\n" + CatalogFormatter.FormatBoundedTools(catalog));
+            if (!string.IsNullOrEmpty(mcpSummary)) AppendSection(ContextAccounting.Tools, "\n" + mcpSummary);
             catalog.Clear();
         }
         if (options.CodeMode != CodeExposure.Off)
@@ -121,8 +127,8 @@ internal static class Turn
         {
             if (name == null || !skills.TryGetValue(name, out var skill))
                 throw new ArgumentException("Unknown or disabled skill.");
-            text += "\n" + await ExecutionTrace.LoadSkillAsync(name, skill, options.Skills == null ? "decision" : "explicit",
-                report ?? (_ => Task.CompletedTask), token);
+            AppendSection(ContextAccounting.Skills, "\n" + await ExecutionTrace.LoadSkillAsync(name, skill, options.Skills == null ? "decision" : "explicit",
+                report ?? (_ => Task.CompletedTask), token));
         }
 
         string? effort = null;
@@ -136,6 +142,6 @@ internal static class Turn
             if (tokens < 0) throw new ArgumentException("Negative thinking budget.");
             budget = tokens;
         }
-        return new(text, effort, catalog, budget) { SuggestedRoute = first };
+        return new(text, effort, catalog, budget) { SuggestedRoute = first, Sections = sections.AsReadOnly() };
     }
 }

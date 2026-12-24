@@ -5,7 +5,7 @@ namespace Kelpie;
 internal sealed class Compaction(ToolArchive? archive)
 {
     internal const int QuestionsPerOperation = 2;
-    private readonly RollingSummary rolling = new();
+    internal RollingSummary Rolling { get; } = new();
     public Guid Id { get; private init; } = Guid.NewGuid();
     private readonly Dictionary<int, Retention?> cache = [];
     private readonly Dictionary<int, OutputDigest> digests = [];
@@ -38,7 +38,7 @@ internal sealed class Compaction(ToolArchive? archive)
         IContextSelector? selector, ILanguageModel model, Func<Usage, Task> usage, CancellationToken token)
     {
         bool allowSummary = options.DecisionPolicy?.Context?.AllowGenerativeSummary != false;
-        var current = allowSummary ? rolling.Current(history, model, options.ContextTokenBudget) : history;
+        var current = allowSummary ? Rolling.Current(history, model, options.ContextTokenBudget) : history;
         long size = Estimate(current);
         if (size <= options.ContextTokenBudget && options.ContextTurns == null) return current;
         var boundaries = ContextWindow.Boundaries(history);
@@ -63,7 +63,7 @@ internal sealed class Compaction(ToolArchive? archive)
                 return retained;
         }
         if (!allowSummary) return current;
-        return await rolling.ProjectAsync(history, objective,
+        return await Rolling.ProjectAsync(history, objective,
             options with { CompactOlderTurns = size <= options.ContextTokenBudget }, model, boundaries, cut, current, usage, token);
     }
 
@@ -171,7 +171,7 @@ internal sealed class Compaction(ToolArchive? archive)
             if (pick.KeepCall)
             {
                 string reference = artifact == null ? "" : $"[Full Code Mode output: {artifact}]\n";
-                projected[index] = result with { Text = $"[Partial output. Recall {index} for full data.]\n" + reference + digest.Text };
+                projected[index] = result with { Text = $"[Partial output. Recall {index} for full data.]\n" + reference + digest.Text, Compacted = true };
                 continue;
             }
             removed.Add(index);
@@ -183,7 +183,7 @@ internal sealed class Compaction(ToolArchive? archive)
         if (removed.Count == 0 && projected.SequenceEqual(history)) return history;
         var view = projected.Where((_, i) => !removed.Contains(i)).ToArray();
         if (archived.Count > 0)
-            view = [new Instructions("Archived tool result indices for recall: " + string.Join(", ", archived)), .. view];
+            view = [new Instructions("Archived tool result indices for recall: " + string.Join(", ", archived)) { Compacted = true }, .. view];
         return view;
 
     }

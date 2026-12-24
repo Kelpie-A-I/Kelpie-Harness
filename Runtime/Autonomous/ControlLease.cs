@@ -5,7 +5,7 @@ namespace Kelpie.Runtime.Autonomous;
 public sealed class ControlLease
 {
     private sealed record Scene(string Revision, string? Context, ControlView View);
-    private sealed record Epoch(long Id, CancellationToken Token, long? SkyId = null, CancellationToken SkyToken = default);
+    private sealed record Epoch(long Id, CancellationToken Token, long? SkyId = null, CancellationToken SkyToken = default, Guid? Actor = null);
     private sealed class SurfaceOperation(bool forSky, CancellationToken caller)
     {
         private readonly CancellationTokenSource cancellation = CancellationTokenSource.CreateLinkedTokenSource(caller);
@@ -32,6 +32,12 @@ public sealed class ControlLease
     private readonly CdpBrowserAdapter? browser;
     private readonly BrowserCursorPresentation? browserCursor;
     private DesktopCursorSession? cursor, skyCursor;
+    private readonly DesktopAdapter? overlayDesktop;
+    private readonly OverlayJournal? overlayJournal;
+    private OverlayPresentation? desktopOverlay, skyOverlay;
+    private readonly Dictionary<Guid, OverlayPresentation> actorOverlays = [];
+    private int nextActor;
+    private Task retiredVisuals = Task.CompletedTask;
     private CancellationTokenSource current = new();
     private CancellationTokenSource sky = new();
     private ControlPhase phase = ControlPhase.Active;
@@ -46,6 +52,7 @@ public sealed class ControlLease
     private int observingSky;
     private int interpreting;
     private bool voiceAttached;
+    private long voiceIdentity;
 
     internal ControlLease(ControlTarget target, ControlTargetInfo info, SemaphoreSlim surface, ControlOpen options,
         TimeProvider clock)
@@ -61,11 +68,54 @@ public sealed class ControlLease
         browserCursor = browser == null ? null : new(info.Owner, info.Kind == ControlTargetKind.KelpieAgentBrowser ? "#0EA5E9" : "#2563EB");
         cursor = desktop?.CreateCursor(info.Owner);
         skyAttached = options.Sky;
+        overlayDesktop = options.ShowCursor && target.Adapter is DesktopAdapter { Overlay: not null } candidate ? candidate : null;
+        if (overlayDesktop != null)
+        {
+            overlayJournal = new(overlayDesktop.OverlayBackend!, clock);
+            if (AllowsActions) desktopOverlay = NewOverlay(false);
+            if (skyAttached) skyOverlay = NewOverlay(true);
+        }
         if (skyAttached) skyCursor = desktop?.CreateCursor(info.Owner, forSky: true);
         var lifetime = TimeSpan.FromMinutes(options.Minutes);
         ExpiresAt = clock.GetUtcNow() + lifetime;
         expiryTimer = clock.CreateTimer(_ => Signal(ControlSignal.Stop), null, lifetime, Timeout.InfiniteTimeSpan);
     }
+
+    private OverlayPresentation? NewOverlay(bool sky) => overlayDesktop == null ? null :
+        new(overlayDesktop.Overlay!, Id, sky, overlayJournal!, clock, sky ? 0 : ++nextActor);
+
+    private OverlayPresentation? ForActor(Guid? actor, bool create = false)
+    {
+        if (!actor.HasValue) return desktopOverlay;
+        if (actorOverlays.TryGetValue(actor.Value, out var existing)) return existing;
+        if (!create || overlayDesktop == null || actorOverlays.Count >= 6) return null;
+        var added = NewOverlay(false)!;
+        actorOverlays.Add(actor.Value, added);
+        return added;
+    }
+
+    private void RetireActors()
+    {
+        foreach (var entry in actorOverlays.Values)
+        {
+            OverlayPresentation? actor = entry;
+            Retire(ref actor);
+        }
+        actorOverlays.Clear();
+    }
+
+    private void Retire(ref OverlayPresentation? overlay)
+    {
+        if (overlay == null) return;
+        var closing = overlay.RetireAsync();
+        retiredVisuals = retiredVisuals.IsCompleted ? closing : Task.WhenAll(retiredVisuals, closing);
+        overlay = null;
+    }
+
+    internal Task DrainVisualsAsync() { lock (sync) return retiredVisuals; }
+
+    private ControlStatus Snapshot() => new(Id, ControlRegistry.Copy(info), phase, skyAttached, AllowsActions, AllowsScreenshot, ExpiresAt)
+        { Overlay = overlayJournal?.Read() };
 
     public Guid Id { get; } = Guid.NewGuid();
     public string Owner => info.Owner;
@@ -83,7 +133,7 @@ public sealed class ControlLease
         {
             CheckExpiry();
             lock (sync)
-                return new(Id, ControlRegistry.Copy(info), phase, skyAttached, AllowsActions, AllowsScreenshot, ExpiresAt);
+                return Snapshot();
         }
     }
 
@@ -122,6 +172,15 @@ public sealed class ControlLease
                     }
                     previous = BeginEpoch();
                     activeSurface?.Cancel();
+                    Retire(ref desktopOverlay);
+                    RetireActors();
+                    if (phase == ControlPhase.Active && AllowsActions) desktopOverlay = NewOverlay(false);
+                    if (skyAttached && phase is ControlPhase.Paused or ControlPhase.Active)
+                    {
+                        skyOverlay ??= NewOverlay(true);
+                        skyOverlay?.State(phase == ControlPhase.Paused ? "paused" : "active");
+                    }
+                    else Retire(ref skyOverlay);
                     retired = cursor;
                     retiredSky = skyCursor;
                     retired?.Retire();
@@ -131,7 +190,7 @@ public sealed class ControlLease
                         ? desktop?.CreateCursor(info.Owner, forSky: true) : null;
                 }
             }
-            status = new(Id, ControlRegistry.Copy(info), phase, skyAttached, AllowsActions, AllowsScreenshot, ExpiresAt);
+            status = Snapshot();
         }
         if (previous != null) Cancel(previous);
         if (previousSky != null) Cancel(previousSky);
@@ -159,6 +218,12 @@ public sealed class ControlLease
                 skyVersion++;
                 if (pendingSky) pending = null;
                 if (activeSurface is { ForSky: true }) activeSurface.Cancel();
+                Retire(ref skyOverlay);
+                if (attached && phase is ControlPhase.Active or ControlPhase.Paused)
+                {
+                    skyOverlay = NewOverlay(true);
+                    if (phase == ControlPhase.Paused) skyOverlay?.State("paused");
+                }
                 retired = skyCursor;
                 retired?.Retire();
                 skyCursor = attached && phase == ControlPhase.Active
@@ -179,9 +244,18 @@ public sealed class ControlLease
             if (!info.CanUseVoice || !AllowsActions || voiceAttached)
                 throw new ControlUnavailableException("Voice needs an authorized active Sky session and a free audio channel.");
             voiceAttached = true;
-            return new SkyVoiceAttachment(sky.Token, () =>
+            var identity = ++voiceIdentity;
+            return new SkyVoiceAttachment(sky.Token, state =>
             {
-                lock (sync) voiceAttached = false;
+                lock (sync) if (voiceAttached && voiceIdentity == identity && skyAttached && phase == ControlPhase.Active) skyOverlay?.State(state);
+            }, () =>
+            {
+                lock (sync)
+                {
+                    if (voiceIdentity != identity) return;
+                    voiceAttached = false;
+                    if (voiceIdentity == identity && skyAttached && phase == ControlPhase.Active) skyOverlay?.State("active");
+                }
             });
         }
     }
@@ -220,13 +294,13 @@ public sealed class ControlLease
         catch (AggregateException) { }
     }
 
-    private Epoch Enter(bool sky = false)
+    private Epoch Enter(bool sky = false, Guid? actor = null)
     {
         CheckExpiry();
         lock (sync)
         {
             Active(sky);
-            return Current(sky);
+            return Current(sky) with { Actor = actor };
         }
     }
 
@@ -275,6 +349,9 @@ public sealed class ControlLease
     public Task<ControlView> ObserveAsync(CancellationToken token, bool sky = false) =>
         ObserveAsync(Enter(sky), token);
 
+    internal Task<ControlView> ObserveForGrantAsync(Guid actor, CancellationToken token) =>
+        ObserveAsync(Enter(actor: actor), token);
+
     private Task<ControlView> ObserveAsync(Epoch epoch, CancellationToken token) =>
         SurfaceCall(epoch, ct => ObserveCoreAsync(epoch, ct), token);
 
@@ -289,7 +366,15 @@ public sealed class ControlLease
                 return Copy(scene.View);
             }
         }
-        var observation = await target.Adapter.ObserveAsync(token);
+        SurfaceObservation observation;
+        OverlayPresentation? checking;
+        lock (sync)
+        {
+            checking = epoch.SkyId == null ? ForActor(epoch.Actor) : null;
+            checking?.State("checking");
+        }
+        try { observation = await target.Adapter.ObserveAsync(token); }
+        finally { checking?.State("waiting"); }
         token.ThrowIfCancellationRequested();
         var elements = Normalize(observation);
         var title = observation.Title == null ? null : Scrub(observation.Title, 200);
@@ -404,14 +489,15 @@ public sealed class ControlLease
         return true;
     }
 
-    internal Task ActFromApprovedToolAsync(ControlRequest request, CancellationToken token) =>
-        ActAsync(Enter(), request, token);
+    internal Task ActFromApprovedToolAsync(ControlRequest request, CancellationToken token, Guid? actor = null) =>
+        ActAsync(Enter(actor: actor), request, token);
 
     private Task<bool> ActAsync(Epoch epoch, ControlRequest request, CancellationToken token) =>
         SurfaceCall(epoch, async ct =>
         {
             SurfaceAction action;
             DesktopCursorSession? presentation;
+            OverlayPresentation? overlay;
             lock (sync)
             {
                 ct.ThrowIfCancellationRequested();
@@ -420,20 +506,39 @@ public sealed class ControlLease
                 var approved = Validate(request);
                 action = new(approved.Scene.Revision, request.ElementId, request.Verb, request.Text);
                 presentation = epoch.SkyId.HasValue ? skyCursor : cursor;
+                overlay = epoch.SkyId.HasValue ? skyOverlay : ForActor(epoch.Actor, create: true);
+                overlay?.State("working");
                 actionInProgress = true;
                 scene = null;
             }
             try
             {
                 ct.ThrowIfCancellationRequested();
-                if (presentation != null) await desktop!.ActAsync(action, presentation, ct);
+                if (overlay != null) await overlayDesktop!.ActAsync(action, null, overlay, ct);
+                else if (presentation != null) await desktop!.ActAsync(action, presentation, ct);
                 else if (browserCursor != null) await browser!.ActAsync(action, browserCursor, ct);
-                else await target.Adapter.ActAsync(action, ct);
+                else
+                {
+                    if (overlayDesktop != null && epoch.Actor.HasValue)
+                        await Kelpie.ExecutionTrace.ReportOverlayAsync("unavailable", System.Diagnostics.Stopwatch.GetTimestamp());
+                    await target.Adapter.ActAsync(action, ct);
+                }
                 ct.ThrowIfCancellationRequested();
                 lock (sync) Verify(epoch);
                 return true;
             }
-            finally { lock (sync) actionInProgress = false; }
+            finally
+            {
+                lock (sync)
+                {
+                    actionInProgress = false;
+                    if (phase == ControlPhase.Active && version == epoch.Id)
+                    {
+                        if (!epoch.SkyId.HasValue) overlay?.State("waiting");
+                        else if (skyAttached && skyVersion == epoch.SkyId && !voiceAttached) overlay?.State("active");
+                    }
+                }
+            }
         }, token);
 
     public Task<ControlScreenshot> CaptureAsync(bool consent, CancellationToken token, bool sky = false,
@@ -509,7 +614,21 @@ public sealed class ControlLease
                 if (!AllowsActions || pending != null || actionInProgress)
                     throw new ControlUnavailableException("The session cannot accept a new action intent.");
             }
-            return await EvaluateAsync(resolve, answer => (answer.Answer,
+            return await EvaluateAsync(async (view, ct) =>
+            {
+                OverlayPresentation? planning;
+                lock (sync)
+                {
+                    planning = forSky ? voiceAttached ? null : skyOverlay : desktopOverlay;
+                    planning?.State(forSky ? "working" : "planning");
+                }
+                try { return await resolve(view, ct); }
+                finally
+                {
+                    lock (sync)
+                        if (phase == ControlPhase.Active) planning?.State(forSky ? "active" : "waiting");
+                }
+            }, answer => (answer.Answer,
                 answer.Command == null ? null : ProposeInner(answer.Command, forSky)),
                 static answer => answer.Command != null, forSky, token);
         }
@@ -541,9 +660,16 @@ public sealed class ControlLease
 public sealed class SkyVoiceAttachment : IDisposable
 {
     private Action? detach;
+    private readonly Action<string> present;
     public CancellationToken Ended { get; }
 
-    internal SkyVoiceAttachment(CancellationToken ended, Action close) => (Ended, detach) = (ended, close);
+    internal SkyVoiceAttachment(CancellationToken ended, Action<string> present, Action close) =>
+        (Ended, this.present, detach) = (ended, present, close);
+
+    public void Present(string state)
+    {
+        if (Volatile.Read(ref detach) != null && state is "active" or "listening" or "working" or "speaking") present(state);
+    }
 
     public void Dispose() => Interlocked.Exchange(ref detach, null)?.Invoke();
 }

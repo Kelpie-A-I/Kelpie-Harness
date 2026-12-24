@@ -89,3 +89,5 @@ Live voice still requires a native microphone/playback client implementing the
 profile, and the user's consent. The test runner does not validate live audio.
 Agent Browser also needs the actual visible page's CDP endpoint from an authorized
 embedder. No fallback browser or remote VM is created by these checks.
+
+For the dedicated Sky badge, animated cursor and concurrent Desktop cursors, use the [local overlay acceptance guide](desktop-overlays.md#local-acceptance).

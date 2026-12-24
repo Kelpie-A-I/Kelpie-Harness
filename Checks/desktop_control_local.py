@@ -120,7 +120,14 @@ def run_host(dotnet, assembly, directory, targets, config):
                     host.wait(2)
 
 
-def run_lease(token, sky, visible_cursor):
+def require_cursor(status, role, watermark):
+    events = (status.get("overlay") or {}).get("events", [])
+    if not any(event.get("role") == role and event.get("sequence", 0) > watermark and event.get("result") == "cursor"
+               and event.get("state") == "working" for event in events):
+        raise RuntimeError("No verified cursor for this approved action; an absent, stale or indicator-only overlay is not a pass.")
+
+
+def run_lease(token, sky, visible_cursor, expect_cursor=False):
     lease = call(token, "POST", ROOT, {"target": "local-window", "owner": OWNER, "consent": True,
                  "allowActions": True, "sky": sky, "showCursor": visible_cursor, "minutes": 5}, 201)
     path = ROOT + "/" + lease["id"]
@@ -166,6 +173,8 @@ def run_lease(token, sky, visible_cursor):
         pending = review(current, candidates[0])
         print(f"One native action awaits your approval: Activate {pending['elementName']!r}.")
         approved = input("Type approve to send once (Enter to decline): ").strip() == "approve"
+        before = call(token, "GET", path) if expect_cursor else {}
+        watermark = max((event["sequence"] for event in (before.get("overlay") or {}).get("events", [])), default=0)
         result = call(token, "POST", path + "/confirm", {"id": pending["id"], "approved": approved})
         if result.get("executed") is not approved:
             raise RuntimeError("Unexpected approval response.")
@@ -173,7 +182,16 @@ def run_lease(token, sky, visible_cursor):
         print("PASS: " + ("one action delivered; verify the visible result yourself." if approved else "the action was declined."))
         print("PASS: the review cannot be replayed.")
         if approved:
+            status = call(token, "GET", path)
+            if expect_cursor:
+                require_cursor(status, "sky" if sky else "desktop", watermark)
+            if overlay := status.get("overlay"):
+                role = "sky" if sky else "desktop"
+                states = [event["result"] for event in overlay["events"] if event["role"] == role]
+                print("Overlay:", ", ".join(states))
             input("Press Enter to end the lease after inspecting the result: ")
+        elif expect_cursor:
+            raise RuntimeError("SKIPPED visual acceptance: the action was declined; no mapped cursor was tested.")
     finally:
         call(token, "POST", path + "/signal", {"signal": "Stop"})
 
@@ -185,8 +203,12 @@ def main():
     cli.add_argument("--dotnet", default=shutil.which("dotnet"))
     cli.add_argument("--host", default="Host/bin/Release/net10.0/Host.dll")
     cli.add_argument("--sky", action="store_true", help="In addition to binding, test Sky's literal text intent and native cursor identity")
+    cli.add_argument("--gnome-overlay", action="store_true", help="Select the local Kelpie renderer for this window")
+    cli.add_argument("--expect-mapped-cursor", action="store_true", help="Require the renderer to acknowledge a verified target")
     cli.add_argument("--hide-cursor", action="store_true", help="Disable virtual cursor presentation")
     args = cli.parse_args()
+    if args.expect_mapped_cursor and (not args.gnome_overlay or args.hide_cursor):
+        cli.error("--expect-mapped-cursor requires --gnome-overlay and a visible cursor")
     if not sys.platform.startswith("linux") or not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
         raise ValueError("Run from a terminal inside your own graphical Linux session.")
     if not args.dotnet:
@@ -215,8 +237,10 @@ def main():
         target = {"id": "local-window", "owner": OWNER, "kind": "PersonalDesktop", "allowActions": True,
                   "actions": ["Activate"], "desktop": {"executable": str(native), "application": selected["app_name"],
                   "windowId": selected["id"], "processId": selected["pid"], "processInstance": selected["process_instance"]}}
+        if args.gnome_overlay:
+            target["desktop"]["overlay"] = {"backend": "gnome"}
         with run_host(dotnet, host, directory, [target], env) as token:
-            run_lease(token, args.sky, not args.hide_cursor)
+            run_lease(token, args.sky, not args.hide_cursor, args.expect_mapped_cursor)
 
 
 if __name__ == "__main__":

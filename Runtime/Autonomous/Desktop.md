@@ -81,7 +81,11 @@ ownership. A missing overlay keeps the original semantic path, without a
 physical-input fallback or replaying a dispatched action.
 
 
-### Native Wayland
+### Optional Kelpie renderer
+
+The trusted Host can select a dedicated Kelpie renderer instead of the CLI cursor. See the [seat configuration, D-Bus requirements and local acceptance checklist](../../docs/desktop-overlays.md). Never turn on both renderers for an agent.
+
+### Native Wayland with the legacy CLI renderer
 
 AT-SPI observations and semantic actions use the same strict window, process
 generation and permission checks as X11. A model cannot request physical or

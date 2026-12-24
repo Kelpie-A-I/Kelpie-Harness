@@ -14,10 +14,12 @@ public sealed class ControlRegistry : IAsyncDisposable
     private readonly Dictionary<Guid, ControlLease> leases = [];
     private readonly TimeProvider clock;
     private Task? retirement;
+    private readonly IAsyncDisposable? renderer;
 
-    public ControlRegistry(IEnumerable<ControlTarget> configured, TimeProvider? clock = null)
+    public ControlRegistry(IEnumerable<ControlTarget> configured, TimeProvider? clock = null, IAsyncDisposable? ownedRenderer = null)
     {
         this.clock = clock ?? TimeProvider.System;
+        renderer = ownedRenderer;
         var surfaceKeys = new HashSet<string>(StringComparer.Ordinal);
         foreach (var target in configured.Take(33))
         {
@@ -87,13 +89,20 @@ public sealed class ControlRegistry : IAsyncDisposable
             if (retirement == null)
             {
                 foreach (var lease in leases.Values) lease.Signal(ControlSignal.Stop);
+                var releasing = leases.Values.Select(lease => lease.DrainVisualsAsync()).ToArray();
                 leases.Clear();
-                retirement = Task.WhenAll(targets.Values.Select(Retire));
+                retirement = RetireAll(releasing);
             }
             closing = retirement;
         }
         try { await closing.WaitAsync(TimeSpan.FromSeconds(5)); }
         catch (TimeoutException) { }
+    }
+
+    private async Task RetireAll(Task[] visualReleases)
+    {
+        try { await Task.WhenAll(visualReleases.Concat(targets.Values.Select(Retire))); }
+        finally { if (renderer != null) await renderer.DisposeAsync(); }
     }
 
     private static async Task Retire(Binding binding)

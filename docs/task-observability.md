@@ -101,7 +101,15 @@ older checkpoints can lack the new span/count fields.
   are sums of provider reports, not approximations. Unknown reports
   are tracked independently, so partial totals are not mistaken
   for complete billing. Cache-read, cache-write and unreported cache
-  input are separate. A zero is different from a missing count.
+  input are separate. A zero is different from a missing count. Cumulative
+  token counters saturate at the signed 64-bit maximum; a total equal
+  to that maximum is a lower bound, not a guaranteed exact total.
+  The shared token budget reconciles valid receipts on interrupted as
+  well as completed requests (explicit zero refunds the reservation;
+  estimates fill missing counters for budget enforcement only, never
+  below a known incomplete input subtotal).
+  Exhaustion blocks subsequent dispatches
+  without replacing the original stream failure.
 - Duration is elapsed time spent in the model adapter/logical request.
   Summed inference time can exceed task wall time when work runs
   concurrently. HTTP-level retry attempts within one adapter call do
@@ -216,6 +224,10 @@ and records no completed-task execution trace.
 | Worker and handoff | Queue, execution, hierarchy and profile; separate inference identity | Portable concurrent/nested workers and HTTP distinct child model |
 | Goal, retries and failures | Attempt and status markers; single usage receipt per logical request | Portable retries, failures and cancellation; authenticated Goal smoke |
 | Retention and recovery | Gaps, stable sequence, cumulative counts, encrypted checkpoint | Portable wide-task and restart checks plus Host restart |
+| [Current context usage](context-usage.md) | Read-only view of an existing request after projection. It performs no operation, sends no inference and emits no duplicate span. | Session context checks plus authenticated Host reads that leave a completed task trace unchanged |
+| Interrupted Chat Completions receipt | Existing LLM inference span records the last merged usage even on overflow, terminal SSE errors with usage, filtered completion, premature EOF, invalid frame or tool arguments, interrupted read and cancellation. Terminal status stays failed or cancelled, and failed streams do not produce throughput samples or complete messages. | Context usage checks through Conversation and completed-task timeline, covering complete, split, partial and absent provider counters on each termination; blocked recovery after an exhausted budget, successful budget reconciliation and saturated counters |
+| Desktop and Sky overlay | One terminal presentation outcome under each observed task tool action, independent of input delivery; private HTTP-only lifecycle is a bounded per-lease journal, not an invented task | Portable, HTTP/stdio, private D-Bus acceptance; no titles, pins, raw coordinates or animation events |
+| Multiple desktop presentation actors | Confirmed tool spans remain in their originating authorized main conversations; bounded journal exposes lease-local actor ordinals, never renderer handles | Shared-surface actor isolation, explicit approval, anti-replay, cancel/drain and redaction tests |
 | Subscription and API limits | Opt-in Codex app-server stdio transport versus API header snapshots (read-only Host query; no task trace) | Schema fixtures, stdio subprocess fixture, retry fixture and authenticated default/opt-in HTTP responses |
 
 ## Validate locally
@@ -229,3 +241,23 @@ python3 Checks/task_observability_host.py "$(command -v dotnet)" Host/bin/Releas
 
 The native test requires the platform's normal process isolation. The Host smoke requires port 5248 to be free, starts its own loopback
 fixture providers, and sends no requests to paid or real models.
+
+### Long-session recovery
+
+An authenticated Host checkpoint can reuse a model-authored context handoff.
+The first eligible task records one `context_handoff_restored` event, without
+notes, prompt content, extra usage or a synthetic model span. Any actual
+inference still records its own span. The portable `--context-recovery` check
+covers repeated restart, mismatched model identities, missing or excluded
+handoffs, temporary policy rejection followed by an eligible retry with or
+without another restart, permanent revocation, history advancement, and absence
+of private text from the timeline. A denied attempt records no restored-handoff
+event or compaction call; the later eligible task records the event only when
+it consumes the recovered projection.
+
+For a process-level check, build the solution in Release and run
+`python3 -B Checks/context_recovery_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll`.
+It binds loopback only and requires port 5248 to be free. No provider keys
+or paid calls are used. A separate interrupted pending interaction verifies
+that a review-required rejection returns actionable metadata and makes no
+inference call. A rejected command does not create a new execution trace.

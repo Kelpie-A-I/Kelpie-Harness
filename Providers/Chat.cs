@@ -1,5 +1,6 @@
 using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
 
@@ -45,6 +46,29 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
     public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
         [EnumeratorCancellation] CancellationToken token)
     {
+        Usage? reportedUsage = null;
+        bool deliveredUsage = false;
+        await using var stream = ReadStreamAsync(history, usage => reportedUsage = usage, token).GetAsyncEnumerator(token);
+        while (true)
+        {
+            bool more;
+            ExceptionDispatchInfo? failure = null;
+            try { more = await stream.MoveNextAsync(); }
+            catch (Exception error) { failure = ExceptionDispatchInfo.Capture(error); more = false; }
+            if (!more)
+            {
+                if (!deliveredUsage && reportedUsage != null) yield return reportedUsage;
+                failure?.Throw();
+                yield break;
+            }
+            if (stream.Current is Usage) deliveredUsage = true;
+            yield return stream.Current;
+        }
+    }
+
+    private async IAsyncEnumerable<ModelEvent> ReadStreamAsync(IReadOnlyList<Message> history, Action<Usage> reportUsage,
+        [EnumeratorCancellation] CancellationToken token)
+    {
         if (endpoint.Scheme != "https" && (!endpoint.IsLoopback || key != null || resolveKey != null))
             throw new InvalidOperationException("Remote providers require HTTPS.");
         var payload = new Dictionary<string, object>
@@ -76,6 +100,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(token));
         var calls = new SortedDictionary<int, Partial>();
         string? finish = null;
+        Usage? reportedUsage = null;
         while (await reader.ReadLineAsync(token) is { } line)
         {
             if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
@@ -95,6 +120,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
                     finish = "tool_calls";
                 if (finish is not ("stop" or "tool_calls") || calls.Count > 0 && finish != "tool_calls")
                     throw new InvalidDataException("Incomplete generation.");
+                if (reportedUsage != null) yield return reportedUsage;
                 foreach (var call in calls.Values)
                 {
                     using var json = JsonDocument.Parse(call.Arguments.ToString());
@@ -105,18 +131,26 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             }
 
             using var chunk = JsonDocument.Parse(data);
-            ContextErrors.Check(chunk.RootElement);
-            if (chunk.RootElement.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object
-                && usage.TryGetProperty("prompt_tokens", out var input) && usage.TryGetProperty("completion_tokens", out var output))
+            if (chunk.RootElement.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
             {
-                long outputTokens = output.GetInt64();
-                long? textTokens = usage.TryGetProperty("completion_tokens_details", out var details) &&
-                    details.ValueKind == JsonValueKind.Object && details.TryGetProperty("text_tokens", out var count) &&
-                    count.ValueKind == JsonValueKind.Number && count.TryGetInt64(out var reported) &&
-                    reported > 0 && reported <= outputTokens ? reported : null;
-                yield return CacheUsage.Read(usage, input.GetInt64(), outputTokens, "prompt_tokens_details") with
-                    { StreamedTextTokens = textTokens };
+                long inputTokens = CacheUsage.ReadCount(usage, "prompt_tokens");
+                long outputTokens = CacheUsage.ReadCount(usage, "completion_tokens");
+                if (inputTokens >= 0 || outputTokens >= 0)
+                {
+                    long knownOutput = outputTokens >= 0 ? outputTokens : reportedUsage?.OutputTokens ?? -1;
+                    long? textTokens = usage.TryGetProperty("completion_tokens_details", out var details) &&
+                        details.ValueKind == JsonValueKind.Object && details.TryGetProperty("text_tokens", out var count) &&
+                        count.ValueKind == JsonValueKind.Number && count.TryGetInt64(out var reported) &&
+                        reported > 0 && reported <= knownOutput ? reported : null;
+                    var latest = inputTokens >= 0
+                        ? CacheUsage.Read(usage, inputTokens, knownOutput, "prompt_tokens_details")
+                        : (reportedUsage ?? new(-1, -1)) with { OutputTokens = knownOutput };
+                    long? knownText = textTokens ?? (outputTokens < 0 ? reportedUsage?.StreamedTextTokens : null);
+                    reportedUsage = latest with { StreamedTextTokens = knownText <= knownOutput ? knownText : null };
+                    reportUsage(reportedUsage);
+                }
             }
+            ContextErrors.Check(chunk.RootElement);
             if (!chunk.RootElement.TryGetProperty("choices", out var choices)) continue;
             if (choices.GetArrayLength() == 0) continue;
             var choice = choices[0];

@@ -87,6 +87,7 @@ internal sealed class TaskTrace(Guid id, ActionMode mode)
             case "decision_budget_exhausted":
             case "decision_coalesced":
             case "context_compacted":
+            case "context_handoff_restored":
             case "tool_output_screened":
             case "tool_routed":
             case "direct_tool_executed":
@@ -135,6 +136,10 @@ internal sealed class TaskTrace(Guid id, ActionMode mode)
             case "tool_execution_end":
                 if ((activity.TraceCall ?? activity.Call) is { } call)
                     ObserveTool(kind, activity, call, child, trace);
+                break;
+            case "overlay_presentation" when trace?.Name == "overlay" && trace.Status is "cursor" or "indicator" or "throttled" or "unavailable" or "superseded":
+                var overlay = Span(trace, "overlay", child, trace.Status, "overlay");
+                Append(kind, child: child, status: trace.Status, elapsed: overlay.DurationMs, span: overlay);
                 break;
             case "skill_selected":
             case "skill_load_start":

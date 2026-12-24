@@ -15,6 +15,7 @@ internal static class GoalAssessmentChecks
             var user = messages.OfType<User>().Last();
             if (!user.Text.StartsWith("Review the completed task.", StringComparison.Ordinal))
             {
+                yield return new Usage(123, 4);
                 yield return new Delta("The test ran and the report was produced.");
                 yield break;
             }
@@ -27,6 +28,7 @@ internal static class GoalAssessmentChecks
                 evidenceId = wrongCitation ? "invented" : entry.GetProperty("EvidenceId").GetString(),
                 verdict = "verified"
             }).ToArray();
+            yield return new Usage(789, 5);
             yield return new Delta(JsonSerializer.Serialize(rows));
         }
     }
@@ -57,13 +59,18 @@ internal static class GoalAssessmentChecks
             { Subject = subject, Claims = ["Requested test passed.", "Requested report exists."] };
         var options = new TurnOptions("model") { DecisionPolicy = new(Routing: "off") };
         var model = new Model();
-        var result = await new Master(new()).Delegate(Worker(model), "Check synthetic work", [verified],
+        var worker = Worker(model);
+        var result = await new Master(new()).Delegate(worker, "Check synthetic work", [verified],
             options, default).Completion;
         check(result.Evaluation.Complete && result.Evaluation.Evidence is [{ Attempt: 1, Id: not null }] &&
             result.Evaluation.Criteria.Single().Claims is
                 [{ Verdict: "verified", EvidenceId: not null }, { Verdict: "verified", EvidenceId: not null }] &&
             result.Evaluation.Criteria.Single().Claims.All(c => c.EvidenceId == result.Evaluation.Evidence[0].Id) &&
             model.Reviews == 1, "A Goal uses one tool-free LLM assessment and cites actual verified evidence per claim");
+
+        check(worker.Agent.LastContextUsage is { RequestNumber: 1, ReportedInputTokens: 123 } primary &&
+            primary.Categories["toolDefinitions"].Tokens > 0 && worker.ReportedUsage["model"] is { InputTokens: 912, OutputTokens: 9 },
+            "Actual Goal fallback assessment preserves primary context and still charges both requests");
 
         var wrong = new Model(true);
         result = await new Master(new()).Delegate(Worker(wrong), "Check synthetic work", [verified], options, default).Completion;

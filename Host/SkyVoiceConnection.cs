@@ -7,7 +7,7 @@ using Kelpie.Providers;
 using Kelpie.Runtime.Autonomous;
 
 internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, ILiveVoice voice, ILanguageModel model,
-    IBatchDecisionModel? advisor, DecisionPolicy policy, CancellationTokenSource session)
+    IBatchDecisionModel? advisor, DecisionPolicy policy, CancellationTokenSource session, SkyVoiceAttachment? visual = null)
 {
     private const int MaxTurns = 96, MaxGoalSteps = 6;
     private static readonly string[] Digits = ["zero", "um", "dois", "três", "quatro", "cinco", "seis", "sete", "oito", "nove"];
@@ -92,6 +92,7 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
                     if (talking is not { Bytes: >= 4800 } turn)
                         throw new InvalidDataException("A committed microphone turn requires at least 100 ms of PCM.");
                     talking = null;
+                    visual?.Present("working");
                     turn.Audio.Writer.TryComplete();
                 }
             }
@@ -127,6 +128,7 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
             if (ticket is { Played: false }) ClearTicket();
             if (previous != null) work.Add(CancelRetiredAsync(previous));
             talking = active = next = new(id, session.Token, eligible);
+            visual?.Present("listening");
         }
         if (previous != null) Publish(new(id, new { type = "interrupt", turn = previous.Id }, true));
         turns.Add(next);
@@ -235,7 +237,11 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
             if (armed.HasValue) lease.DiscardSkyProposal(armed.Value);
             turn.Audio.Writer.TryComplete();
             lock (sync)
-                if (ReferenceEquals(talking, turn)) talking = null;
+                if (Current(turn.Id))
+                {
+                    if (ReferenceEquals(talking, turn)) talking = null;
+                    visual?.Present("active");
+                }
         }
     }
 
@@ -305,6 +311,7 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
             preparedIntent }, Audio: true));
         try
         {
+            lock (sync) if (Current(turn.Id)) visual?.Present("speaking");
             await foreach (var pcm in voice.SpeakAsync(text, token).WithCancellation(token))
             {
                 token.ThrowIfCancellationRequested();

@@ -84,6 +84,7 @@ public sealed record Instructions(string Text, string? Effort = null,
 {
     [System.Text.Json.Serialization.JsonIgnore]
     public string? ToolChoice { get; init; }
+    internal IReadOnlyList<PromptSection> Sections { get; init; } = [];
     internal string? SuggestedRoute { get; init; }
     internal string? TracePurpose { get; init; }
 }

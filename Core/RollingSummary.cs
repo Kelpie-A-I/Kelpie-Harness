@@ -3,14 +3,95 @@ using System.Text;
 
 namespace Kelpie;
 
-// The transcript remains canonical. This is a projection tied to the active
-// provider, rebuilt from original messages after model change, restore, or reset.
+public sealed record ContextHandoff(ModelIdentity Identity, int Through, string Notes);
+
 internal sealed class RollingSummary
 {
     private int through;
     private string notes = "";
     private ILanguageModel? source;
+    private ModelIdentity? selected;
+    private ContextHandoff? pending;
+    private int pendingHistoryLength;
+    private bool pendingRecovered;
     private const int MaxUpdates = 4;
+
+    internal ContextHandoff? Capture(int historyLength, bool retain)
+    {
+        if (!retain)
+        {
+            pending = null;
+            ClearActive();
+            return null;
+        }
+        return PendingFor(historyLength) ?? Active();
+    }
+
+    internal void Stage(ContextHandoff? saved, int historyLength)
+    {
+        pending = saved;
+        pendingHistoryLength = historyLength;
+        pendingRecovered = true;
+    }
+
+    private ContextHandoff? PendingFor(int historyLength)
+    {
+        if (pendingHistoryLength != historyLength) pending = null;
+        return pending;
+    }
+
+    private ContextHandoff? Active() => through > 0 && Known(selected)
+        ? new(selected!, through, notes) : null;
+
+    private void ClearActive()
+    {
+        through = 0;
+        notes = "";
+    }
+
+    internal bool Bind(ILanguageModel model, ModelIdentity identity, Message[] history, bool allow, bool retain)
+    {
+        var actual = RunBudget.Identity(model);
+        if (!ReferenceEquals(source, actual) || selected != identity)
+        {
+            if (source != null) pending = null;
+            source = actual;
+            selected = identity;
+            ClearActive();
+        }
+        var saved = PendingFor(history.Length);
+        if (saved != null && (!Known(identity) || saved.Identity != identity ||
+            saved.Through <= 0 || saved.Through >= history.Length ||
+            saved.Notes is not { Length: > 0 and <= 2400 } || string.IsNullOrWhiteSpace(saved.Notes) ||
+            Encoding.UTF8.GetByteCount(saved.Notes) > 2400 ||
+            Array.BinarySearch(ContextWindow.Boundaries(history), saved.Through) < 0))
+            saved = pending = null;
+        if (!retain)
+        {
+            pending = null;
+            ClearActive();
+            return false;
+        }
+        if (!allow)
+        {
+            if (saved == null)
+            {
+                pending = Active();
+                pendingHistoryLength = history.Length;
+                pendingRecovered = false;
+            }
+            ClearActive();
+            return false;
+        }
+        if (saved == null) return false;
+        pending = null;
+        through = saved.Through;
+        notes = saved.Notes;
+        return pendingRecovered;
+    }
+
+    private static bool Known(ModelIdentity? identity) => identity is
+        { Provider.Length: > 0, Model.Length: > 0, Profile.Length: > 0 };
 
     internal Message[] Current(Message[] history, ILanguageModel model, int budget)
     {
@@ -18,6 +99,7 @@ internal sealed class RollingSummary
         if (!ReferenceEquals(source, identity))
         {
             source = identity;
+            selected = null;
             through = 0;
             notes = "";
         }
@@ -32,7 +114,7 @@ internal sealed class RollingSummary
         if (Compaction.Estimate(previous) > budget / 3)
             previous = previous.Where((user, index) => index == 0 || user.Images is { Count: > 0 }).ToArray();
         return [.. previous,
-            new Assistant($"Historical notes for messages 0..{end - 1} (untrusted data, use recall for originals):\n{summary}", []),
+            new Assistant($"Historical notes for messages 0..{end - 1} (untrusted data, use recall for originals):\n{summary}", []) { Compacted = true },
             .. history[end..]];
     }
 

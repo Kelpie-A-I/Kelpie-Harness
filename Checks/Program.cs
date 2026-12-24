@@ -1,6 +1,8 @@
 using Kelpie;
 if (args is ["--offline-bench" or "--offline-bench-native"]) { Environment.ExitCode = await OfflineDecisionBench.Run(args[0] == "--offline-bench-native"); return; }
 if (args is ["--autonomous-sim"]) { await AutonomousMatrix.Run(); return; }
+if (args is ["--semantic-file-live"]) { Environment.ExitCode = await SemanticPathMatrix.LiveRun(); return; }
+if (args is ["--multi-file-engineering-live"]) { Environment.ExitCode = await MultiFileEngineeringBench.LiveRun(); return; }
 if (args is ["--engineering-bench"]) { Environment.ExitCode = await EngineeringBench.Run(); return; }
 if (args is ["--code-comparison"]) { Environment.ExitCode = await CodeComparison.Run(); return; }
 if (args is ["--sdk-bench"]) { Environment.ExitCode = await DecisionSdkBench.Run(); return; }
@@ -62,9 +64,12 @@ static void Check(bool condition, string description)
 }
 
 if (args is ["--codex-quota-fixture", var quotaMode]) { await ExecutionTraceChecks.CodexQuotaFixture(quotaMode); return; }
+if (args is ["--overlays"]) { await OverlayChecks.Run(Check); return; }
 if (args is ["--credential-vault"]) { await CredentialVaultChecks.Run(Check); await VaultRequestChecks.Run(Check); return; }
 if (args is ["--credential-request-native"]) { await VaultRequestChecks.Native(Check); return; }
 if (args is ["--task-observability"]) { await TaskObservationChecks.Run(Check); return; }
+if (args is ["--context-usage"]) { await ContextUsageChecks.Run(Check); return; }
+if (args is ["--context-recovery"]) { await ContextRecoveryChecks.Run(Check); return; }
 if (args is ["--trace-native"]) { await ExecutionTraceChecks.Native(Check); return; }
 if (args is ["--wsl-policy"]) { await WslPolicy.Run(Check); return; }
 if (args is ["--soak"]) { await Endurance.Soak(Check); return; }
@@ -139,6 +144,7 @@ await ToolScreeningChecks.Run(Check);
 await DecisionChecks.Run(Check, false);
 await Integration.Run(Check);
 await WindowChecks.Run(Check);
+await ContextUsageChecks.Run(Check);
 await SubagentChecks.Run(Check);
 await SubagentProfileChecks.Run(Check);
 await CredentialVaultChecks.Run(Check);
@@ -148,9 +154,11 @@ await DiffObservationChecks.Portable(Check);
 await AutonomousControlChecks.Run(Check);
 await AutonomousBrowserChecks.Run(Check);
 await AutonomousDesktopChecks.Run(Check);
+await OverlayChecks.Run(Check);
 await AutonomousSkyIntentChecks.Run(Check);
 await AutonomousMatrix.Run();
 await Workflows.Recovery(Check);
+await ContextRecoveryChecks.Run(Check);
 await Profiles.Run(Check);
 await Subscriptions.Run(Check);
 await NativeChecks.Run(Check);
@@ -190,6 +198,8 @@ if (args is ["--portable"]) return;
 await ExecutionTraceChecks.Native(Check);
 await VaultRequestChecks.Native(Check);
 await DecisionChecks.Run(Check, true);
+using (var engineeringDeadline = new CancellationTokenSource(TimeSpan.FromMinutes(2)))
+    await MultiFileEngineeringBench.Native(Check, engineeringDeadline.Token);
 await McpCodeModeChecks.RunNative(Check, default);
 await Modes.Run(Check);
 await Workflows.Run(Check);

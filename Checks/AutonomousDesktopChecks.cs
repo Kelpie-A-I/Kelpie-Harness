@@ -238,7 +238,7 @@ internal static class AutonomousDesktopChecks
         { return true; }
     }
 
-    private sealed class DesktopFixture : IDesktopAgentTransport
+    internal sealed class DesktopFixture : IDesktopAgentTransport
     {
         private int snapshots;
         private string? session;
@@ -247,6 +247,10 @@ internal static class AutonomousDesktopChecks
         public bool SupportsCursor { get; init; }
         public bool RequiresWaylandRenderer { get; init; }
         internal bool? WaylandRenderer { get; init; }
+        internal bool LocalGeometry { get; init; }
+        internal bool AmbiguousTitle { get; set; }
+        internal double VisualX { get; set; } = 36;
+        internal string BoundsSpace { get; set; } = "window";
         internal bool FailCursorProfile { get; set; }
         internal ConcurrentQueue<string[]> CursorCommands { get; } = new();
         internal List<(string Session, string? Agent)> ActionScopes { get; } = [];
@@ -297,8 +301,8 @@ internal static class AutonomousDesktopChecks
             {
                 case "list-windows":
                     AllInventoryScoped &= arguments.Skip(2).SequenceEqual(new[] { $"--app={Application}", "--timeout-ms=1500" });
-                    return Replied(command, new[] { new { id = Window, app_name = Application, pid = 47, process_instance = Instance, accessible = true },
-                        new { id = "other-window", app_name = Application, pid = 47, process_instance = Instance, accessible = true } });
+                    return Replied(command, new[] { new { id = Window, app_name = Application, pid = 47, process_instance = Instance, accessible = true, title = "Drafts" },
+                        new { id = "other-window", app_name = Application, pid = 47, process_instance = Instance, accessible = true, title = AmbiguousTitle ? "Drafts" : "Other" } });
                 case "snapshot":
                     AllSnapshotsScoped &= arguments.Skip(2).SequenceEqual(new[] { "--surface=window", $"--app={Application}", $"--window-id={Window}",
                         "--max-depth=16", "--interactive-only", "--timeout-ms=3000" });
@@ -354,6 +358,8 @@ internal static class AutonomousDesktopChecks
         private object Entry(string role, string id, string[] availableActions, string[] states) => new
         {
             pid = 47, process_instance = Instance, source_app = Application, source_window_id = ReferenceWindow,
+            source_window_title = "Drafts", bounds_space = LocalGeometry ? BoundsSpace : null,
+            bounds = LocalGeometry ? new { x = VisualX, y = 32d, width = 20d, height = 32d } : null,
             role, native_id = new { kind = "fixture", value = RewriteSameWindowReference ? "new-" + id : id },
             available_actions = availableActions, states
         };

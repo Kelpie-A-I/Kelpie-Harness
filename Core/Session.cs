@@ -16,8 +16,14 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     private readonly ConcurrentQueue<User> steering = new(), followUps = new();
     private Compaction compaction = new(archive);
     public Guid ArchiveId => compaction.Id;
+    internal RollingSummary ContextSummary => compaction.Rolling;
+    internal ContextHandoff? CaptureContextHandoff() => ContextSummary.Capture(history.Length,
+        EffectiveDecisions(null).Context?.AllowGenerativeSummary != false);
     internal string? LastModel { get; private set; }
     private Message[] history = [];
+    private ContextUsage? contextUsage;
+    private long contextRequest;
+    public ContextUsage? LastContextUsage => Volatile.Read(ref contextUsage);
     private readonly PromptCacheManager cache = new();
     private DecisionLedger? currentLedger;
     public DecisionUsage? DecisionUsage => currentLedger?.Usage;
@@ -132,6 +138,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         {
             if (active != null) throw new InvalidOperationException("This session is busy.");
             Volatile.Write(ref history, []);
+            Volatile.Write(ref contextUsage, null);
             lock (retained) retained.Clear();
             reports.Clear();
             steering.Clear();
@@ -149,6 +156,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         var id = Guid.NewGuid();
         var trace = new ExecutionTrace(id, ExecutionTrace.Current, System.Diagnostics.Stopwatch.GetTimestamp());
         using var scope = ExecutionTrace.Enter(id);
+        using var reports = ExecutionTrace.ReportTo(EmitAsync);
         await EmitAsync(new("tool_execution_start", Call: call) { Trace = trace });
         var mutates = workspace.MayMutate(call);
         bool affectsDecisions = mutates || call.Name is "todo" or "subagent" or "subagent_start";
@@ -248,7 +256,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         => LoopAsync(null, options, token);
 
     private async IAsyncEnumerable<ModelEvent> StreamWithRecovery(string name, ModelProfile profile, bool compacted,
-        IReadOnlyList<Message> input, int requestLimit, Func<Instructions, int, Task<Message[]>> retry,
+        IReadOnlyList<Message> input, int requestLimit, int reserve, bool primary, Func<Instructions, int, Task<Message[]>> retry,
         [EnumeratorCancellation] CancellationToken token)
     {
         long previous = long.MaxValue;
@@ -267,6 +275,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             try
             {
                 bool started = false;
+                var snapshot = primary ? ContextAccounting.Capture(Interlocked.Increment(ref contextRequest), name,
+                    profile.ContextLimit, requestLimit, reserve, request) : null;
+                if (snapshot != null) Volatile.Write(ref contextUsage, snapshot);
                 await using var stream = profile.Provider.StreamAsync(request, token).GetAsyncEnumerator(token);
                 while (true)
                 {
@@ -301,7 +312,12 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                         break;
                     }
                     if (!more) { completed = true; yield break; }
-                    if (stream.Current is Usage usage) measured = usage;
+                    if (stream.Current is Usage usage)
+                    {
+                        measured = usage;
+                        if (snapshot != null && !usage.InputCountIncomplete && usage.InputTokens >= 0)
+                            Volatile.Write(ref contextUsage, snapshot.WithReportedInput(usage.InputTokens));
+                    }
                     if (stream.Current is Delta or Request) started = true;
                     yield return stream.Current;
                 }
@@ -413,6 +429,10 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             LastModel = name;
             options = options with { Model = name };
             await EmitAsync(new("model", name));
+            if (ContextSummary.Bind(profile.Provider, modelIdentity, history,
+                !options.EvaluationOnly && policy.Context?.AllowGenerativeSummary != false,
+                EffectiveDecisions(null).Context?.AllowGenerativeSummary != false))
+                await EmitAsync(new("context_handoff_restored"));
             if (!options.EvaluationOnly && policy.Context?.Strategy is not ("local" or "generative") &&
                 (!options.SummarizeOverflow || options.ExtractContext) &&
                 options.ContextTurns is int recent && history.OfType<User>().Skip(1).Any() &&
@@ -551,9 +571,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 {
                     var requestContext = await ProjectRequest(turnGuide, requestLimit);
                     await foreach (var item in StreamWithRecovery(name, profile, usedCompaction,
-                        requestContext, requestLimit, ProjectRequest, token))
+                        requestContext, requestLimit, options.ReserveTokens, !options.EvaluationOnly, ProjectRequest, token))
                     {
-                        token.ThrowIfCancellationRequested();
+                        if (item is not Usage) token.ThrowIfCancellationRequested();
                         switch (item)
                         {
                             case Usage usage:
