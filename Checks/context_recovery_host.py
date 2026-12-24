@@ -109,6 +109,14 @@ class Recovery(Smoke):
             for _ in range(2):
                 self.restart()
                 assert self.call("POST", recover, 200, project)["id"] == session_id
+                count = Inference.requests
+                veto = dict(options, decisionPolicy={"context": {"strategy": "hybrid", "allowGenerativeSummary": False}})
+                self.call("POST", session, 422, {"kind": "send", "text": "temporarily disable summary", "options": veto})
+                assert Inference.requests == count
+                assert len(self.call("GET", session, 200)["history"]) == 322
+                denied_id = self.call("GET", session + "/tasks?project=long-run", 200)["tasks"][0]["id"]
+                denied_trace = self.call("GET", session + "/tasks/" + denied_id + "?project=long-run", 200)
+                assert not any(e["kind"] == "context_handoff_restored" for e in denied_trace["events"])
             assert send("resume now") == "resumed with evidence"
             assert len(self.call("GET", session, 200)["history"]) == 324
             task_id = self.call("GET", session + "/tasks?project=long-run", 200)["tasks"][0]["id"]
@@ -119,7 +127,7 @@ class Recovery(Smoke):
             resumed_summaries = Inference.summaries - before
             self.check_pending_recovery(send, session, recover, project)
             print(f"PASS authenticated Host: 161 turns, {before} summaries, two killed processes, "
-                  f"{resumed_summaries} new summaries, canonical history and private trace verified; "
+                  f"{resumed_summaries} new summaries, two policy vetoes without inference, canonical history and private trace verified; "
                   "a third interruption required explicit review before inference")
         finally:
             self.stop()

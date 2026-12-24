@@ -235,7 +235,11 @@ The first eligible task records one `context_handoff_restored` event, without
 notes, prompt content, extra usage or a synthetic model span. Any actual
 inference still records its own span. The portable `--context-recovery` check
 covers repeated restart, mismatched model identities, missing or excluded
-handoffs, the canonical history and absence of private text from the timeline.
+handoffs, temporary policy rejection followed by an eligible retry with or
+without another restart, permanent revocation, history advancement, and absence
+of private text from the timeline. A denied attempt records no restored-handoff
+event or compaction call; the later eligible task records the event only when
+it consumes the recovered projection.
 
 For a process-level check, build the solution in Release and run
 `python3 -B Checks/context_recovery_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll`.

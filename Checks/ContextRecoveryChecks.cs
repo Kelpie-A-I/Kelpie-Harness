@@ -12,6 +12,7 @@ internal static class ContextRecoveryChecks
     {
         public int Summaries;
         public int Answers;
+        public bool SawHandoff;
         public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
             [EnumeratorCancellation] CancellationToken token)
         {
@@ -26,6 +27,7 @@ internal static class ContextRecoveryChecks
                 yield break;
             }
             Answers++;
+            SawHandoff = history.OfType<Assistant>().Any(a => a.Text.StartsWith("Historical notes for messages ", StringComparison.Ordinal));
             if (history.OfType<User>().First().Text != Constraint)
                 throw new InvalidDataException("The initial pinned constraint was lost.");
             if (history.Last() is User { Text: Constraint })
@@ -82,6 +84,86 @@ internal static class ContextRecoveryChecks
                 !JsonSerializer.Serialize(trace).Contains(Evidence, StringComparison.Ordinal),
                 "Recovered handoff emits one content-free timeline event rather than another inference");
 
+            var veto = options with { DecisionPolicy = new(Context: new("hybrid", AllowGenerativeSummary: false)) };
+            async Task<bool> Denied(Conversation chat, Model provider)
+            {
+                int answers = provider.Answers, summaries = provider.Summaries;
+                try { await chat.RunAsync("try with compaction disabled", veto, token); }
+                catch (ContextOverflowException)
+                {
+                    return chat.Agent.History.Count == canonical && provider.Answers == answers && provider.Summaries == summaries;
+                }
+                return false;
+            }
+            CheckpointStore Copy()
+            {
+                var copy = new CheckpointStore(Path.Combine(root, Guid.NewGuid().ToString("N")), key: key);
+                copy.Save(persisted);
+                return copy;
+            }
+            foreach (bool restart in new[] { false, true })
+            {
+                var copy = Copy();
+                var provider = new Model();
+                var shared = new Shared(copy);
+                var chat = shared.Recover(source.Id, Open(provider, identity));
+                bool denied = await Denied(chat, provider);
+                var failedTask = shared.ObserveSession("project", source.Id)!.Tasks.First();
+                var failedTrace = shared.ObserveTask("project", source.Id, failedTask.Id, 0, 256)!;
+                check(denied && copy.Read(source.Id).ContextHandoff == persisted.ContextHandoff &&
+                    !failedTrace.Events.Any(e => e.Kind == "context_handoff_restored"),
+                    $"A temporary veto retains the authenticated handoff without using or tracing it (restart={restart})");
+                if (restart)
+                {
+                    shared = new Shared(copy);
+                    provider = new Model();
+                    chat = shared.Recover(source.Id, Open(provider, identity));
+                }
+                await chat.RunAsync("retry with original policy", options, token);
+                var resumedTask = shared.ObserveSession("project", source.Id)!.Tasks.First();
+                var resumedTrace = shared.ObserveTask("project", source.Id, resumedTask.Id, 0, 256)!;
+                check(provider.Answers == 1 && provider.SawHandoff && provider.Summaries <= 1 &&
+                    chat.Agent.History.Count == canonical + 2 &&
+                    resumedTrace.Events.Count(e => e.Kind == "context_handoff_restored") == 1 &&
+                    !JsonSerializer.Serialize(resumedTrace).Contains(Evidence, StringComparison.Ordinal),
+                    $"An eligible retry resumes without reconstructing the old history (restart={restart})");
+            }
+
+            var activeModel = new Model();
+            var activeCopy = Copy();
+            var active = new Shared(activeCopy).Recover(source.Id, Open(activeModel, identity));
+            check(await Denied(active, activeModel), "A first ineligible attempt never consumes the staged handoff");
+            await active.RunAsync("retry with original policy", options, token);
+            int committed = active.Agent.History.Count;
+            var activeHandoff = activeCopy.Read(source.Id).ContextHandoff;
+            int activeAnswers = activeModel.Answers, activeSummaries = activeModel.Summaries;
+            try { await active.RunAsync("temporary veto after successful recovery", veto, token); check(false, "Live compaction can be suspended"); }
+            catch (ContextOverflowException)
+            {
+                check(active.Agent.History.Count == committed && activeModel.Answers == activeAnswers &&
+                    activeModel.Summaries == activeSummaries && activeCopy.Read(source.Id).ContextHandoff == activeHandoff,
+                    "Live compaction can be suspended without losing its valid projection");
+            }
+            await active.RunAsync("retry after disabling live compaction", options, token);
+            check(active.Agent.History.Count == committed + 2 && activeModel.SawHandoff,
+                "An eligible retry also resumes a suspended live projection");
+
+            var changedCopy = Copy();
+            var changedModel = new Model();
+            var changed = new Shared(changedCopy).Recover(source.Id, Open(changedModel, identity));
+            await changed.RunAsync("allow a new canonical turn without compaction", veto with { ContextTokenBudget = 500000 }, token);
+            check(changed.Agent.History.Count == canonical + 2 && changedModel.Answers == 1 &&
+                !changedModel.SawHandoff && changedModel.Summaries == 0 &&
+                changed.Agent.CaptureContextHandoff() == null && changedCopy.Read(source.Id).ContextHandoff == null,
+                "A successful ineligible turn uses the full history and invalidates the suspended handoff");
+
+            var revokedCopy = Copy();
+            var revoked = new Shared(revokedCopy).Recover(source.Id, Open(new Model(), identity));
+            revoked.Agent.RestrictDecisions(veto.DecisionPolicy);
+            revoked.Save();
+            check(revoked.Agent.CaptureContextHandoff() == null && revokedCopy.Read(source.Id).ContextHandoff == null,
+                "Revoking generative compaction at session level removes the protected handoff");
+
             async Task Reject(Checkpoint record, ModelIdentity? actual, TurnOptions turn, string label)
             {
                 var local = new CheckpointStore(Path.Combine(root, Guid.NewGuid().ToString("N")), key: key);
@@ -95,15 +177,14 @@ internal static class ContextRecoveryChecks
                 }
                 catch (ContextOverflowException)
                 {
-                    check(chat.Answers == 0 && restored.Agent.History.Count == canonical, label);
+                    check(chat.Answers == 0 && restored.Agent.History.Count == canonical &&
+                        local.Read(record.Id).ContextHandoff == null, label);
                 }
             }
             await Reject(persisted, identity with { Model = "different" }, options, "Changed model invalidates the recovered handoff");
             await Reject(persisted, identity with { Profile = "different" }, options, "Changed profile invalidates the recovered handoff");
             await Reject(persisted, identity with { Provider = "different" }, options, "Changed provider invalidates the recovered handoff");
             await Reject(persisted, null, options, "Unknown model identity cannot recover semantic notes");
-            await Reject(persisted, identity, options with { DecisionPolicy = new(Context: new("hybrid", AllowGenerativeSummary: false)) },
-                "A new scope that forbids generative compaction cannot use a previous handoff");
             await Reject(persisted with { ContextHandoff = null }, identity, options, "Older checkpoints without a handoff remain fail-closed under the same budget");
             await Reject(persisted with { ContextHandoff = persisted.ContextHandoff! with { Through = 3 } }, identity, options,
                 "A handoff cannot split a committed user turn");
@@ -124,7 +205,7 @@ internal static class ContextRecoveryChecks
 
             var detached = Open(new Model(), identity);
             detached.Agent.Restore(source.Agent.Capture());
-            check(detached.Agent.ContextSummary.Capture() == null && source.Fork().Agent.ContextSummary.Capture() == null,
+            check(detached.Agent.CaptureContextHandoff() == null && source.Fork().Agent.CaptureContextHandoff() == null,
                 "Session copies and forked sessions do not inherit a resume handoff");
         }
         finally

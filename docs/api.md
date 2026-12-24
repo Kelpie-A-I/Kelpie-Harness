@@ -189,7 +189,12 @@ provider and model. This reuses no live approvals or grants. The canonical
 history remains intact; the original user constraint and recent complete
 tool groups remain available. Old or plaintext snapshots, unknown identities,
 invalid turn boundaries and policies that disable generative compaction do
-not permit handoff reuse. An empty, oversized, nonshrinking,
+not permit handoff reuse. A temporary per-turn veto does not discard an
+authenticated handoff if the attempt leaves the canonical history and model
+binding unchanged. A compatible retry, including after another restart, can
+reuse it. Committing new history while the handoff is suspended or revoking
+generative compaction at session or operator level invalidates it.
+An empty, oversized, nonshrinking,
 tool-emitting, or failed summary does not replace history. If a provider
 rejects a request before output, one smaller semantic retry is allowed; if it
 still cannot safely fit, shorten the pending input or start a fresh session.

@@ -202,7 +202,7 @@ public sealed partial class Conversation
 
     private void Commit(SessionState state, bool? pending = null) => store?.Save(new(1, Id, Project, Permissions.Isolation.Root,
         Permissions.Isolation.Scope, Approval, Mode, interrupted, state, ReportedUsage, LastGoal, pending ?? ReviewRequired, CaptureObservability())
-        { ContextHandoff = store.IsProtected ? Agent.ContextSummary.Capture() : null });
+        { ContextHandoff = store.IsProtected ? Agent.CaptureContextHandoff() : null });
 
     internal void Recover(Checkpoint data)
     {
@@ -210,7 +210,7 @@ public sealed partial class Conversation
             data.Workspace != Permissions.Isolation.Root || data.Approval != Approval)
             throw new InvalidOperationException("Checkpoint policy mismatch.");
         Agent.Restore(data.State);
-        Agent.ContextSummary.Stage(data.ContextHandoff);
+        Agent.ContextSummary.Stage(data.ContextHandoff, data.State.Messages.Length);
         ReviewRequired = data.ReviewRequired;
         foreach (var (model, usage) in data.UsageByModel ?? []) Accumulate(totals, model, usage);
         interrupted = data.Options;
