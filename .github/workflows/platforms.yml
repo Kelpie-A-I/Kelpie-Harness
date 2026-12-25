@@ -41,6 +41,15 @@ jobs:
       - name: Verify small-window compaction at the authenticated Host
         if: runner.os == 'Linux'
         run: python3 -B Checks/small_context_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
+      - name: Verify keyless reliability through the model and Host boundaries
+        if: runner.os == 'Linux'
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          dotnet Checks/bin/Release/net10.0/Checks.dll --subagent-recovery-matrix
+          dotnet Checks/bin/Release/net10.0/Checks.dll --expanded-semantic-wire
+          dotnet Checks/bin/Release/net10.0/Checks.dll --expanded-semantic-deadlines
+          python3 -B Checks/context_refit_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
       - name: Verify scoped credential use over local TLS
         if: runner.os == 'Linux'
         run: python3 -B Checks/credential_vault_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
