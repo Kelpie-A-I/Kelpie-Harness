@@ -100,6 +100,7 @@ internal sealed class TaskTrace(Guid id, ActionMode mode)
                 Append(activity.Kind, child: child);
                 break;
             case "context_summary_duplicate_blocked":
+            case "context_summary_attempt_limit":
                 Append(activity.Kind, child: child, status: "blocked");
                 break;
             case "context_preflight_blocked":

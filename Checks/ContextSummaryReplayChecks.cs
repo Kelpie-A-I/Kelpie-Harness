@@ -47,7 +47,7 @@ internal static class ContextSummaryReplayChecks
                 string key = payload.GetProperty("model").GetString() + "\n" + messages.GetRawText();
                 if (!requests.Add(key)) Duplicates++;
                 rejected ??= key;
-                if (rejected == key)
+                if (rejected == key || behavior == "length-all")
                 {
                     data = behavior switch
                     {
@@ -76,8 +76,8 @@ internal static class ContextSummaryReplayChecks
         }
     }
 
-    private static ModelCatalog Models(HttpClient http, string model = "fixture") =>
-        new("main", new Dictionary<string, ModelProfile> { ["main"] =
+    private static ModelCatalog Models(HttpClient http, string model = "fixture", string profile = "main") =>
+        new(profile, new Dictionary<string, ModelProfile> { [profile] =
             new(new Chat(http, new Uri("https://fixture.invalid/chat"), model, includeUsage: true), true)
             { Identity = new("fixture", model) } });
 
@@ -108,7 +108,8 @@ internal static class ContextSummaryReplayChecks
         check(wire.Duplicates == 0 && receipts == 1 && wire.Primaries == 4 && blocked > 0 &&
             wire.ValidHandoffSource && session.History.Take(before.Length).SequenceEqual(before),
             "A 768-token length termination cannot resubmit its unchanged summary during a later soft-window turn");
-        check(wire.PrimaryEvidence.Skip(1).Any(x => x.Contains("Historical notes") && x.Contains(Marker)),
+        check(wire.PrimaryEvidence.Skip(1).Any(x => x.Contains("Historical notes") && x.Contains(Marker)) &&
+            session.ContextSummary.CaptureAttempts() is { Attempts.Length: 1 },
             "A genuinely different complete source can resume semantic compaction without repeating the failed request");
     }
 
@@ -183,12 +184,95 @@ internal static class ContextSummaryReplayChecks
         finally { folder.Delete(true); }
     }
 
+    private static async Task ModelReturn(Action<bool, string> check)
+    {
+        var folder = Directory.CreateTempSubdirectory("kelpie-summary-model-return-");
+        var path = folder.FullName;
+        if (OperatingSystem.IsMacOS() && path.StartsWith("/var/", StringComparison.Ordinal)) path = "/private" + path;
+        var wire = new Wire("length-all");
+        using var http = new HttpClient(wire);
+        Conversation Fresh(string model, string profile = "main") => new("model-return", Models(http, model, profile), new Dictionary<string, ReadGrant>());
+        try
+        {
+            var disk = new CheckpointStore(Path.Combine(path, "sealed"), key: System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+            var shared = new Shared(disk);
+            var chat = shared.Open(Fresh("first"));
+            chat.Agent.Restore(chat.Agent.Capture() with { Messages = History() });
+            var id = chat.Id;
+            bool first = await Blocked(chat, "observe A", Options(true));
+            shared = new Shared(disk);
+            chat = shared.Recover(id, Fresh("second"));
+            bool second = await Blocked(chat, "observe B", Options(true));
+            var saved = disk.Read(id).ContextSummaryAttempts;
+            shared = new Shared(disk);
+            chat = shared.Recover(id, Fresh("first"));
+            bool third = await Blocked(chat, "observe C", Options(true));
+            shared = new Shared(disk);
+            chat = shared.Recover(id, Fresh("second", "same-model-alias"));
+            bool fourth = await Blocked(chat, "observe D", Options(true));
+            check(first && second && third && fourth && wire.Summaries == 2 && wire.Duplicates == 0 && wire.Primaries == 0 &&
+                saved is { Attempts.Length: 2 } && saved.Attempts.Select(a => a.Identity!.Model).Distinct().Count() == 2,
+                "A new model receives one independent attempt, but returning to the former model or its alias cannot replay its failed request");
+        }
+        finally { folder.Delete(true); }
+    }
+
+    private sealed class QuickNote : ILanguageModel
+    {
+        public int Calls;
+        public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken token)
+        {
+            await Task.Yield();
+            token.ThrowIfCancellationRequested();
+            Calls++;
+            yield return new Delta(Marker);
+            yield return new Usage(30, 4);
+        }
+    }
+
+    private static async Task Capacity(Action<bool, string> check)
+    {
+        var history = History();
+        var model = new QuickNote();
+        var one = new ModelIdentity("fixture", "one", "main");
+        var two = one with { Model = "two" };
+        var compaction = new Compaction(null);
+        var entries = Enumerable.Range(0, RollingSummary.MaxAttempts)
+            .Select(n => new ContextSummaryAttempt(one with { Profile = null }, 0, n.ToString("X64"))).ToArray();
+        compaction.Rolling.StageAttempts(new(1, entries), history);
+        compaction.Rolling.Bind(model, one, history, true, true);
+        string? reason = null;
+        var price = new ContextPricing(null);
+        long Cost(Message[] messages) => price.Measure(messages).Total;
+        var options = new TurnOptions(ContextTokenBudget: 1500, ContextTurns: 1) { SummaryTokenBudget = 4096 };
+        var full = await compaction.ProjectAsync(history, "continue", options, null, model, _ => Task.CompletedTask, default,
+            Cost, Cost, kind => { reason = kind; return Task.CompletedTask; });
+        check(ReferenceEquals(full, history) && model.Calls == 0 && reason == "context_summary_attempt_limit" &&
+            compaction.Rolling.CaptureAttempts()?.Attempts.Length == RollingSummary.MaxAttempts,
+            "A filled attempt scope refuses further inference rather than evict a possibly charged request");
+
+        compaction.Rolling.Bind(model, two, history, true, true);
+        var different = await compaction.ProjectAsync(history, "continue", options, null, model, _ => Task.CompletedTask,
+            default, Cost, Cost);
+        check(model.Calls == 1 && Cost(different) <= options.ContextTokenBudget &&
+            compaction.Rolling.CaptureAttempts()?.Attempts.Length == RollingSummary.MaxAttempts,
+            "Saturation of one model does not poison a different valid model's progress");
+
+        var invalid = new Compaction(null);
+        invalid.Rolling.StageAttempts(new(1, [entries[0], entries[0]]), history);
+        invalid.Rolling.Bind(model, one, history, true, true);
+        check(invalid.Rolling.CaptureAttempts() == null, "Malformed duplicate fingerprints cannot stage attempt state");
+    }
+
     public static async Task Run(Action<bool, string> check)
     {
         await SoftSequence(check);
         await HardSequence(check, "length", true);
         await HardSequence(check, "oversize", false);
         await HardSequence(check, "malformed", false);
+        await ModelReturn(check);
+        await Capacity(check);
     }
 }
 

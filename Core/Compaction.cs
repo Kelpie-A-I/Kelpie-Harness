@@ -36,7 +36,7 @@ internal sealed class Compaction(ToolArchive? archive)
 
     public async Task<Message[]> ProjectAsync(Message[] history, string objective, TurnOptions options,
         IContextSelector? selector, ILanguageModel model, Func<Usage, Task> usage, CancellationToken token,
-        Func<Message[], long>? historyCost = null, Func<Message[], long>? summaryCost = null, Func<Task>? replayBlocked = null)
+        Func<Message[], long>? historyCost = null, Func<Message[], long>? summaryCost = null, Func<string, Task>? replayBlocked = null)
     {
         bool allowSummary = options.DecisionPolicy?.Context?.AllowGenerativeSummary != false;
         historyCost ??= Estimate;

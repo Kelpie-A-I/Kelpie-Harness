@@ -352,7 +352,7 @@ internal static class SmallContextChecks
             "A later oversized update retains only a previously fitted complete prefix and the untouched remaining evidence");
         int blocked = 0;
         var second = await compaction.ProjectAsync(history, "preserve receipts", options, null, model, Bill, default,
-            Price, Price, () => { blocked++; return Task.CompletedTask; });
+            Price, Price, _ => { blocked++; return Task.CompletedTask; });
         check(model.Count == 2 && receipts == 2 && blocked == 1 && second.SequenceEqual(first) &&
             compaction.Rolling.Capture(history.Length, true) == safe,
             "A later unchanged projection preserves the last valid boundary without replaying the rejected summary");
@@ -360,7 +360,7 @@ internal static class SmallContextChecks
             null, model, Bill, default, Price, Price);
         var final = compaction.Rolling.Capture(history.Length, true);
         check(model.Count == 3 && receipts == 3 && final is { Through: 4 } && final.Notes.Contains(Mark) && final.Notes.Contains(Paid) &&
-            changed.Contains(history[4]) && changed.Contains(history[5]), "A genuinely expanded auxiliary allowance resumes from the last valid boundary");
+            changed.Contains(history[4]) && changed.Contains(history[5]) && compaction.Rolling.CaptureAttempts() is { Attempts.Length: 1 }, "A genuinely expanded auxiliary allowance resumes from the last valid boundary");
     }
 
     private sealed class ImageLedger : ILanguageModel
