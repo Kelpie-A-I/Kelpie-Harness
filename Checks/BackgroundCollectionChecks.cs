@@ -88,6 +88,29 @@ internal static class BackgroundCollectionChecks
         await lastSession.RunAsync("No later turn", new(MaxTurns:1, MaxCalls:8, MaxSubagents:8)).ToArrayAsync();
         check(!final.Start && final.Foreground && lastSession.ActiveSubagents.Count == 0,
             "The last permitted native turn does not advertise a background ticket that cannot be collected");
+        foreach (int turns in new[] { 2, 3 })
+        foreach (bool insist in new[] { false, true })
+        {
+            var driver = new Peer([1], 2, insist);
+            var convo = new Session(driver, new Workspace(new Dictionary<string,ReadGrant>(), ApprovalMode.FullAccess));
+            int uncollected = 0;
+            using var observe = convo.Subscribe(a =>
+            {
+                if (a.Kind == "subagent_uncollected") Interlocked.Increment(ref uncollected);
+                return ValueTask.CompletedTask;
+            });
+            var reply = await convo.RunAsync("Get the report, then answer", new("default", MaxTurns:turns, MaxCalls:2,
+                MaxSubagents:1, SharedTokenBudget:60000)).ToArrayAsync();
+            bool accepted = turns == 3 || !insist;
+            var results = convo.History.OfType<Result>().ToArray();
+            check(reply.SequenceEqual([accepted ? "reports=1" : "reports=0"]) && driver.Round == turns &&
+                driver.Catalogs[0].Contains("subagent_start") == (turns == 3) && driver.Catalogs[0].Contains("subagent") &&
+                driver.Children == (accepted ? 1 : 0) && uncollected == 0 && convo.ActiveSubagents.Count == 0 &&
+                (turns == 3 ? results is [{ Tool:"subagent_start", Success:true }, { Tool:"subagent_wait", Success:true }]
+                    : insist ? results is [{ Tool:"subagent_start", Success:false, FailureSource:"subagent_collection_limit" }]
+                    : results is [{ Tool:"subagent", Success:true }]),
+                $"Background admission reserves a collection and a final response turn (turns={turns}, insist={insist})");
+        }
         foreach (var (cap,plan,expected) in new (int,int[],int)[]{(1,[1],1),(2,[1],1),(3,[1,1],1),(3,[2],1),(4,[2],2),(4,[1,1],2),(6,[3],3),(4,[1,-2],2),(4,[1,-3],1),(4,[1,-4],1),(4,[1,-5],1)})
         foreach (bool insist in new[]{ false, true })
         {

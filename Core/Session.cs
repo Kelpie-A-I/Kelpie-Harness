@@ -204,7 +204,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 options.MaxSubagents > 0 && call.Resource == "{}")
                 result = new(call.Id, true, ProfileList(options));
             else if (call.Name == "subagent_start" && nativeCollectionSlots is int free && free <= jobs.Count)
-                result = new(call.Id, false, "No capacity to collect another background ticket. No child was started. Collect open tickets first; only a successful earlier wait releases their reserved call.")
+                result = new(call.Id, false, "No capacity to collect and report another background ticket. No child was started. Collect open tickets first; new background work requires a later wait and a final response turn.")
                     { FailureSource = "subagent_collection_limit" };
             else if (call.Name is "subagent" or "subagent_start")
                 result = await DelegateAsync(call, options, token, admitAfter, admitted);
@@ -532,7 +532,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 List<ReadCall> calls = [];
                 await EmitAsync(new("message_start", Message: new Assistant("", [])));
                 var todos = workspace.Todos.Snapshot;
-                var turnGuide = DelegationGuide(guidance, options, options.MaxCalls - ids.Count, iterations < options.MaxTurns);
+                bool canCollectAndAnswer = options.MaxTurns - iterations >= 2;
+                var turnGuide = DelegationGuide(guidance, options, options.MaxCalls - ids.Count, canCollectAndAnswer);
                 bool toolsExhausted = ids.Count >= options.MaxCalls;
                 if (toolsExhausted)
                     turnGuide = turnGuide with
@@ -682,7 +683,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 }
 
                 if (calls.Any(call => call.RejectedCodeArgumentBytes == null)) ToolBatchStarting?.Invoke(Snapshot());
-                int nativeCollectionSlots = iterations < options.MaxTurns ? options.MaxCalls - ids.Count : 0;
+                int nativeCollectionSlots = canCollectAndAnswer ? options.MaxCalls - ids.Count : 0;
                 if (options.ParallelReads && calls.Count > 1 && (calls.All(workspace.CanRunInParallel) ||
                     UseReadOnlyDelegationPool(options) && calls.All(c => c.Name == "subagent")))
                 {

@@ -65,14 +65,14 @@ public sealed partial class Session
         }
     }
 
-    private Instructions DelegationGuide(Instructions guide, TurnOptions options, int callsLeft, bool collectionTurn)
+    private Instructions DelegationGuide(Instructions guide, TurnOptions options, int callsLeft, bool canCollectAndAnswer)
     {
         if (options.MaxSubagents == 0 || guide.Tools?.ContainsKey("subagent") != true) return guide;
         var owner = coordinator ?? this;
         int admitted = Volatile.Read(ref owner.delegated);
         int startsLeft = Math.Min(callsLeft, Math.Max(0, options.MaxSubagents - admitted));
         int tickets = jobs.Count;
-        int background = collectionTurn ? Math.Min(startsLeft, Math.Max(0, callsLeft - tickets) / 2) : 0;
+        int background = canCollectAndAnswer ? Math.Min(startsLeft, Math.Max(0, callsLeft - tickets) / 2) : 0;
         var tools = new Dictionary<string, string>(guide.Tools, StringComparer.Ordinal);
         if (startsLeft == 0) tools.Remove("subagent");
         if (background == 0) tools.Remove("subagent_start");
