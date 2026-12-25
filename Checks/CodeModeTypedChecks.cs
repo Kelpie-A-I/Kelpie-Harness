@@ -63,6 +63,7 @@ internal static class CodeModeTypedChecks
                 full.Contains("Task<JsonElement> Tools.Edit", StringComparison.Ordinal) &&
                 full.Contains("mcp__fixture_structured", StringComparison.Ordinal) &&
                 full.Contains("declared, not validated", StringComparison.Ordinal) &&
+                full.Contains("the broker checks MCP input arguments against their schema; declared output schemas are not validated.", StringComparison.Ordinal) &&
                 !restricted.Contains("mcp__fixture_hidden", StringComparison.Ordinal) &&
                 !restricted.Contains("Tools.Edit(", StringComparison.Ordinal) && !restricted.Contains("Tools.Write(", StringComparison.Ordinal) &&
                 !full.Contains(Sensitive, StringComparison.Ordinal), "Model guidance supplies C# conversions and permitted schema contracts only");

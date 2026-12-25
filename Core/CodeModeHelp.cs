@@ -47,7 +47,7 @@ internal static class CodeModeHelp
         if (hasMcp)
         {
             tools += "\nTools.Read is for read resources/files, not MCP. Call MCP tools by exact advertised name. Use Tools.CallText for text or Tools.Call for JSON. " +
-                "Inspect unknown contracts with Text(DescribeTool(name)); schemas are declared, not validated.";
+                "Inspect unknown contracts with Text(DescribeTool(name)); the broker checks MCP input arguments against their schema; declared output schemas are not validated.";
             if (contracts != null) tools += ScriptToolContracts.DeferredSummary(contracts);
         }
         if (engine == null) return tools;
