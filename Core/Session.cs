@@ -265,10 +265,12 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     public IAsyncEnumerable<string> ContinueAsync(TurnOptions options, CancellationToken token = default)
         => LoopAsync(null, options, token);
 
-    private async Task<ContextOverflowException> PreflightBlockedAsync()
+    private async Task<ContextOverflowException> PreflightBlockedAsync(string reason = "protected_input")
     {
-        await EmitAsync(new("context_preflight_blocked"));
-        return new(ContextOverflowException.CannotFit);
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        await EmitAsync(new("context_preflight_blocked")
+        { Trace = new(Guid.NewGuid(), ExecutionTrace.Current, now, now, Source: reason) });
+        return new(ContextOverflowException.CannotFit) { Reason = reason };
     }
 
     private async IAsyncEnumerable<ModelEvent> StreamWithRecovery(string name, ModelProfile profile, bool compacted,
@@ -285,7 +287,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             var forecast = primary ? Calibration.Predict(shape) : new InputForecast(shape.Total, shape.Total, "structural");
             long size = forecast.PreflightInputTokens;
             if (size > requestLimit || attempt > 0 && size >= previous)
-                throw await PreflightBlockedAsync();
+                throw await PreflightBlockedAsync("prepared_request");
             if (attempt > 0) await EmitAsync(new("context_retry", size.ToString()));
             var observation = cache.Begin(name, profile.Cache, request, attempt > 0, compacted || attempt > 0);
             Usage? measured = null;
@@ -523,7 +525,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                         .Select(x => new { x.Id, x.Role, x.Model, x.ProfileId }).ToArray()
                     : null;
                 if (pricing.Measure([guidance, .. pending]).Total > requestLimit)
-                    throw await PreflightBlockedAsync();
+                    throw await PreflightBlockedAsync("request_overhead");
                 var text = new StringBuilder();
                 List<ReadCall> calls = [];
                 await EmitAsync(new("message_start", Message: new Assistant("", [])));
@@ -576,13 +578,18 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 bool usedCompaction = false;
                 async Task<Message[]> ProjectRequest(Instructions guide, int limit)
                 {
-                    long overhead = pricing.Measure(BuildRequest(guide, [])).Total;
-                    if (overhead > limit) throw await PreflightBlockedAsync();
+                    var fixedShape = pricing.Measure(BuildRequest(guide, []));
+                    if (!fixedShape.HasImages && history.OfType<User>().Any(u => u.Images is { Count: > 0 }))
+                        fixedShape = fixedShape with { HasImages = true };
+                    long overhead = options.EvaluationOnly ? fixedShape.Total : Calibration.Predict(fixedShape).PreflightInputTokens;
+                    if (overhead > limit) throw await PreflightBlockedAsync("request_overhead");
                     long HistoryCost(Message[] view) => Price(BuildRequest(guide, view)) - overhead;
                     var contextOptions = options with
                     {
                         ContextTokenBudget = (int)(limit - overhead),
                         SummaryTokenBudget = limit,
+                        SummaryEffort = guide.Effort == "low" ? guide.Effort : null,
+                        SummaryThinkingTokens = guide.Effort == "low" ? guide.ThinkingTokens : null,
                         ContextCacheVersion = selector == null || workspace.DecisionCacheVersion == null
                             ? "" : workspace.DecisionCacheVersion()
                     };
@@ -591,7 +598,12 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                         token, HistoryCost, candidate => pricing.Measure(candidate).Total);
                     var request = BuildRequest(guide, projected);
                     if (Price(request) > limit)
-                        throw await PreflightBlockedAsync();
+                    {
+                        var boundaries = ContextWindow.Boundaries(history);
+                        var floor = boundaries.Length == 0 ? history : RollingSummary.Protected(history, boundaries[^1]);
+                        throw await PreflightBlockedAsync(HistoryCost(floor) > contextOptions.ContextTokenBudget
+                            ? "protected_history" : "history_projection");
+                    }
                     usedCompaction = !ReferenceEquals(projected, history);
                     if (usedCompaction)
                         await EmitAsync(new("context_compacted", history.Length.ToString()));

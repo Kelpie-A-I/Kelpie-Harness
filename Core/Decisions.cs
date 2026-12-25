@@ -77,7 +77,8 @@ public sealed record TurnOptions(string? Model = null, string[]? Skills = null,
     internal int GoalAttempt { get; init; }
     internal string? ContextCacheVersion { get; init; } = "";
     internal int? SummaryTokenBudget { get; init; }
-    internal bool CompactOlderTurns { get; init; }
+    internal string? SummaryEffort { get; init; }
+    internal int? SummaryThinkingTokens { get; init; }
 }
 public sealed record Instructions(string Text, string? Effort = null,
     IReadOnlyDictionary<string, string>? Tools = null,

@@ -100,7 +100,10 @@ internal sealed class TaskTrace(Guid id, ActionMode mode)
                 Append(activity.Kind, child: child);
                 break;
             case "context_preflight_blocked":
-                Append(activity.Kind, child: child, status: "blocked");
+                var blocked = trace?.Source is "protected_input" or "request_overhead" or "protected_history"
+                    or "history_projection" or "prepared_request" ? trace : null;
+                Append(activity.Kind, child: child, status: "blocked",
+                    span: blocked == null ? null : Span(blocked, "context_preflight", child, "blocked"));
                 break;
             case "approval_automatic":
                 var approved = activity.TraceCall ?? activity.Call;

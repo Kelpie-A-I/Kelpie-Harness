@@ -2,6 +2,7 @@ namespace Kelpie;
 
 public sealed class ContextOverflowException(string message) : IOException(message)
 {
+    public string? Reason { get; internal init; }
     public const string CannotFit = "The context does not fit without dropping protected material. " +
         "Shorten the latest input or tool output, or start a fresh session with the relevant evidence.";
 }
