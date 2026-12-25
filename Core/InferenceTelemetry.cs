@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 
 namespace Kelpie;
@@ -32,6 +33,9 @@ public sealed record InferenceMeasurement(string Kind, ModelIdentity Identity, s
 public static class InferenceTelemetry
 {
     private static readonly AsyncLocal<Action<ProviderRateLimits>?> CurrentQuota = new();
+    private static readonly ConditionalWeakTable<Exception, object> InterruptedProviders = new();
+
+    public static bool IsProviderInterruption(Exception error) => InterruptedProviders.TryGetValue(error, out _);
 
     public static void ReportRateLimits(ProviderRateLimits limits) => CurrentQuota.Value?.Invoke(limits);
 
@@ -72,6 +76,13 @@ public static class InferenceTelemetry
                     bool more;
                     CurrentQuota.Value = value => limits = value;
                     try { more = await stream.MoveNextAsync(); }
+                    catch (Exception error) when (error is HttpRequestException { StatusCode: null } or
+                        HttpIOException or EndOfStreamException or SocketException or IOException { InnerException: SocketException })
+                    {
+                        token.ThrowIfCancellationRequested();
+                        InterruptedProviders.GetValue(error, static _ => new object());
+                        throw;
+                    }
                     finally { CurrentQuota.Value = previous; }
                     if (!more) break;
                     var item = stream.Current;

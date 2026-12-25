@@ -54,6 +54,13 @@ selection. `reasoning` is optional. Set `readOnly` to true to prohibit mutations
 | cancel | Interrupt the active run, including an approval wait |
 | reply | Resolve one interaction by its ID |
 
+A model connection or stream that ends unexpectedly before completion returns
+HTTP 502 with the code `provider_response_interrupted` and a fixed message.
+No provider error body, endpoint or partial text is included. The Host does not
+replay the interrupted inference. Inspect history and completed tool results
+before explicitly continuing or sending a new turn. Client cancellation,
+context overflow and checkpoint I/O are not mapped to this error.
+
 For a question, show the text and submit the user's answer. For an approval,
 display the requested resource and offer explicit approve and deny controls.
 Only the exact string `approve` authorizes that interaction.
