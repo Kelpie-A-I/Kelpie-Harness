@@ -30,6 +30,7 @@ internal static class RetrievalCoverageChecks
     internal static async Task Run(Action<bool,string> check)
     {
         await FileCoverage(check);
+        await SemanticWireChecks.Run(check);
         foreach (int count in new[] { 1, 8, 16 })
         foreach (bool advisor in new[] { false, true })
         foreach (bool allNegative in new[] { false,true })

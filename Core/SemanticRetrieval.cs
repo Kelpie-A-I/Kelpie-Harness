@@ -4,7 +4,10 @@ namespace Kelpie;
 
 public sealed record RetrievalCandidate(string Id, string Text);
 public sealed record RetrievalMatch(string Id, double Confidence);
-public sealed record RetrievalResult(string Status, IReadOnlyList<RetrievalMatch> Matches, int Considered, string Source);
+public sealed record RetrievalResult(string Status, IReadOnlyList<RetrievalMatch> Matches, int Considered, string Source)
+{
+    public string? AssessmentIssue { get; init; }
+}
 
 public static class SemanticRetrieval
 {
@@ -41,7 +44,8 @@ public static class SemanticRetrieval
         if (exists == false)
         {
             string status = material.All(c => assessed.Yes(c.key) == false) ? "no_adequate_result" : "inconclusive";
-            return new(status, [], snapshot.Length, assessed.Source);
+            return new RetrievalResult(status, [], snapshot.Length, assessed.Source)
+                { AssessmentIssue = status == "inconclusive" ? assessed.Issue ?? "conflicting_judgments" : null };
         }
         var matches = material.Select((c, i) => (Key: c.key, Id: snapshot[i].Id, Order: i))
             .Where(c => assessed.Yes(c.Key) == true)
@@ -49,7 +53,9 @@ public static class SemanticRetrieval
             .OrderByDescending(c => c.Confidence).ThenBy(c => c.Order).Take(limit)
             .Select(c => new RetrievalMatch(c.Id, c.Confidence)).ToArray();
         if (exists == true && matches.Length != 0)
-            return new("answered", Array.AsReadOnly(matches), snapshot.Length, assessed.Source);
-        return new("inconclusive", [], snapshot.Length, assessed.Source);
+            return new RetrievalResult("answered", Array.AsReadOnly(matches), snapshot.Length, assessed.Source)
+                { AssessmentIssue = assessed.Issue };
+        return new RetrievalResult("inconclusive", [], snapshot.Length, assessed.Source)
+            { AssessmentIssue = assessed.Issue ?? "conflicting_judgments" };
     }
 }

@@ -79,12 +79,12 @@ internal static class SemanticFileSearch
         };
         if (paths.Count != 0 && candidates.Count == 0)
             return new(call.Id, true, JsonSerializer.Serialize(new { status = "inconclusive", considered = 0,
-                source = "unavailable", coverage, matches = Array.Empty<object>() })) { OutputOrigin = "workspace_search" };
+                source = "unavailable", assessmentIssue = "no_readable_previews", coverage, matches = Array.Empty<object>() })) { OutputOrigin = "workspace_search" };
         var ranked = await SemanticRetrieval.FindAsync(query, candidates, judge, limit,
             judge.Authorizes(sandbox.RetrievalDecisionProvider), token);
         var output = new
         {
-            status = ranked.Status, considered = ranked.Considered, source = ranked.Source, coverage,
+            status = ranked.Status, considered = ranked.Considered, source = ranked.Source, assessmentIssue = ranked.AssessmentIssue, coverage,
             matches = ranked.Matches.Select(m => new { path = paths[m.Id], confidence = m.Confidence })
         };
         return new(call.Id, true, JsonSerializer.Serialize(output)) { OutputOrigin = "workspace_search" };

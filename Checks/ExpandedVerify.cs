@@ -6,6 +6,8 @@ internal static class ExpandedVerify
     {
         using var bound=new CancellationTokenSource(TimeSpan.FromMinutes(4));var t=bound.Token;
         static void Output(object row)=>Console.WriteLine(JsonSerializer.Serialize(row));
+        if(args is ["--expanded-semantic-wire" or "--expanded-semantic-deadlines"])
+            return await SemanticWireChecks.Matrix(args[0].EndsWith("deadlines", StringComparison.Ordinal), t);
         if(args is ["--expanded-semantic-manifest"]){for(int i=0;i<128;i++)Output(ExpandedSemantic.Manifest(i));return 0;}
         if(args is ["--expanded-semantic",var n,var route,var mode]&&int.TryParse(n,out int id)&&id is >=0 and <128)
         {
