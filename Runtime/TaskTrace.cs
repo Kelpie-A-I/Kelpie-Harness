@@ -105,7 +105,8 @@ internal sealed class TaskTrace(Guid id, ActionMode mode)
                 break;
             case "context_summary_duplicate_blocked":
             case "context_summary_attempt_limit":
-                Append(activity.Kind, child: child, status: "blocked");
+                Append(activity.Kind, child: child, status: "blocked",
+                    span: trace == null ? null : Span(trace, "context_summary", child, "blocked"));
                 break;
             case "context_preflight_blocked":
                 var blocked = trace?.Source is "protected_input" or "request_overhead" or "protected_history"

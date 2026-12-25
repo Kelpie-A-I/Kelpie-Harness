@@ -147,6 +147,57 @@ internal static class ContextRefitChecks
         check(valid, $"Context refit {cap}/{seed}/{failure}: answer={answer ?? reason}, summary={all.Count}, charged length={usages}, primary={primaries.Count}, selection={advisor?.Selects}");
     }
 
+    private sealed class ChildRelay(HttpMessageHandler handler, Guid saved) : DelegatingHandler(handler)
+    {
+        private int parentCalls;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (Session.CurrentSubagentId != null) return base.SendAsync(request, token);
+            bool start = ++parentCalls == 1;
+            object delta = start
+                ? new { tool_calls = new[] { new { index = 0, id = "continue-child", type = "function",
+                    function = new { name = "subagent", arguments = JsonSerializer.Serialize(new { task = "Review retained notes", resume = saved }) } } } }
+                : new { content = "finished" };
+            var row = JsonSerializer.Serialize(new
+            {
+                choices = new[] { new { index = 0, delta, finish_reason = start ? "tool_calls" : "stop" } },
+                usage = new { prompt_tokens = 30, completion_tokens = 8 }
+            });
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                { Content = new StringContent("data: " + row + "\n\ndata: [DONE]\n\n", Encoding.UTF8, "text/event-stream") });
+        }
+    }
+
+    private static async Task ChildTrace(Action<bool,string> check, bool blocked)
+    {
+        Guid saved = Guid.NewGuid();
+        var wire = new Wire(1, blocked ? "length-every" : "length");
+        using var http = new HttpClient(new ChildRelay(wire, saved));
+        var conv = new Conversation("child-context-projection", Models(http), new Dictionary<string, ReadGrant>());
+        var state = conv.Agent.Capture();
+        var history = Enumerable.Range(0, 9).SelectMany(i => new Message[]
+            { new User("Private phase " + i), new Assistant($"EVIDENCE_7_{i} PRIVATE-CHILD-EVIDENCE " + new string((char)('a'+i), 2620), []) })
+            .Concat([new User("Last"), new Assistant("Preserve this legitimate note", [])]).ToArray();
+        conv.Agent.Restore(state with { Delegates = [new(saved, "review", "main", state with { Messages = history }, null)] });
+        var options = new TurnOptions(Model:"main", Skills:[], CodeMode:CodeExposure.Off, ContextTokenBudget:3700,
+            ReserveTokens:240, KeepRecentTokens:96, SummarizeOverflow:true, MaxSubagents:1, RetainSubagents:true)
+            { DecisionPolicy = new(Routing:"off", Context:new("generative",true)) };
+        await conv.RunAsync("Inspect the previous child", options);
+        var trace = conv.CaptureObservability().Tasks.Single();
+        var child = trace.Events.Single(e => e.Kind == "subagent_start").SubagentId;
+        var replanned = trace.Events.SingleOrDefault(e => e.Kind == "subagent_context_summary_replanned");
+        var refusal = trace.Events.SingleOrDefault(e => e.Kind == "subagent_context_preflight_blocked");
+        var r = conv.Agent.History.OfType<Result>().Single();
+        string safe = JsonSerializer.Serialize(trace);
+        check(child != null && replanned?.SubagentId == child && replanned?.Span is { Kind:"context_summary", Status:"replanned",
+            StartOffsetMs: >= 0, DurationMs: >= 0 } span && span.OwnerSubagentId == child && span.ParentId == child &&
+            (blocked ? !r.Success && refusal?.SubagentId == child && refusal?.Span is { Status:"blocked", Source:"history_projection" } refused &&
+                refused.OwnerSubagentId == child && refused.ParentId == child && wire.PrimaryViews.Count == 0 :
+                r.Success && refusal == null && wire.PrimaryViews.Count == 1) && wire.SummarySources.Count >= 2 &&
+            !safe.Contains("PRIVATE-CHILD-EVIDENCE",StringComparison.Ordinal) && !safe.Contains(Wire.Incomplete,StringComparison.Ordinal),
+            $"Child summary outcomes retain only their owner, parent and bounded status (blocked={blocked}, replanned={replanned!=null}, ref={refusal?.Span?.Source}, ok={r.Success}, requests={wire.SummarySources.Count})");
+    }
+
     private static async Task CallBudget(Action<bool,string> check, int count, int seed, string mode)
     {
         using var wire = new Wire(seed, mode, count);
@@ -225,6 +276,8 @@ internal static class ContextRefitChecks
 
     public static async Task Run(Action<bool,string> check)
     {
+        await ChildTrace(check, false);
+        await ChildTrace(check, true);
         foreach (var c in new[] { (false, 3072, false, false), (true, 3072, false, false),
             (true, 3072, true, false), (true, 3072, false, true), (true, 12000, false, false) })
             await ReuseFittingHandoff(check, c.Item1, c.Item2, c.Item3, c.Item4);
