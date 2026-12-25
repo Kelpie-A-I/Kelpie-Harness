@@ -67,6 +67,7 @@ if (args is ["--codex-quota-fixture", var quotaMode]) { await ExecutionTraceChec
 if (args is ["--overlays"]) { await OverlayChecks.Run(Check); return; }
 if (args is ["--credential-vault"]) { await CredentialVaultChecks.Run(Check); await VaultRequestChecks.Run(Check); return; }
 if (args is ["--credential-request-native"]) { await VaultRequestChecks.Native(Check); return; }
+if (args is ["--subagent-deadlines"]) { await SubagentChecks.Deadlines(Check); return; }
 if (args is ["--task-observability"]) { await TaskObservationChecks.Run(Check); return; }
 if (args is ["--context-usage"]) { await ContextUsageChecks.Run(Check); return; }
 if (args is ["--context-recovery"]) { await ContextRecoveryChecks.Run(Check); return; }
@@ -149,6 +150,7 @@ await Integration.Run(Check);
 await WindowChecks.Run(Check);
 await ContextUsageChecks.Run(Check);
 await SubagentChecks.Run(Check);
+await SubagentChecks.Deadlines(Check);
 await SubagentProfileChecks.Run(Check);
 await CredentialVaultChecks.Run(Check);
 await VaultRequestChecks.Run(Check);

@@ -537,7 +537,9 @@ Set `subagentDepth` from 1 (direct children only) to 4. Descendants
 share the root's delegation count and token budget. Only direct delegates
 with a write-eligible profile and current write permission are eligible for writes. `subagentTimeoutSeconds` optionally limits an
 assignment, including its queue time, to 1–3600 seconds. Cancellation
-is cooperative. `subagentRoles` maps up to 16 additional read-only role
+is cooperative. An expired assignment returns `Subagent timed out.` and ends its
+worker or queued handoff with `timed_out`; an explicit stop remains `cancelled`.
+Neither outcome automatically retries the assignment or rolls back earlier effects. `subagentRoles` maps up to 16 additional read-only role
 names to instructions. For example, use
 `{"subagentRoles":{"reviewTests":"Check assertion quality and coverage."}}`.
 

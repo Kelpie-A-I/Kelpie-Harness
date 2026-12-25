@@ -1,5 +1,6 @@
 using Kelpie;
 using Kelpie.Runtime;
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 
@@ -291,6 +292,107 @@ internal static class SubagentChecks
             {
                 check(!coordinator.CancelSubagent(id) && !coordinator.Running, background ? "Parent cancellation drains background delegates" : "Parent cancellation drains active delegates");
             }
+        }
+    }
+
+    public static async Task Deadlines(Action<bool, string> check)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = limit.Token;
+        await Task.WhenAll(StopRace(false), StopRace(true), StopRace(false, abortParent: true), QueuedDeadline());
+
+        async Task StopRace(bool explicitFirst, bool abortParent = false)
+        {
+            var started = new TaskCompletionSource<Guid>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var unwinding = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int attempts = 0;
+            var model = new Scenario(async (history, ct) =>
+            {
+                if (history.Last() is not User user) return [new Delta("done")];
+                if (user.Text == "coordinate") return [Delegate("slow", "review"), Delegate("peer", "review")];
+                if (user.Text == "peer") return [new Delta("healthy")];
+                Interlocked.Increment(ref attempts);
+                started.TrySetResult(Session.CurrentSubagentId!.Value);
+                try { await Task.Delay(Timeout.Infinite, ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    unwinding.TrySetResult();
+                    await release.Task.WaitAsync(token);
+                    throw;
+                }
+                return [];
+            });
+            var session = new Session(model, new Workspace(new Dictionary<string, ReadGrant>()));
+            var events = new ConcurrentQueue<Activity>();
+            using var watch = session.Subscribe(a => { events.Enqueue(a); return ValueTask.CompletedTask; });
+            var run = session.RunAsync("coordinate", new(MaxSubagents: 2, ParallelReads: true,
+                SubagentTimeoutSeconds: 1), token).ToArrayAsync(token).AsTask();
+            var id = await started.Task.WaitAsync(token);
+            try
+            {
+                if (explicitFirst) session.CancelSubagent(id);
+                await unwinding.Task.WaitAsync(token);
+                if (abortParent) session.Abort();
+                else if (explicitFirst) await Task.Delay(TimeSpan.FromMilliseconds(1250), token);
+                else session.CancelSubagent(id);
+            }
+            finally { release.TrySetResult(); }
+            if (abortParent)
+            {
+                bool cancelled = false;
+                try { await run; }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested) { cancelled = true; }
+                check(cancelled && attempts == 1 && events.Single(a => a.SubagentId == id && a.Kind == "subagent_end").Detail == "timed_out" &&
+                    !session.Running && session.ActiveSubagents.Count == 0,
+                    "A parent abort still propagates when a timed-out foreground child is draining");
+                return;
+            }
+            await run;
+            var outcome = explicitFirst ? "cancelled" : "timed_out";
+            var detail = explicitFirst ? "Subagent cancelled." : "Subagent timed out.";
+            check(session.History.OfType<Result>().ToArray() is [{ Success: false } failed, { Success: true } peer] &&
+                failed.Text == detail && peer.Text.Contains("healthy", StringComparison.Ordinal) && attempts == 1 &&
+                events.Single(a => a.SubagentId == id && a.Kind == "subagent_end").Detail == outcome &&
+                !session.Running && !session.CancelSubagent(id) && session.ActiveSubagents.Count == 0,
+                $"A {outcome} child keeps the first stop cause while both signals arrive; its sibling finishes without replay");
+        }
+
+        async Task QueuedDeadline()
+        {
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int calls = 0, queuedEnds = 0;
+            var model = new Scenario(async (history, ct) =>
+            {
+                if (history.Last() is not User user) return [new Delta("done")];
+                if (user.Text == "coordinate") return Enumerable.Range(0, 5)
+                    .Select(i => (ModelEvent)Delegate($"child-{i}", "review")).ToArray();
+                Interlocked.Increment(ref calls);
+                try { await Task.Delay(Timeout.Infinite, ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    await release.Task.WaitAsync(token);
+                    throw;
+                }
+                return [];
+            });
+            var session = new Session(model, new Workspace(new Dictionary<string, ReadGrant>()));
+            var active = new ConcurrentDictionary<Guid, bool>();
+            using var watch = session.Subscribe(a =>
+            {
+                if (a.SubagentId is Guid id && a.Kind == "subagent_start") active[id] = true;
+                if (a.SubagentId is Guid ended && a.Kind == "subagent_end" && !active.ContainsKey(ended) &&
+                    Interlocked.Increment(ref queuedEnds) == 2) release.TrySetResult();
+                return ValueTask.CompletedTask;
+            });
+            var run = session.RunAsync("coordinate", new(MaxSubagents: 5, ParallelReads: true,
+                SubagentTimeoutSeconds: 1), token).ToArrayAsync(token).AsTask();
+            try { await run; }
+            finally { release.TrySetResult(); }
+            var results = session.History.OfType<Result>().ToArray();
+            check(calls == 3 && queuedEnds == 2 && results.Length == 5 &&
+                results.All(r => !r.Success && r.Text == "Subagent timed out.") && session.ActiveSubagents.Count == 0,
+                "A queued deadline has no model attempt and neither it nor a running deadline strands the session");
         }
     }
 

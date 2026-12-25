@@ -7,7 +7,19 @@ public sealed partial class Session
 {
     internal const string DelegationHelp =
         "Delegate {task, role?, model?, resume?} to a temporary agent. Roles: explore (default), review, worker. Only worker can write when explicitly enabled.";
-    private readonly ConcurrentDictionary<Guid, CancellationTokenSource> children = new();
+    private enum ChildStopReason { None, Cancelled, TimedOut, Stalled }
+
+    private sealed class ChildCancellation : CancellationTokenSource
+    {
+        private int reason;
+        public ChildStopReason Reason => (ChildStopReason)Volatile.Read(ref reason);
+        public void Signal(ChildStopReason cause)
+        {
+            if (Interlocked.CompareExchange(ref reason, (int)cause, 0) == 0) Cancel();
+        }
+    }
+
+    private readonly ConcurrentDictionary<Guid, ChildCancellation> children = new();
     private readonly SemaphoreSlim readers = new(3);
     private readonly SemaphoreSlim serial = new(1);
     private readonly List<DelegateState> retained = [];
@@ -37,7 +49,7 @@ public sealed partial class Session
     public bool CancelSubagent(Guid id)
     {
         if (!children.TryGetValue(id, out var stop)) return false;
-        try { stop.Cancel(); return true; }
+        try { stop.Signal(ChildStopReason.Cancelled); return true; }
         catch (ObjectDisposedException) { return false; }
     }
 
@@ -162,9 +174,14 @@ public sealed partial class Session
         TurnOptions options, Completed? resume, CancellationToken parent)
     {
         Result Fail(string reason) => new(call.Id, false, reason);
-        using var stop = CancellationTokenSource.CreateLinkedTokenSource(parent);
+        using var stop = new ChildCancellation();
+        using var relay = parent.UnsafeRegister(static value =>
+            ((ChildCancellation)value!).Signal(ChildStopReason.Cancelled), stop);
+        using var deadline = options.SubagentTimeoutSeconds is int seconds
+            ? new CancellationTokenSource(TimeSpan.FromSeconds(seconds)) : null;
+        using var timer = deadline?.Token.UnsafeRegister(static value =>
+            ((ChildCancellation)value!).Signal(ChildStopReason.TimedOut), stop) ?? default;
         var owner = coordinator ?? this;
-        if (options.SubagentTimeoutSeconds is int seconds) stop.CancelAfter(TimeSpan.FromSeconds(seconds));
         var gate = options.AllowSubagentWrites ? serial : readers;
         var previous = currentChild.Value;
         var trace = new ExecutionTrace(id, ExecutionTrace.Current, ParentSubagent: previous,
@@ -174,7 +191,7 @@ public sealed partial class Session
         team?.Open(id.ToString());
         owner.children[id] = stop;
         string status = "failed";
-        bool entered = false, stalled = false;
+        bool entered = false;
         (string Name, string Input, string Error)? previousFailure = null;
         int repetitions = 0;
         try
@@ -233,11 +250,7 @@ public sealed partial class Session
                         var current = (operation.Name, operation.Resource, outcome.Text);
                         repetitions = previousFailure == current ? repetitions + 1 : 1;
                         previousFailure = current;
-                        if (repetitions >= 3)
-                        {
-                            stalled = true;
-                            stop.Cancel();
-                        }
+                        if (repetitions >= 3) stop.Signal(ChildStopReason.Stalled);
                     }
                 }
                 if (activity.Kind.StartsWith("subagent_", StringComparison.Ordinal))
@@ -291,14 +304,15 @@ public sealed partial class Session
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
-            if (stalled)
+            var (outcome, detail) = stop.Reason switch
             {
-                status = "stalled";
-                return Fail("Subagent stopped after three identical consecutive tool failures.");
-            }
-            status = "cancelled";
+                ChildStopReason.Stalled => ("stalled", "Subagent stopped after three identical consecutive tool failures."),
+                ChildStopReason.TimedOut => ("timed_out", "Subagent timed out."),
+                _ => ("cancelled", "Subagent cancelled.")
+            };
+            status = outcome;
             if (call.Name == "subagent") parent.ThrowIfCancellationRequested();
-            return Fail("Subagent cancelled.");
+            return Fail(detail);
         }
         catch (Exception ex) when (call.Name == "subagent_start")
         {
