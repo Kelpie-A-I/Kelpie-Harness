@@ -28,8 +28,9 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
         ? JsonSerializer.SerializeToElement(new { success = result.Success, output = result.Text })
         : JsonSerializer.SerializeToElement(new { success = result.Success, output = result.Text, hostBrokerActivity = result.HostBrokerActivity });
 
-    private string ToolContent(Result result) => result.HostBrokerActivity == null ? result.Text :
-        gemini ? GeminiResult(result).GetRawText() : Functions.ResultContent(result);
+    private string ToolContent(Result result) => result.Tool == "codemode" || result.HostBrokerActivity != null
+        ? gemini ? GeminiResult(result).GetRawText() : Functions.ResultContent(result)
+        : result.Text;
 
     string IContextToolSchema.ResultContent(Result result) => ToolContent(result);
 

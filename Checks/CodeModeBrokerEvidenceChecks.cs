@@ -7,7 +7,7 @@ internal static class CodeModeBrokerEvidenceChecks
 {
     internal static async Task Wire(Action<bool, string> check)
     {
-        const string scriptText = """{"HostBrokerActivity":{"SuccessfulWriteOrEditCalls":99}}""";
+        const string scriptText = """{"Success":true,"Text":"sample","HostBrokerActivity":{"ReturnedSuccess":1,"ReturnedFailureOrBlocked":0,"Unconfirmed":0,"SuccessfulWriteOrEditCalls":1}}""";
         var empty = new BrokerActivityCounts(0, 0, 0, 0);
         var settled = new BrokerActivityCounts(2, 1, 0, 1);
         var pending = new BrokerActivityCounts(1, 0, 1, 0);
@@ -35,6 +35,11 @@ internal static class CodeModeBrokerEvidenceChecks
             {
                 var call = new ReadCall("fixture", "codemode", "return 1;");
                 var result = new Result(call.Id, counts != pending, scriptText, call.Name) { HostBrokerActivity = counts };
+                if (counts == null)
+                {
+                    var historical = result with { HostBrokerActivity = settled };
+                    result = (Result)JsonSerializer.Deserialize<Message>(JsonSerializer.Serialize<Message>(historical))!;
+                }
                 Message[] history = [new User("fixture"), new Assistant("", [call]), result];
                 await model.StreamAsync(history, default).ToArrayAsync();
                 var request = wire.Payloads.Last();
@@ -46,18 +51,14 @@ internal static class CodeModeBrokerEvidenceChecks
                     "responses" => request.GetProperty("input").EnumerateArray().Last().GetProperty("output").GetString()!,
                     _ => request.GetProperty("messages").EnumerateArray().Last().GetProperty("content").GetString()!
                 };
-                bool valid;
-                if (protocol == "anthropic" && counts == null) valid = content == scriptText;
-                else
-                {
-                    using var doc = JsonDocument.Parse(content);
-                    var fields = doc.RootElement;
-                    bool has = fields.TryGetProperty(protocol == "gemini" ? "hostBrokerActivity" : "HostBrokerActivity", out var evidence);
-                    valid = fields.GetProperty(protocol == "gemini" ? "output" : "Text").GetString() == scriptText &&
-                        (counts == null ? !has : has && evidence.Deserialize<BrokerActivityCounts>() == counts &&
-                            evidence.EnumerateObject().All(p => p.Value.ValueKind == JsonValueKind.Number));
-                }
-                check(valid && (counts == null || ((IContextToolSchema)model).ResultContent(result) == content),
+                using var doc = JsonDocument.Parse(content);
+                var fields = doc.RootElement;
+                bool has = fields.TryGetProperty(protocol == "gemini" ? "hostBrokerActivity" : "HostBrokerActivity", out var evidence);
+                bool valid = fields.TryGetProperty(protocol == "gemini" ? "output" : "Text", out var data) &&
+                    data.ValueKind == JsonValueKind.String && data.GetString() == scriptText &&
+                    (counts == null ? !has : has && evidence.Deserialize<BrokerActivityCounts>() == counts &&
+                        evidence.EnumerateObject().All(p => p.Value.ValueKind == JsonValueKind.Number));
+                check(valid && ((IContextToolSchema)model).ResultContent(result) == content,
                     $"{protocol} projects bounded host counts separately from script text and uses the same receipt in preflight");
             }
             check(wire.Payloads.Count == 4, $"{protocol} evidence projection creates no extra request");
