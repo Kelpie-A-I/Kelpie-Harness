@@ -129,13 +129,14 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
         Usage? reportedUsage = null;
         bool canonical = true;
         var inputAgreement = new InputAgreement();
+        var limitReceipt = new OutputLimitReceipt();
         while (await reader.ReadLineAsync(token) is { } line)
         {
             if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
             var data = line[5..].Trim();
             if (data == "[DONE]")
             {
-                if (finish == "length" && calls.Count == 0) throw new ContextOverflowException("Generation reached its limit.") { OutputLimit = canonical };
+                if (finish == "length" && calls.Count == 0) throw new ContextOverflowException("Generation reached its limit.") { OutputLimit = canonical && limitReceipt.Complete };
                 bool canonicalCode = canonical && calls.Count == 1 && calls.TryGetValue(0, out var candidate) &&
                     !candidate.IdentityChanged && candidate.SawFunctionType && candidate.Name == "codemode" &&
                     candidate.Id is { Length: > 0 and <= 256 } candidateId &&
@@ -164,10 +165,13 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
 
             using var chunk = JsonDocument.Parse(data);
             canonical &= !DuplicateFields(chunk.RootElement);
+            long frameOutput = -1;
             if (chunk.RootElement.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
             {
                 long inputTokens = CacheUsage.ReadCount(usage, "prompt_tokens");
                 long outputTokens = CacheUsage.ReadCount(usage, "completion_tokens");
+                frameOutput = outputTokens;
+                limitReceipt.Observe(usage, "prompt_tokens", "completion_tokens", inputTokens, outputTokens);
                 if (inputTokens >= 0 || outputTokens >= 0)
                 {
                     long knownOutput = outputTokens >= 0 ? outputTokens : reportedUsage?.OutputTokens ?? -1;
@@ -183,6 +187,8 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
                     reportUsage(reportedUsage);
                 }
             }
+            else if (usage.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)) limitReceipt.Disqualify();
+            if (finish == "length") limitReceipt.MarkTerminal(frameOutput);
             ContextErrors.Check(chunk.RootElement);
             if (!chunk.RootElement.TryGetProperty("choices", out var choices)) continue;
             if (choices.GetArrayLength() == 0) continue;
@@ -192,8 +198,11 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
                     choiceIndex.TryGetInt32(out int selectedChoice) && selectedChoice == 0);
             if (finish != null) throw new InvalidDataException("Data after finish.");
             if (choice.TryGetProperty("finish_reason", out var reason)) finish = reason.GetString();
+            if (finish == "length") limitReceipt.MarkTerminal(frameOutput);
             var delta = choice.GetProperty("delta");
             canonical &= !DuplicateFields(delta);
+            if (delta.TryGetProperty("function_call", out var legacyCall) && legacyCall.ValueKind != JsonValueKind.Null)
+                limitReceipt.Disqualify();
             if (delta.TryGetProperty("content", out var content) && content.GetString() is { } text)
                 yield return new Delta(text);
             if (!delta.TryGetProperty("tool_calls", out var batch) || batch.ValueKind == JsonValueKind.Null)

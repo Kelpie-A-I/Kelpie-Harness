@@ -26,6 +26,19 @@ public sealed class Ollama(HttpClient client, string model, Uri? endpoint = null
         _ => throw new InvalidDataException()
     };
 
+    private static bool Unique(JsonElement value, string first, string second, string? third = null)
+    {
+        int seen = 0;
+        foreach (var property in value.EnumerateObject())
+        {
+            int key = property.NameEquals(first) ? 1 : property.NameEquals(second) ? 2 :
+                third != null && property.NameEquals(third) ? 4 : 0;
+            if ((seen & key) != 0) return false;
+            seen |= key;
+        }
+        return true;
+    }
+
     public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
         [EnumeratorCancellation] CancellationToken token)
     {
@@ -46,12 +59,18 @@ public sealed class Ollama(HttpClient client, string model, Uri? endpoint = null
         await ContextErrors.CheckAsync(response, token);
         using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(token));
         List<ReadCall> batch = [];
+        var limitReceipt = new OutputLimitReceipt();
+        bool unambiguous = true;
         while (await reader.ReadLineAsync(token) is { } line)
         {
             using var document = JsonDocument.Parse(line);
             var root = document.RootElement;
             ContextErrors.Check(root);
             var message = root.GetProperty("message");
+            unambiguous &= Unique(root, "done", "done_reason", "message") && Unique(message, "content", "tool_calls");
+            long input = CacheUsage.ReadCount(root, "prompt_eval_count");
+            long output = CacheUsage.ReadCount(root, "eval_count");
+            limitReceipt.Observe(root, "prompt_eval_count", "eval_count", input, output);
             if (message.GetProperty("content").GetString() is { Length: > 0 } text)
                 yield return new Delta(text);
             if (message.TryGetProperty("tool_calls", out var calls))
@@ -66,8 +85,6 @@ public sealed class Ollama(HttpClient client, string model, Uri? endpoint = null
             }
             if (root.GetProperty("done").GetBoolean())
             {
-                long input = CacheUsage.ReadCount(root, "prompt_eval_count");
-                long output = CacheUsage.ReadCount(root, "eval_count");
                 if (input >= 0 || output >= 0)
                 {
                     long? generation = root.TryGetProperty("eval_duration", out var duration) &&
@@ -77,7 +94,9 @@ public sealed class Ollama(HttpClient client, string model, Uri? endpoint = null
                 }
                 if (root.TryGetProperty("done_reason", out var reason) && reason.GetString() == "length")
                 {
-                    if (batch.Count == 0) throw new ContextOverflowException("Generation reached its limit.") { OutputLimit = true };
+                    limitReceipt.MarkTerminal(output);
+                    if (batch.Count == 0) throw new ContextOverflowException("Generation reached its limit.")
+                        { OutputLimit = unambiguous && limitReceipt.Complete && input >= 0 };
                     throw new InvalidDataException("Truncated response.");
                 }
                 foreach (var call in batch) yield return new Request(call);

@@ -27,3 +27,39 @@ internal static class CacheUsage
         return field.ValueKind == JsonValueKind.Number && field.TryGetInt64(out count) && count >= 0 && count <= input;
     }
 }
+
+internal struct OutputLimitReceipt
+{
+    private long? input, lastOutput, finalOutput;
+    private bool ambiguous;
+
+    internal void Observe(JsonElement usage, string inputField, string outputField, long inputTokens, long outputTokens)
+    {
+        int inputs = 0, outputs = 0;
+        foreach (var field in usage.EnumerateObject())
+        {
+            if (field.NameEquals(inputField)) inputs++;
+            if (field.NameEquals(outputField)) outputs++;
+        }
+        ambiguous |= inputs > 1 || outputs > 1 || inputs != 0 && inputTokens < 0 || outputs != 0 && outputTokens < 0;
+        if (inputTokens >= 0)
+        {
+            ambiguous |= input.HasValue && input.Value != inputTokens;
+            input = inputTokens;
+        }
+        if (outputTokens >= 0)
+        {
+            ambiguous |= lastOutput > outputTokens || finalOutput.HasValue && finalOutput.Value != outputTokens;
+            lastOutput = outputTokens;
+        }
+    }
+
+    internal void Disqualify() => ambiguous = true;
+
+    internal void MarkTerminal(long outputTokens)
+    {
+        if (outputTokens >= 0) finalOutput = outputTokens;
+    }
+
+    internal bool Complete => !ambiguous && input.HasValue && finalOutput > 0 && finalOutput == lastOutput;
+}

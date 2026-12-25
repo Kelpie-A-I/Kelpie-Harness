@@ -56,6 +56,12 @@ internal static class ContextRefitChecks
                     var markers = Regex.Matches(source, @"EVIDENCE_\d+_\d+").Select(m => m.Value).Distinct();
                     s = Text(string.Join(" ", markers)) + Finish("stop") + Receipt(130, 15);
                 }
+                if (failure == "partial-before-more" && SummarySources.Count == 1)
+                    s = Text(Incomplete) + Receipt(100,768) + Text("-additional-generated-output") + Finish("length");
+                if (failure == "duplicate-counters" && SummarySources.Count == 1)
+                    s = Text(Incomplete) + Finish("length") + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"prompt_tokens\":100,\"completion_tokens\":768}}\n\n";
+                if (failure == "length-same-frame" && SummarySources.Count == 1)
+                    s = Text(Incomplete) + Chunk(new { choices = new[] { new {delta = new { }, finish_reason="length"}},usage=new {prompt_tokens=100,completion_tokens=768} });
             }
             else
             {
@@ -135,7 +141,7 @@ internal static class ContextRefitChecks
             all.All(s => !s.Contains(Wire.Incomplete,StringComparison.Ordinal));
         bool replanned = trace.Events.Any(e => e.Kind == "context_summary_replanned" && e.Status == "replanned" &&
             e.Span is { StartOffsetMs: >= 0, DurationMs: >= 0, Kind: "context_summary" });
-        if (failure == "length")
+        if (failure is "length" or "length-same-frame")
             valid &= answer == "verified" && all.Count is >= 2 and <= 4 && smaller && replanned && usages == 1 &&
                 primaries.Count == 1 && evidence.All(m => primaries[0].Contains(m,StringComparison.Ordinal)) &&
                 !primaries[0].Contains(Wire.Incomplete,StringComparison.Ordinal);
@@ -278,12 +284,13 @@ internal static class ContextRefitChecks
     {
         await ChildTrace(check, false);
         await ChildTrace(check, true);
+        await OutputLimitReceiptChecks.Run(check);
         foreach (var c in new[] { (false, 3072, false, false), (true, 3072, false, false),
             (true, 3072, true, false), (true, 3072, false, true), (true, 12000, false, false) })
             await ReuseFittingHandoff(check, c.Item1, c.Item2, c.Item3, c.Item4);
         foreach (int cap in new[]{2048,2560,3072,3700,4096,6144})
             for (int seed=0;seed<16;seed++) await Refit(check, cap, seed, "length");
-        foreach (string failure in new[]{"length-every","malformed","filtered","missing","ambiguous","conflict"})
+        foreach (string failure in new[]{"length-every","malformed","filtered","missing","ambiguous","conflict","partial-before-more","duplicate-counters","length-same-frame"})
             foreach (int cap in new[]{2048,3700}) await Refit(check,cap,3,failure);
         for (int count=1; count<=8; count++)
             for (int seed=0;seed<8;seed++)
