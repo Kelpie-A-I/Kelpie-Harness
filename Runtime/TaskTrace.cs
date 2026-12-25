@@ -99,6 +99,9 @@ internal sealed class TaskTrace(Guid id, ActionMode mode)
             case "subagent_worktree":
                 Append(activity.Kind, child: child);
                 break;
+            case "context_preflight_blocked":
+                Append(activity.Kind, child: child, status: "blocked");
+                break;
             case "approval_automatic":
                 var approved = activity.TraceCall ?? activity.Call;
                 Append("approval_automatic", tool: Tool(approved?.Name), child: child, status: "approved",

@@ -5,7 +5,7 @@ using System.Text.Json;
 
 namespace Kelpie.Providers;
 
-internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, string key, bool gemini, CachePolicy cache) : ILanguageModel, IToolChoiceProvider
+internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, string key, bool gemini, CachePolicy cache) : ILanguageModel, IFunctionSchemaModel, IToolChoiceProvider
 {
     public bool SupportsToolChoice => gemini || cache.Strategy != CacheStrategy.Ephemeral;
     public bool SupportsSyntheticToolCalls => !gemini && SupportsToolChoice;

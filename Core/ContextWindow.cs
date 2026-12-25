@@ -41,10 +41,11 @@ internal static class ContextWindow
     {
         if (boundaries.Length == 0) return 0;
         long size = 0;
+        var pricing = new ContextPricing(null);
         int j = boundaries.Length - 1;
         for (int i = messages.Length - 1; i >= boundaries[0]; i--)
         {
-            size += Compaction.Estimate([messages[i]]);
+            size += pricing.Measure([messages[i]]).Total;
             if (i != boundaries[j]) continue;
             if (size >= target || j == 0) return i;
             j--;

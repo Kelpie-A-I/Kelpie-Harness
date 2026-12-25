@@ -2,6 +2,16 @@ using System.Text.Json;
 
 namespace Kelpie;
 
+internal interface IFunctionSchemaModel : IContextToolSchema
+{
+    long IContextToolSchema.Framing(Instructions guide) => Functions.Framing(guide);
+}
+
+internal interface IJsonResultModel : IFunctionSchemaModel
+{
+    string IContextToolSchema.ResultContent(Result result) => Functions.ResultContent(result);
+}
+
 internal static class Functions
 {
     public static object[] Definitions(IReadOnlyList<Message> history)
@@ -53,6 +63,22 @@ internal static class Functions
             };
         }).ToArray();
     }
+
+    internal static long Framing(Instructions guide)
+    {
+        long tokens = 0;
+        foreach (var definition in Definitions([guide]))
+        {
+            var function = JsonSerializer.SerializeToElement(definition).GetProperty("function");
+            if (guide.Tools == null)
+                tokens += ContextPricing.Text(function.GetProperty("name").GetString()).Tokens +
+                    ContextPricing.Text(function.GetProperty("description").GetString()).Tokens;
+            tokens += 8 + ContextPricing.Text(function.GetProperty("parameters").GetRawText()).Tokens;
+        }
+        return tokens;
+    }
+
+    internal static string ResultContent(Result result) => JsonSerializer.Serialize(new { result.Success, result.Text });
 
     public static object Encode(ReadCall call) => call.Name switch
     {

@@ -48,6 +48,7 @@ public sealed record ModelProfile(ILanguageModel Provider, bool Automatic = fals
     bool SupportsReasoning = false, IReadOnlyList<string>? Efforts = null,
     IReadOnlyDictionary<string, int>? ThinkingBudgets = null)
 {
+    internal IContextToolSchema? ContextSchema { get; init; } = Provider as IContextToolSchema;
     public CachePolicy Cache { get; init; } = new();
     public ModelIdentity? Identity { get; init; }
     public bool? SupportsImages { get; init; }

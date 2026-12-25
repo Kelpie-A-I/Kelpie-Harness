@@ -27,7 +27,10 @@ public sealed record InferenceMeasurement(string Kind, ModelIdentity Identity, s
     long? InputTokens, long? OutputTokens, long? CacheReadTokens = null, long? CacheWriteTokens = null,
     long? UnreportedCacheInput = null, decimal? ReportedUsd = null, decimal? EstimatedUsd = null,
     ProviderRateLimits? RateLimits = null, ResponseTiming? ResponseTiming = null, DecisionWork? DecisionWork = null,
-    string? Purpose = null, string? ReasoningEffort = null);
+    string? Purpose = null, string? ReasoningEffort = null)
+{
+    public InputForecast? Preflight { get; init; }
+}
 
 public static class InferenceTelemetry
 {
@@ -50,7 +53,10 @@ public static class InferenceTelemetry
     {
         internal ILanguageModel Inner => inner;
 
-        public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
+        public IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history, CancellationToken token) =>
+            StreamAsync(history, null, token);
+
+        internal async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history, InputForecast? forecast,
             [EnumeratorCancellation] CancellationToken token)
         {
             var time = clock ?? TimeProvider.System;
@@ -118,7 +124,7 @@ public static class InferenceTelemetry
                 var measurement = new InferenceMeasurement("llm", identity, status,
                     (long)time.GetElapsedTime(started).TotalMilliseconds, input, output, read, written, unreported,
                     RateLimits: limits, ResponseTiming: timing, Purpose: instruction?.TracePurpose ?? "response",
-                    ReasoningEffort: instruction?.Effort);
+                    ReasoningEffort: instruction?.Effort) { Preflight = forecast };
                 await report(new("inference", Inference: measurement)
                 { Trace = trace with { Ended = Stopwatch.GetTimestamp(), OutputCalls = outputCalls,
                     Source = complete && rejectedArguments && !token.IsCancellationRequested ? CodeModeHelp.InvalidArgumentsSource : null } });

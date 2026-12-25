@@ -3,8 +3,10 @@ using System.Text;
 
 namespace Kelpie.Providers;
 
-internal sealed class ProtectedModel(ILanguageModel inner) : ILanguageModel, IToolChoiceProvider
+internal sealed class ProtectedModel(ILanguageModel inner) : ILanguageModel, IContextToolSchema, IToolChoiceProvider
 {
+    long IContextToolSchema.Framing(Instructions guide) => (inner as IContextToolSchema)?.Framing(guide) ?? 0;
+    string IContextToolSchema.ResultContent(Result result) => (inner as IContextToolSchema)?.ResultContent(result) ?? result.Text;
     public bool SupportsToolChoice => inner is IToolChoiceProvider { SupportsToolChoice: true };
     public bool SupportsSyntheticToolCalls => inner is not IToolChoiceProvider || ((IToolChoiceProvider)inner).SupportsSyntheticToolCalls;
 

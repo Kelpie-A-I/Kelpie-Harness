@@ -9,7 +9,7 @@ namespace Kelpie.Providers;
 public sealed class Chat(HttpClient client, Uri endpoint, string model, string? key = null,
     Func<CancellationToken, Task<string>>? resolveKey = null, bool useCacheId = false,
     string? budgetField = null, bool includeUsage = false, bool commandCode = false,
-    bool acceptForcedStop = false) : ILanguageModel, IToolChoiceProvider
+    bool acceptForcedStop = false) : ILanguageModel, IJsonResultModel, IToolChoiceProvider
 {
     public bool SupportsToolChoice => !commandCode && !endpoint.IsLoopback;
     private static object Encode(Message message) => message switch
@@ -33,7 +33,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
         },
         Assistant answer => new { role = "assistant", content = answer.Text },
         Result result => new { role = "tool", tool_call_id = result.Id,
-            content = JsonSerializer.Serialize(new { result.Success, result.Text }) },
+            content = Functions.ResultContent(result) },
         _ => throw new InvalidDataException()
     };
 

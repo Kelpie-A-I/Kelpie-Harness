@@ -8,6 +8,9 @@ public sealed record ContextUsage(long RequestNumber, string Model, int? Capacit
     int ReservedOutputTokens, IReadOnlyDictionary<string, ContextAllocation> Categories, long EstimatedSubtotalTokens,
     bool HasUnpricedContent, long? ReportedInputTokens)
 {
+    public long? StructuralInputTokens { get; init; }
+    public long? PreflightInputTokens { get; init; }
+    public string? PreflightSource { get; init; }
     public ContextAllocation Occupied => ReportedInputTokens is long actual ? Allocation(actual, "reported") :
         HasUnpricedContent ? Allocation(null, "unknown") : Allocation(EstimatedSubtotalTokens, "estimated");
     public string CategoryAllocationStatus => ReportedInputTokens < EstimatedSubtotalTokens ? "exceedsReportedInput" :
