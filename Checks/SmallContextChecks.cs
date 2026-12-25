@@ -350,10 +350,17 @@ internal static class SmallContextChecks
         check(model.Count == 2 && receipts == 2 && safe is { Through: 2 } && safe.Notes.Contains(Mark) &&
             !safe.Notes.Contains(Paid) && first.Contains(history[3]) && first.Contains(history[4]) && first.Contains(history[5]),
             "A later oversized update retains only a previously fitted complete prefix and the untouched remaining evidence");
-        var second = await compaction.ProjectAsync(history, "preserve receipts", options, null, model, Bill, default, Price, Price);
+        int blocked = 0;
+        var second = await compaction.ProjectAsync(history, "preserve receipts", options, null, model, Bill, default,
+            Price, Price, () => { blocked++; return Task.CompletedTask; });
+        check(model.Count == 2 && receipts == 2 && blocked == 1 && second.SequenceEqual(first) &&
+            compaction.Rolling.Capture(history.Length, true) == safe,
+            "A later unchanged projection preserves the last valid boundary without replaying the rejected summary");
+        var changed = await compaction.ProjectAsync(history, "preserve receipts", options with { SummaryTokenBudget = 1450 },
+            null, model, Bill, default, Price, Price);
         var final = compaction.Rolling.Capture(history.Length, true);
         check(model.Count == 3 && receipts == 3 && final is { Through: 4 } && final.Notes.Contains(Mark) && final.Notes.Contains(Paid) &&
-            second.Contains(history[4]) && second.Contains(history[5]), "A later projection resumes from the last valid boundary, not the rejected fragment");
+            changed.Contains(history[4]) && changed.Contains(history[5]), "A genuinely expanded auxiliary allowance resumes from the last valid boundary");
     }
 
     private sealed class ImageLedger : ILanguageModel

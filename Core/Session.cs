@@ -595,7 +595,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     };
                     var projected = await compaction.ProjectAsync(history, prompt, contextOptions, selector, profile.Provider,
                         u => EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(u), ModelKey: name, Measured: u)),
-                        token, HistoryCost, candidate => pricing.Measure(candidate).Total);
+                        token, HistoryCost, candidate => pricing.Measure(candidate).Total,
+                        () => EmitAsync(new("context_summary_duplicate_blocked")));
                     var request = BuildRequest(guide, projected);
                     if (Price(request) > limit)
                     {

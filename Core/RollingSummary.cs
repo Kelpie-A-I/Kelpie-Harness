@@ -1,9 +1,12 @@
 using System.Text.Json;
 using System.Text;
+using System.Security.Cryptography;
 
 namespace Kelpie;
 
 public sealed record ContextHandoff(ModelIdentity Identity, int Through, string Notes);
+public sealed record ContextSummaryAttempt(int Start, string Fingerprint);
+public sealed record ContextSummaryAttempts(int Version, ModelIdentity Identity, ContextSummaryAttempt[] Attempts);
 
 internal sealed class RollingSummary
 {
@@ -15,6 +18,34 @@ internal sealed class RollingSummary
     private int pendingHistoryLength;
     private bool pendingRecovered;
     private const int MaxUpdates = 4;
+    internal const int MaxAttempts = 64;
+    private readonly List<ContextSummaryAttempt> attempts = [];
+    private ContextSummaryAttempts? stagedAttempts;
+
+    internal ContextSummaryAttempts? CaptureAttempts() => stagedAttempts ??
+        (Known(selected) && attempts.Count > 0 ? new(1, selected!, attempts.ToArray()) : null);
+
+    internal void StageAttempts(ContextSummaryAttempts? saved, Message[] history)
+    {
+        stagedAttempts = null;
+        if (saved is not { Version: 1, Attempts.Length: > 0 and <= MaxAttempts } || !Known(saved.Identity)) return;
+        var boundaries = ContextWindow.Boundaries(history);
+        if (saved.Attempts.Any(a => a is not { Start: >= 0, Fingerprint.Length: 64 } ||
+            a.Start >= history.Length || a.Start != 0 && Array.BinarySearch(boundaries, a.Start) < 0 ||
+            !a.Fingerprint.All(c => char.IsAsciiDigit(c) || c is >= 'A' and <= 'F')) ||
+            saved.Attempts.Select(a => a.Fingerprint).Distinct(StringComparer.Ordinal).Count() != saved.Attempts.Length) return;
+        stagedAttempts = saved with { Attempts = saved.Attempts.ToArray() };
+    }
+
+    private static string Fingerprint(Message[] request)
+    {
+        var guide = (Instructions)request[0];
+        var data = (User)request[1];
+        return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+            new { guide.Text, guide.Effort, guide.ThinkingTokens, data.PromptText })));
+    }
+
+    private bool AlreadyAttempted(string fingerprint) => attempts.Any(a => a.Fingerprint == fingerprint);
 
     internal ContextHandoff? Capture(int historyLength, bool retain)
     {
@@ -54,10 +85,21 @@ internal sealed class RollingSummary
         var actual = RunBudget.Identity(model);
         if (!ReferenceEquals(source, actual) || selected != identity)
         {
-            if (source != null) pending = null;
+            if (source != null)
+            {
+                pending = null;
+                stagedAttempts = null;
+                attempts.Clear();
+            }
             source = actual;
             selected = identity;
             ClearActive();
+        }
+        if (stagedAttempts != null)
+        {
+            if (Known(identity) && stagedAttempts.Identity == identity)
+                attempts.AddRange(stagedAttempts.Attempts);
+            stagedAttempts = null;
         }
         var saved = PendingFor(history.Length);
         if (saved != null && (!Known(identity) || saved.Identity != identity ||
@@ -100,6 +142,8 @@ internal sealed class RollingSummary
         {
             source = identity;
             selected = null;
+            stagedAttempts = null;
+            attempts.Clear();
             through = 0;
             notes = "";
         }
@@ -142,7 +186,7 @@ internal sealed class RollingSummary
 
     internal async Task<Message[]> ProjectAsync(Message[] history, string objective, TurnOptions options, ILanguageModel model,
         int[] boundaries, int cut, int target, Message[] current, Func<Usage, Task> usage, CancellationToken token,
-        Func<Message[], long> historyCost, Func<Message[], long>? summaryCost)
+        Func<Message[], long> historyCost, Func<Message[], long>? summaryCost, Func<Task>? replayBlocked)
     {
         int budget = options.ContextTokenBudget;
         long initial = historyCost(current);
@@ -174,12 +218,21 @@ internal sealed class RollingSummary
         string previous = notes, bestNotes = notes;
         var best = current;
         long bestCost = initial;
+        bool suppressionReported = false;
+        async Task Suppressed()
+        {
+            if (suppressionReported) return;
+            suppressionReported = true;
+            if (replayBlocked != null) await replayBlocked();
+        }
         try
         {
             for (int update = 0; start < cut && update < MaxUpdates; update++)
             {
+                if (attempts.Count >= MaxAttempts) { await Suppressed(); break; }
                 int boundary = start;
                 Message[]? request = null;
+                string? fingerprint = null;
                 int allowance = ceiling;
                 var rows = new StringBuilder();
                 for (int i = start; i < cut; i++)
@@ -202,16 +255,18 @@ internal sealed class RollingSummary
                     var candidate = Build(ceiling);
                     if (Fits(candidate, ceiling))
                     {
+                        string key = Fingerprint(candidate);
+                        if (AlreadyAttempted(key)) { await Suppressed(); continue; }
                         boundary = i + 1;
                         request = candidate;
+                        fingerprint = key;
                         continue;
                     }
                     if (request != null) break;
                     int low = 48, high = ceiling - 1;
                     if (high < low) break;
-                    var smallest = Build(low);
-                    if (!Fits(smallest, low)) break;
-                    request = smallest;
+                    var fitting = Build(low);
+                    if (!Fits(fitting, low)) break;
                     while (low < high)
                     {
                         int middle = low + (high - low + 1) / 2;
@@ -219,15 +274,21 @@ internal sealed class RollingSummary
                         if (Fits(candidate, middle))
                         {
                             low = middle;
-                            request = candidate;
+                            fitting = candidate;
                         }
                         else high = middle - 1;
                     }
+                    string reducedKey = Fingerprint(fitting);
+                    if (AlreadyAttempted(reducedKey)) { await Suppressed(); continue; }
+                    request = fitting;
+                    fingerprint = reducedKey;
                     allowance = low;
                     boundary = i + 1;
                     break;
                 }
-                if (request == null) break;
+                if (request == null || fingerprint == null) break;
+                deadline.Token.ThrowIfCancellationRequested();
+                attempts.Add(new(start, fingerprint));
                 int maxBytes = allowance * 4;
 
                 var summary = new StringBuilder();
@@ -259,7 +320,11 @@ internal sealed class RollingSummary
             e is IOException or HttpRequestException or JsonException or OperationCanceledException or InvalidDataException)
         { }
         token.ThrowIfCancellationRequested();
-        if (bestEnd != through) (through, notes) = (bestEnd, bestNotes);
+        if (bestEnd != through)
+        {
+            (through, notes) = (bestEnd, bestNotes);
+            attempts.RemoveAll(a => a.Start < through);
+        }
         return best;
     }
 }

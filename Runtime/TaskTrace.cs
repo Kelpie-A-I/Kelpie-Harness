@@ -99,6 +99,9 @@ internal sealed class TaskTrace(Guid id, ActionMode mode)
             case "subagent_worktree":
                 Append(activity.Kind, child: child);
                 break;
+            case "context_summary_duplicate_blocked":
+                Append(activity.Kind, child: child, status: "blocked");
+                break;
             case "context_preflight_blocked":
                 var blocked = trace?.Source is "protected_input" or "request_overhead" or "protected_history"
                     or "history_projection" or "prepared_request" ? trace : null;
