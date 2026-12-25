@@ -2,6 +2,8 @@ namespace Kelpie;
 
 public sealed class ContextOverflowException(string message) : IOException(message)
 {
+    public string? Reason { get; internal init; }
+    internal bool OutputLimit { get; init; }
     public const string CannotFit = "The context does not fit without dropping protected material. " +
         "Shorten the latest input or tool output, or start a fresh session with the relevant evidence.";
 }
@@ -41,10 +43,11 @@ internal static class ContextWindow
     {
         if (boundaries.Length == 0) return 0;
         long size = 0;
+        var pricing = new ContextPricing(null);
         int j = boundaries.Length - 1;
         for (int i = messages.Length - 1; i >= boundaries[0]; i--)
         {
-            size += Compaction.Estimate([messages[i]]);
+            size += pricing.Measure([messages[i]]).Total;
             if (i != boundaries[j]) continue;
             if (size >= target || j == 0) return i;
             j--;

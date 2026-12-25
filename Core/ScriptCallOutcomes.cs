@@ -7,12 +7,17 @@ internal sealed class ScriptCallOutcomes(IReadOnlyDictionary<string, ScriptToolI
     internal sealed class Receipt(string tool)
     {
         internal string Tool { get; } = tool;
-        private string status = "no confirmed result";
+        internal const string Pending = "no confirmed result";
+        internal const string Succeeded = "returned success";
+        internal const string Failed = "returned failure or blocked";
+        private string status = Pending;
         internal string Status => Volatile.Read(ref status);
-        internal void Finish(bool success) => Volatile.Write(ref status, success ? "returned success" : "returned failure or blocked");
+        internal void Finish(bool success) => Volatile.Write(ref status, success ? Succeeded : Failed);
     }
 
     private readonly ConcurrentQueue<Receipt> outcomes = new();
+
+    internal bool HasUnconfirmed => outcomes.Any(receipt => receipt.Status == Receipt.Pending);
 
     internal Receipt Start(string name)
     {
@@ -21,6 +26,24 @@ internal sealed class ScriptCallOutcomes(IReadOnlyDictionary<string, ScriptToolI
         var receipt = new Receipt(label);
         outcomes.Enqueue(receipt);
         return receipt;
+    }
+
+    internal BrokerActivityCounts Counts()
+    {
+        int succeeded = 0, failed = 0, pending = 0, writes = 0;
+        foreach (var receipt in outcomes)
+        {
+            switch (receipt.Status)
+            {
+                case Receipt.Succeeded:
+                    succeeded++;
+                    if (receipt.Tool is "write" or "edit") writes++;
+                    break;
+                case Receipt.Failed: failed++; break;
+                default: pending++; break;
+            }
+        }
+        return new(succeeded, failed, pending, writes);
     }
 
     internal string FailureHint(bool compiler = false)

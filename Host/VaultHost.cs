@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Kelpie.Runtime;
 using Kelpie.Runtime.Credentials;
+using Microsoft.Net.Http.Headers;
 
 public sealed class VaultHost : IDisposable
 {
@@ -102,7 +103,8 @@ internal static class VaultApi
                     vault.DenyRequest(project, request, conversation, agent, target);
                     return Results.NoContent();
                 }
-                if (string.Equals(req.ContentType, "application/json", StringComparison.OrdinalIgnoreCase))
+                if (req.Headers.ContentType.Count != 1) return Results.StatusCode(415);
+                if (IsPrivateJson(req.ContentType))
                     return await WithFields(req, ct, values =>
                         Results.Json(new { credentialReference = vault.CompleteFields(project, request, conversation, agent, target, values) }, statusCode: 201));
                 return await WithSecret(req, ct, bytes =>
@@ -128,6 +130,17 @@ internal static class VaultApi
                 vault.Authorize(project, id, conversation, agent, HttpMethods.IsPut(req.Method));
                 return Results.NoContent();
             });
+    }
+
+    private static bool IsPrivateJson(string? contentType)
+    {
+        if (!MediaTypeHeaderValue.TryParse(contentType, out var media) ||
+            !media.MediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase)) return false;
+        if (media.Parameters.Count == 0) return true;
+        if (media.Parameters is not [var charset] || !charset.Name.Equals("charset", StringComparison.OrdinalIgnoreCase))
+            return false;
+        var name = HeaderUtilities.IsQuoted(charset.Value) ? HeaderUtilities.UnescapeAsQuotedString(charset.Value) : charset.Value;
+        return name.Equals("utf-8", StringComparison.OrdinalIgnoreCase);
     }
 
     private static async Task<IResult> WithFields(HttpRequest req, CancellationToken ct, Func<Dictionary<string, byte[]>, IResult> use)

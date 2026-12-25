@@ -35,22 +35,31 @@ internal sealed class Compaction(ToolArchive? archive)
     });
 
     public async Task<Message[]> ProjectAsync(Message[] history, string objective, TurnOptions options,
-        IContextSelector? selector, ILanguageModel model, Func<Usage, Task> usage, CancellationToken token)
+        IContextSelector? selector, ILanguageModel model, Func<Usage, Task> usage, CancellationToken token,
+        Func<Message[], long>? historyCost = null, Func<Message[], long>? summaryCost = null, Func<string, Task>? replayBlocked = null)
     {
         bool allowSummary = options.DecisionPolicy?.Context?.AllowGenerativeSummary != false;
-        var current = allowSummary ? Rolling.Current(history, model, options.ContextTokenBudget) : history;
-        long size = Estimate(current);
-        if (size <= options.ContextTokenBudget && options.ContextTurns == null) return current;
+        historyCost ??= Estimate;
+        var current = allowSummary ? Rolling.Current(history, model, options.ContextTokenBudget, historyCost) : history;
+        long size = historyCost(current);
+        int budget = options.ContextTokenBudget;
+        bool keepFittingHandoff = Rolling.RetainsHandoffAfterFailure &&
+            (options.SummaryTokenBudget ?? budget) <= RollingSummary.MaxRequestTokens;
+        int target = allowSummary && !keepFittingHandoff && options.SummarizeOverflow && options.ContextTurns == null
+            ? budget - budget / 8 : budget;
+        if (size <= target && options.ContextTurns == null) return current;
         var boundaries = ContextWindow.Boundaries(history);
+        if (size > budget && boundaries.Length > 0 && historyCost(RollingSummary.Protected(history, boundaries[^1])) > budget)
+            return current;
         // Keep the turn window pinned while the newest turn in history is still mid-tool-loop.
         bool hasActiveTurn = history.Length > 0 && history[^1] is not Assistant { Calls.Count: 0 };
         int effectiveTurns = options.ContextTurns is int turns ? (hasActiveTurn ? turns + 1 : turns) : 0;
         int turnCut = effectiveTurns > 0 && boundaries.Length >= effectiveTurns ? boundaries[^effectiveTurns] : 0;
         // An explicit turn window is a soft checkpoint trigger, not permission
         // to discard history when either semantic strategy declines.
-        if (size <= options.ContextTokenBudget && turnCut == 0) return current;
+        if (size <= target && turnCut == 0) return current;
 
-        int cut = size > options.ContextTokenBudget
+        int cut = size > target
             ? ContextWindow.Cut(history, boundaries, options.KeepRecentTokens ?? Math.Min(4096, Math.Max(64, options.ContextTokenBudget / 4)))
             : turnCut;
         if (cut == 0) return current;
@@ -58,13 +67,13 @@ internal sealed class Compaction(ToolArchive? archive)
             (options.ExtractContext || options.DecisionPolicy?.Context?.Strategy is "decision" or "hybrid"))
         {
             var retained = await ApplyDecisionsAsync(history, objective, options, selector, cut, token);
-            long retainedSize = Estimate(retained);
+            long retainedSize = historyCost(retained);
             if (retainedSize < size && retainedSize <= options.ContextTokenBudget)
                 return retained;
         }
         if (!allowSummary) return current;
         return await Rolling.ProjectAsync(history, objective,
-            options with { CompactOlderTurns = size <= options.ContextTokenBudget }, model, boundaries, cut, current, usage, token);
+            options, model, boundaries, cut, target, current, usage, token, historyCost, summaryCost, replayBlocked);
     }
 
     private async Task<Message[]> ApplyDecisionsAsync(Message[] history, string objective, TurnOptions options,

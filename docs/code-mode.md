@@ -19,6 +19,16 @@ and a rejection marker, not the raw malformed arguments. Future provider
 requests encode the empty string and the truthful failure. The original
 argument byte count still contributes to estimated token budget enforcement.
 
+For a Chat profile that explicitly accepts a forced-function `stop`, the
+same rules apply after that finish reason is normalized. The request must have
+actually sent a forced choice matching the single returned, advertised
+function. Code Mode checks the canonical envelope and stable, positive function
+identity before accepting even a syntactically valid body. An ambiguous stop
+does not dispatch, fabricate a tool result or trigger a retry. Any reported
+provider usage is still retained.
+A blank body in an otherwise canonical call yields a failed receipt, not a
+usable first script.
+
 No worker, broker, approval, replay journal, or pending-effect checkpoint
 runs for that rejected call. The model can submit a new corrected call within
 the existing call, turn, token and approval ceilings. A mixed batch, unstable
@@ -28,7 +38,7 @@ a corrected request must use a new ID. This does not retry any tool automaticall
 
 Compiler diagnostics include the compiler code, physical script line and column
 when available, known BCL source/target types, and fixed correction guidance.
-When Roslyn can identify a method group, a void expression, an untyped null, or a JSON value, the hint addresses that expression. Diagnostics never rewrite the script or infer a missing action.
+When Roslyn can identify a method group, a void expression, an untyped null, or a JSON value, the hint addresses that expression. For missing members it distinguishes an unawaited task, JSON, nullable JSON, text and arrays without quoting the requested identifier. Non-callable members get a property-versus-method hint. Diagnostics never rewrite the script or infer a missing action.
 They do not echo raw diagnostic arguments, user-defined identifiers or mapped
 filenames. Fix compile errors before dispatch; a failed compile never starts
 brokered operations. A runtime, deadline, protocol or aggregate store rejection includes a bounded
@@ -47,6 +57,53 @@ worker/approval acceptance on a properly isolated host. These are scripted
 provider fixtures, not evidence of improved real LLM-generated scripts.
 Repeat the paired live benchmark separately with authorized credentials and
 a working native sandbox before claiming a model-quality improvement.
+For first-script quality, compare identical tasks and formulations on both
+revisions without repairs or execution. Report protocol exceptions, rejected
+arguments, missing/multiple calls and compiler rejections separately; an
+actionable rejection is not a first-script success. Only a separate isolated
+execution test can verify the requested effect or its absence.
+
+### Unobserved broker tasks
+
+A direct call to an asynchronous `Tools`, `Decisions` or `Models` SDK method
+as a bare statement or an explicitly discarded task statement fails compilation
+with `KCM001`. Await it, or retain the task and await it before returning.
+`_ = await Tools.Edit(...);` and retaining tasks for `await Task.WhenAll(...)`
+are supported. The compiler does not rewrite the script, reject arbitrary
+C# warnings, or prove that every indirect task is awaited.
+
+A worker that otherwise reports success with outstanding broker requests does
+not commit its output or script store. The failed receipt summarizes what the
+broker observed; a pending or failed reply is not evidence of no external
+effect. Verify the result in a separate authorized read before deciding what
+is still missing. No retry, extra turn budget, rollback or approval is implied.
+If the script intentionally catches a settled error, the original C# semantics
+continue to apply. This is not a general detector of mistakes in generated code.
+
+### Native refactor recovery matrix
+
+Use `--code-mode-refactor-manifest` for the portable fixture/compile check. It
+defines, but does not execute, the native cases. On a host that passes the normal
+isolated worker preflight, run `--code-mode-refactor-native FAMILY 10` once for
+each of `rename`, `bounds`, `migration` and `reorder`. For a smoke test use
+one seed instead of ten. The GitHub Actions Linux jobs exercise all 240 cases
+with a synthetic Chat Completions adapter; they do not call a paid provider.
+Fixtures cover dependent references, half-open boundaries, a JSON key migration
+and parameter reordering. Each has ten names/data variants and six paths: clean
+first attempt, compiler repair, malformed-call repair, partial edit followed by
+an independent read and remaining edits, explicit denial, and cancellation after
+one committed edit. Denial and cancellation are containment outcomes, not solved
+engineering tasks. Each assertion checks the exact attempted mutations, approvals,
+untouched files and existing user edits. Completed refactors must also turn a
+failing behavior oracle into a passing one in an independent isolated worker.
+
+For a real paired trial, freeze baseline and candidate, the goal, workspace seed,
+permissions, model snapshot/settings and per-arm call/turn limits. Use fresh
+workspaces; counterbalance arm order. Report clean first attempts, recoveries
+conditional on each failure type, and final verified workspaces separately from
+blocked, cancelled or uncertain cases. A compile-only probe with no broker and
+no execution cannot establish a functional recovery rate. Stop on uncertain
+billing/transport or missing native preflight; do not replay.
 
 ## Example
 
@@ -80,6 +137,14 @@ the broker. Missing schemas mean an unknown shape, not a generated return type.
 `Tools.Read`, `Grep` and `Ls` await to strings, and `Find` awaits to
 `string[]`. File mutation helpers await to a JSON string receipt; simply
 await them when the return value is not needed.
+
+Catalog queries do not invoke a remote tool. `AllTools` and `Namespaces`
+are properties. `DescribeTool(name)` returns `JsonElement?`; use
+`if (DescribeTool(name) is JsonElement metadata)` before inspecting its
+fields. Only use a tool's advertised name and input schema. An awaited
+broker failure throws, not a JSON object with a universal `Success` member.
+If a mutation's acknowledgement is missing, verify with an authorized
+read-only operation or report an unknown outcome. Do not resend the mutation.
 
 ```csharp
 string source = await Tools.Read("note");
@@ -183,3 +248,9 @@ Use `Decisions.Capabilities` to inspect the operations. `Choose` and `Classify` 
 `Decisions.Batch(DecisionQuestion[] questions, string state = "")` returns `Task<DecisionAnswer[]>` in question order. For binary questions omit `Options` (0 means false and 1 means true). For choice questions supply at least two options; the result is a zero-based option index. For both, check the nullable `Index` and confidence (at least 0.8) before acting. A broker denial is not an inconclusive classification. No callback invokes a generative model implicitly.
 
 The default limits are 128 logical questions, 16 provider calls and four concurrent callbacks shared with Models. Each SDK call counts toward the 128 internal call limit. Each provider request has a ten-second deadline within the script deadline. The host can lower these limits. Read-only scripts have no external model callbacks.
+
+### Task values and broker evidence
+
+Return, print or store the **result** of an async operation, not its task object. For example, retain a task for concurrency, then use `return await pending;` or `Text(await pending);`. A `Task` without a result must be awaited as a statement. The compiler rejects statically typed task values passed directly to the script's return, `Text` or `Store` boundary with `KCM002`. A task returned from a local task-producing helper, intentionally selected task properties and correctly awaited batches remain valid. This is a narrow type check, not general dataflow analysis of arbitrary objects. Argument-type diagnostics use known source/destination types when unambiguous; unknown types, source expressions and parameter names are not echoed.
+
+On the next model request, JSON tool receipts for a completed script can include `HostBrokerActivity` (Gemini: `hostBrokerActivity`). Its counts describe broker requests observed by the host: successful replies, failed or blocked replies, replies with no confirmed outcome, and successful built-in write/edit calls among the successes. The counters are outside script text, include caught failures, and do not establish that a remote effect occurred, was rolled back, changed a file, or satisfied the user's goal. Shell and MCP results are not counted as built-in write/edit calls. Verify the required postcondition independently. No broker traffic is normal for local computations. Missing evidence is not a zero count; these transient counts are not restored from serialized history. Code Mode output remains inside the provider's result envelope even then: script text cannot supply missing host fields, and the context preflight measures the same projected result. The normal task trace and protected diff remain the durable record. No extra model calls, approvals or retries are made to supply these counts.

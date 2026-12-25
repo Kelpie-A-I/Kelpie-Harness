@@ -279,6 +279,14 @@ internal static class SessionApi
             catch (ProtectedOutputException) { return Results.StatusCode(502); }
             catch (ContextOverflowException) { return Results.UnprocessableEntity(ContextOverflowException.CannotFit); }
             catch (OperationCanceledException) { return Results.StatusCode(499); }
+            catch (Exception error) when (InferenceTelemetry.IsProviderInterruption(error))
+            {
+                return Results.Json(new
+                {
+                    code = "provider_response_interrupted",
+                    message = "The model provider did not return a complete response. Inspect the session history before retrying."
+                }, statusCode: StatusCodes.Status502BadGateway);
+            }
             catch (ArgumentException) { return Results.BadRequest(); }
         });
     }

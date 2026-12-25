@@ -5,6 +5,51 @@ internal static class CodeModeCompilerMatrix
     private const string Marker = "PrivateProjectionFixture";
     private sealed record Probe(string Group, string Bad, string Good, string Code, string Hint, string? Absent = null);
 
+    private static IEnumerable<Probe> MemberCases()
+    {
+        var receivers = new (string Group, string[] Sources, string[] Missing, string Read, string Hint)[]
+        {
+            ("JSON fields", ["await Tools.Call(\"fixture\", new { limit = 2, active = true })", "await Tools.Write(\"n\", \"x\")",
+                "await Tools.Edit(\"n\", \"x\", \"y\")", "AllTools.First()", "JsonSerializer.SerializeToElement(new { rows = new[] { 1 } })"],
+                [".Rows", ".Success", ".GetValue<string>()"], ".ValueKind", "JSON fields are not C# members"),
+            ("nullable JSON", ["DescribeTool(\"fixture\")", "AllTools.Cast<JsonElement?>().FirstOrDefault()", "(JsonElement?)null"],
+                [".ValueKind", ".GetRawText()", ".GetProperty(\"contract\")"], "?.ValueKind", "unwrap the nullable value"),
+            ("JSON on text", ["await Tools.Read(\"fixture\")", "await Tools.CallText(\"fixture\")", "await Tools.Grep(\"word\")", "await Tools.Ls()"],
+                [".ValueKind", ".GetString()", ".GetProperty(\"rows\")"], ".Length", "already text"),
+            ("array members", ["AllTools", "ListTools()", "await Tools.Find(\"*.cs\")", "Namespaces"],
+                [".Rows", ".ValueKind", ".GetArrayLength()"], ".Length", "array's Length property")
+        };
+        foreach (var (group, sources, missing, read, hint) in receivers)
+        foreach (var source in sources)
+        foreach (var member in missing)
+        foreach (string shape in new[] { "return VALUE;", "Text(new { item = VALUE });" })
+        {
+            string head = $"var {Marker} = {source};\n";
+            yield return new(group, head + shape.Replace("VALUE", Marker + member), head + shape.Replace("VALUE", Marker + read),
+                "CS1061", hint);
+        }
+        foreach (var (task, accessor) in new[]
+        {
+            ("Tools.Read(\"n\")", ".Length"), ("Tools.Grep(\"word\")", ".Length"), ("Tools.Find(\"*\")", ".Length"),
+            ("Tools.CallText(\"fixture\")", ".Length"), ("Tools.Call(\"fixture\")", ".ValueKind"),
+            ("Tools.Write(\"n\", \"x\")", ".ValueKind"), ("Tools.Edit(\"n\", \"x\", \"y\")", ".ValueKind")
+        })
+        foreach (string shape in new[] { "return VALUE;", "Text(new { result = VALUE });" })
+        {
+            string head = $"var {Marker} = {task};\n";
+            yield return new("task members", head + shape.Replace("VALUE", Marker + accessor),
+                head + shape.Replace("VALUE", $"(await {Marker})" + accessor), "CS1061", "Await the call first");
+        }
+        foreach (string property in new[]
+        {
+            "AllTools", "Namespaces", "ListTools().Length", "(await Tools.Read(\"n\")).Length",
+            "(await Tools.Call(\"fixture\")).ValueKind", "DescribeTool(\"fixture\").HasValue", "new List<int>().Capacity"
+        })
+        foreach (string shape in new[] { "return VALUE;", "Text(new { value = VALUE });" })
+            yield return new("invoked property", shape.Replace("VALUE", property + "()"), shape.Replace("VALUE", property),
+                "CS1955", "without parentheses");
+    }
+
     private static IEnumerable<Probe> Cases()
     {
         var sources = new (string Expression, bool Sequence)[]
@@ -82,6 +127,44 @@ internal static class CodeModeCompilerMatrix
         yield return new("other types", "return 1 == \"1\";", "return 1 == 1;", "CS0019", "compatible types", "JSON");
         yield return new("other methods", "var xs = new int[] { 1 }; return new { fn = xs.Select };",
             "var xs = new int[] { 1 }; return new { data = xs.Select(x => x).ToArray() };", "CS0828", "method group", "Count()");
+        foreach (var probe in MemberCases()) yield return probe;
+        foreach (var probe in OutputAndArgumentCases()) yield return probe;
+    }
+
+    private static IEnumerable<Probe> OutputAndArgumentCases()
+    {
+        foreach (string source in new[]
+        {
+            "Tools.Read(\"fixture\")", "Tools.Find(\"*.cs\")", "Tools.Ls()", "Tools.Grep(\"name\")",
+            "Tools.Write(\"fixture\", \"text\")", "Tools.Edit(\"fixture\", \"old\", \"new\")",
+            "Tools.CallText(\"fixture\")", "Tools.Call(\"fixture\")", "Models.Classify(new {}, new {})",
+            "Decisions.Evaluate(\"relevant?\", \"fixture\")", "Task.WhenAll(Tools.Read(\"one\"), Tools.Read(\"two\"))",
+            "Task.FromResult(17)"
+        })
+        foreach (var format in new[] { "return VALUE;", "Text(VALUE);", "Store(\"result\", VALUE);",
+            "ScriptApi.Store(value: VALUE, key: \"value\");" })
+        foreach (bool local in new[] { false, true })
+        {
+            string prefix = local ? $"var {Marker} = {source};\n" : "";
+            string value = local ? Marker : source;
+            yield return new("task as output", prefix + format.Replace("VALUE", value),
+                prefix + format.Replace("VALUE", "await " + value), "KCM002", "Await the task", Marker);
+        }
+        foreach ((string call, string bad, string good, string hint) in new[]
+        {
+            ("await Tools.Read(VALUE);", "42", "\"file\"", "int; the parameter expects string"),
+            ("await Tools.Edit(\"file\", VALUE, \"new\");", "JsonSerializer.SerializeToElement(\"old\")", "\"old\"", "JsonElement; the parameter expects string"),
+            ("await Tools.Write(\"file\", VALUE);", "Tools.Read(\"other\")", "await Tools.Read(\"other\")", "Await the task"),
+            ("await Tools.Find(VALUE);", "new[] { \"name\" }", "\"name\"", "string[]; the parameter expects string"),
+            ("await Tools.Shell(\"test\", VALUE);", "\"20\"", "20", "string; the parameter expects int"),
+            ("await Tools.Grep(path: VALUE, pattern: \"x\");", "false", "\".\"", "bool; the parameter expects string"),
+            ("await Tools.CallText(VALUE);", "3", "\"fixture\"", "int; the parameter expects string")
+        })
+        foreach (bool local in new[] { false, true })
+        {
+            string Bad(string x) => local ? $"var {Marker} = {x};\n" + call.Replace("VALUE", Marker) : call.Replace("VALUE", x);
+            yield return new("argument types", Bad(bad), Bad(good), "CS1503", hint, "{0}");
+        }
     }
 
     internal static async Task Run(Action<bool, string> check, bool full)

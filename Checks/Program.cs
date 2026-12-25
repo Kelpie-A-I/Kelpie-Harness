@@ -1,4 +1,9 @@
 using Kelpie;
+if (args is ["--subagent-recovery-matrix"]) { await DelegationRecoveryChecks.Run(Check, true); return; }
+if (args is ["--subagent-collection-budget"]) { await BackgroundCollectionChecks.Run(Check); return; }
+if (args is ["--subagent-pool"]) { await DelegationPoolChecks.Run(Check); return; }
+if (args is ["--subagent-load-matrix"]) { using var bound = new CancellationTokenSource(TimeSpan.FromMinutes(3)); Environment.ExitCode = await DelegationLoadStress.Matrix(bound.Token); return; }
+if (args.Length > 0 && args[0].StartsWith("--expanded-", StringComparison.Ordinal)) { Environment.ExitCode = await ExpandedVerify.Run(args); return; }
 if (args is ["--offline-bench" or "--offline-bench-native"]) { Environment.ExitCode = await OfflineDecisionBench.Run(args[0] == "--offline-bench-native"); return; }
 if (args is ["--autonomous-sim"]) { await AutonomousMatrix.Run(); return; }
 if (args is ["--semantic-file-live"]) { Environment.ExitCode = await SemanticPathMatrix.LiveRun(); return; }
@@ -67,9 +72,29 @@ if (args is ["--codex-quota-fixture", var quotaMode]) { await ExecutionTraceChec
 if (args is ["--overlays"]) { await OverlayChecks.Run(Check); return; }
 if (args is ["--credential-vault"]) { await CredentialVaultChecks.Run(Check); await VaultRequestChecks.Run(Check); return; }
 if (args is ["--credential-request-native"]) { await VaultRequestChecks.Native(Check); return; }
+if (args is ["--retrieval-coverage"]) { await RetrievalCoverageChecks.Run(Check); return; }
+if (args is ["--subagent-admission"]) { await DelegationAdmissionChecks.Run(Check); return; }
+if (args is ["--subagent-deadlines"]) { await SubagentChecks.Deadlines(Check); return; }
 if (args is ["--task-observability"]) { await TaskObservationChecks.Run(Check); return; }
+if (args is ["--context-summary-replay"]) { await ContextSummaryReplayChecks.Run(Check); return; }
+if (args is ["--context-refit"]) { Environment.ExitCode = await ContextRefitChecks.Matrix(); return; }
+if (args is ["--small-context"]) { await SmallContextChecks.Run(Check); return; }
+if (args is ["--context-calibration"]) { await ContextCalibrationChecks.Run(Check); return; }
 if (args is ["--context-usage"]) { await ContextUsageChecks.Run(Check); return; }
 if (args is ["--context-recovery"]) { await ContextRecoveryChecks.Run(Check); return; }
+if (args is ["--code-mode-broker-recovery"]) { await BrokerTaskRecoveryChecks.Portable(Check); return; }
+if (args is ["--code-mode-refactor-manifest"]) { await CodeModeRefactorMatrix.Manifest(Check); return; }
+if (args is ["--code-mode-refactor-native", ..])
+{
+    if (args is not [_, var family, var seeds] || !CodeModeRefactorMatrix.Families.Contains(family) || !int.TryParse(seeds, out int seedCount) || seedCount is < 1 or > 10)
+    {
+        Console.Error.WriteLine("Expected a known refactor family and 1 to 10 seeds.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    Environment.ExitCode = await CodeModeRefactorMatrix.Native(family, seedCount, Check);
+    return;
+}
 if (args is ["--code-mode-compiler-matrix"]) { await CodeModeCompilerMatrix.Run(Check, true); return; }
 if (args is ["--code-mode-reliability"]) { await CodeModeReliabilityChecks.Run(Check); return; }
 if (args is ["--code-mode-reliability-native"]) { await CodeModeReliabilityChecks.Run(Check); await CodeModeReliabilityChecks.Native(Check, default); return; }
@@ -139,6 +164,9 @@ catch (OperationCanceledException)
     Check(interrupted.History.Count == 0, "Cancellation interrupts reads and discards partial turns");
 }
 
+await RetrievalCoverageChecks.Run(Check);
+await DelegationAdmissionChecks.Run(Check);
+await BackgroundCollectionChecks.Run(Check);
 await DecisionContracts.Run(Check);
 await RoutingProtocols.Run(Check);
 await GoalAssessmentChecks.Run(Check);
@@ -147,8 +175,13 @@ await ToolScreeningChecks.Run(Check);
 await DecisionChecks.Run(Check, false);
 await Integration.Run(Check);
 await WindowChecks.Run(Check);
+await ContextCalibrationChecks.Run(Check);
+await SmallContextChecks.Run(Check);
+await ContextRefitChecks.Run(Check);
+await ContextSummaryReplayChecks.Run(Check);
 await ContextUsageChecks.Run(Check);
 await SubagentChecks.Run(Check);
+await SubagentChecks.Deadlines(Check);
 await SubagentProfileChecks.Run(Check);
 await CredentialVaultChecks.Run(Check);
 await VaultRequestChecks.Run(Check);

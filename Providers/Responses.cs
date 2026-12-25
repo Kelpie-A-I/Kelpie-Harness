@@ -6,7 +6,7 @@ namespace Kelpie.Providers;
 
 // Stateless Responses requests keep the canonical conversation in the harness.
 public sealed class Responses(HttpClient client, Uri endpoint, string model,
-    Func<CancellationToken, Task<string>> access, bool plan = false, bool useCacheId = true) : ILanguageModel, IToolChoiceProvider
+    Func<CancellationToken, Task<string>> access, bool plan = false, bool useCacheId = true) : ILanguageModel, IJsonArgumentModel, IToolChoiceProvider
 {
     public bool SupportsToolChoice => !plan;
     private static object[] Input(IReadOnlyList<Message> history, bool plan)
@@ -28,7 +28,7 @@ public sealed class Responses(HttpClient client, Uri endpoint, string model,
                         var item = new Dictionary<string, object>
                         {
                             ["type"] = "function_call", ["call_id"] = call.Id, ["name"] = call.Name,
-                            ["arguments"] = JsonSerializer.Serialize(Functions.Encode(call))
+                            ["arguments"] = Functions.ArgumentContent(call)
                         };
                         if (plan) item["namespace"] = "kelpie";
                         input.Add(item);
@@ -36,7 +36,7 @@ public sealed class Responses(HttpClient client, Uri endpoint, string model,
                     break;
                 case Result result:
                     input.Add(new { type = "function_call_output", call_id = result.Id,
-                        output = JsonSerializer.Serialize(new { result.Success, result.Text }) });
+                        output = Functions.ResultContent(result) });
                     break;
             }
         }

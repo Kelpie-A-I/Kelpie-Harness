@@ -18,13 +18,13 @@ internal static class RoutingProtocols
         }
     }
 
-    internal sealed class ToolAdvisor : IToolDecisionModel
+    internal sealed class ToolAdvisor(string tool = "read") : IToolDecisionModel
     {
         public string DecisionModelId => "protocol-fixture";
         public Task<string?> ChooseAsync(Choice choice, CancellationToken token) => Task.FromResult<string?>(null);
         public Task<DecisionBatch> BatchAsync(string state, IReadOnlyList<DecisionQuestion> questions, CancellationToken token)
             => Task.FromResult(new DecisionBatch(questions.Select(q =>
-                new DecisionAnswer(q.Id, Array.IndexOf(q.Options!, "Let the model fill arguments for read"), 1)).ToArray()));
+                new DecisionAnswer(q.Id, Array.IndexOf(q.Options!, "Let the model fill arguments for " + tool), 1)).ToArray()));
     }
 
     public static async Task Run(Action<bool, string> check)

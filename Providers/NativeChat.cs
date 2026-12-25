@@ -5,7 +5,7 @@ using System.Text.Json;
 
 namespace Kelpie.Providers;
 
-internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, string key, bool gemini, CachePolicy cache) : ILanguageModel, IToolChoiceProvider
+internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, string key, bool gemini, CachePolicy cache) : ILanguageModel, IFunctionSchemaModel, IToolChoiceProvider
 {
     public bool SupportsToolChoice => gemini || cache.Strategy != CacheStrategy.Ephemeral;
     public bool SupportsSyntheticToolCalls => !gemini && SupportsToolChoice;
@@ -23,6 +23,16 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
         return gemini ? new { name, description, parametersJsonSchema = schema }
             : new { name, description, input_schema = schema };
     }
+
+    private static JsonElement GeminiResult(Result result) => result.HostBrokerActivity == null
+        ? JsonSerializer.SerializeToElement(new { success = result.Success, output = result.Text })
+        : JsonSerializer.SerializeToElement(new { success = result.Success, output = result.Text, hostBrokerActivity = result.HostBrokerActivity });
+
+    private string ToolContent(Result result) => result.Tool == "codemode" || result.HostBrokerActivity != null
+        ? gemini ? GeminiResult(result).GetRawText() : Functions.ResultContent(result)
+        : result.Text;
+
+    string IContextToolSchema.ResultContent(Result result) => ToolContent(result);
 
     private object Payload(IReadOnlyList<Message> history)
     {
@@ -71,8 +81,8 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
                     break;
                 case Result result:
                     parts.Add(gemini ? new { functionResponse = new { id = result.Id, name = result.Tool,
-                            response = new { success = result.Success, output = result.Text } } }
-                        : new { type = "tool_result", tool_use_id = result.Id, content = result.Text, is_error = !result.Success });
+                            response = GeminiResult(result) } }
+                        : new { type = "tool_result", tool_use_id = result.Id, content = ToolContent(result), is_error = !result.Success });
                     break;
             }
         }
@@ -112,12 +122,12 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
         return payload;
     }
 
-    private static long EstimateTurns(IReadOnlyList<Message> history) =>
+    private long EstimateTurns(IReadOnlyList<Message> history) =>
         history.Sum(m => m switch
         {
             User u => Encoding.UTF8.GetByteCount(u.PromptText) / 4L,
             Assistant a => Encoding.UTF8.GetByteCount(a.Text) / 4L + a.Calls.Sum(c => Encoding.UTF8.GetByteCount(c.Resource) / 4L),
-            Result r => Encoding.UTF8.GetByteCount(r.Text) / 4L,
+            Result r => Encoding.UTF8.GetByteCount(ToolContent(r)) / 4L,
             _ => 0L
         });
 
@@ -138,6 +148,7 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
         string? finish = null;
         bool stopped = false;
         Usage? usage = null;
+        var agreement = new InputAgreement();
         while (await reader.ReadLineAsync(token) is { } line)
         {
             if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
@@ -147,12 +158,12 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
             if (gemini)
             {
                 if (item.TryGetProperty("usageMetadata", out var counts))
-                    usage = new(Count(counts, "promptTokenCount"), Count(counts, "candidatesTokenCount") +
+                    usage = agreement.Check(new(Count(counts, "promptTokenCount"), Count(counts, "candidatesTokenCount") +
                         Count(counts, "thoughtsTokenCount"), Count(counts, "cachedContentTokenCount"))
                     {
                         InputCountIncomplete = !counts.TryGetProperty("promptTokenCount", out _),
                         UnreportedCacheInput = counts.TryGetProperty("cachedContentTokenCount", out _) ? 0 : Count(counts, "promptTokenCount")
-                    };
+                    });
                 if (!item.TryGetProperty("candidates", out var candidates) || candidates.GetArrayLength() == 0) continue;
                 if (stopped) throw new InvalidDataException("Unexpected candidate after completion.");
                 var candidate = candidates[0];
@@ -181,11 +192,11 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
                     var start = item.GetProperty("message").GetProperty("usage");
                     var cached = Count(start, "cache_read_input_tokens");
                     var writes = Count(start, "cache_creation_input_tokens");
-                    usage = new(Count(start, "input_tokens") + writes + cached, 0, cached) {
+                    usage = agreement.Check(new(Count(start, "input_tokens") + writes + cached, 0, cached) {
                         InputCountIncomplete = !start.TryGetProperty("input_tokens", out _),
                         CacheWriteTokens = writes,
                         UnreportedCacheInput = start.TryGetProperty("cache_read_input_tokens", out _) ? 0 : Count(start, "input_tokens")
-                    };
+                    });
                     break;
                 case "content_block_start":
                     var block = item.GetProperty("content_block");

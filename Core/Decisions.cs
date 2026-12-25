@@ -48,6 +48,7 @@ public sealed record ModelProfile(ILanguageModel Provider, bool Automatic = fals
     bool SupportsReasoning = false, IReadOnlyList<string>? Efforts = null,
     IReadOnlyDictionary<string, int>? ThinkingBudgets = null)
 {
+    internal IContextToolSchema? ContextSchema { get; init; } = Provider as IContextToolSchema;
     public CachePolicy Cache { get; init; } = new();
     public ModelIdentity? Identity { get; init; }
     public bool? SupportsImages { get; init; }
@@ -76,7 +77,8 @@ public sealed record TurnOptions(string? Model = null, string[]? Skills = null,
     internal int GoalAttempt { get; init; }
     internal string? ContextCacheVersion { get; init; } = "";
     internal int? SummaryTokenBudget { get; init; }
-    internal bool CompactOlderTurns { get; init; }
+    internal string? SummaryEffort { get; init; }
+    internal int? SummaryThinkingTokens { get; init; }
 }
 public sealed record Instructions(string Text, string? Effort = null,
     IReadOnlyDictionary<string, string>? Tools = null,

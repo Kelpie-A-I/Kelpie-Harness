@@ -29,28 +29,34 @@ jobs:
       - name: Verify authenticated task trace contract
         if: runner.os == 'Linux'
         run: python3 -B Checks/task_observability_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
+      - name: Verify interrupted provider transport
+        if: runner.os == 'Linux'
+        run: python3 -B Checks/provider_interruption_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
       - name: Verify authenticated local overlay control
         if: runner.os == 'Linux'
         run: python3 -B Checks/overlay_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
+      - name: Verify receipt-calibrated context at the authenticated Host
+        if: runner.os == 'Linux'
+        run: python3 -B Checks/context_calibration_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
+      - name: Verify small-window compaction at the authenticated Host
+        if: runner.os == 'Linux'
+        run: python3 -B Checks/small_context_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
+      - name: Verify keyless reliability through the model and Host boundaries
+        if: runner.os == 'Linux'
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          dotnet Checks/bin/Release/net10.0/Checks.dll --subagent-recovery-matrix
+          dotnet Checks/bin/Release/net10.0/Checks.dll --expanded-semantic-wire
+          dotnet Checks/bin/Release/net10.0/Checks.dll --expanded-semantic-deadlines
+          python3 -B Checks/context_refit_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
       - name: Verify scoped credential use over local TLS
         if: runner.os == 'Linux'
         run: python3 -B Checks/credential_vault_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
       - name: Exercise Linux isolation
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap util-linux
-          if ! bwrap --unshare-user --ro-bind / / /usr/bin/true; then
-            # Permit namespaces for bubblewrap on the CI host without changing the global AppArmor setting.
-            sudo apparmor_parser -r <<'PROFILE'
-          abi <abi/4.0>,
-          include <tunables/global>
-          profile kelpie-ci-bwrap /usr/bin/bwrap flags=(unconfined) {
-            userns,
-          }
-          PROFILE
-          fi
-          bwrap --unshare-user --ro-bind / / /usr/bin/true
+          bash .github/workflows/setup-bwrap.sh
           dotnet run --no-build -c Release --project Checks
       - name: Benchmark native Code Mode fixtures
         if: runner.os == 'Linux'
@@ -75,3 +81,24 @@ jobs:
           Start-Sleep -Seconds 5
           wsl.exe -d Ubuntu-24.04 --exec id
           dotnet run --no-build -c Release --project Checks -- --wsl
+
+  refactor-recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [rename, bounds, migration, reorder]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet build Checks/Checks.csproj -c Release -warnaserror
+      - run: bash .github/workflows/setup-bwrap.sh
+      - name: Verify native recovery, preservation, denial and cancellation
+        env:
+          FAMILY: ${{ matrix.family }}
+        run: dotnet run --no-build -c Release --project Checks -- --code-mode-refactor-native "$FAMILY" 10

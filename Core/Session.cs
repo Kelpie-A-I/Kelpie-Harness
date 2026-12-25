@@ -21,6 +21,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         EffectiveDecisions(null).Context?.AllowGenerativeSummary != false);
     internal string? LastModel { get; private set; }
     private Message[] history = [];
+    internal ContextCalibration Calibration { get; } = new();
     private ContextUsage? contextUsage;
     private long contextRequest;
     public ContextUsage? LastContextUsage => Volatile.Read(ref contextUsage);
@@ -145,12 +146,13 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             followUps.Clear();
             cache.Restore(null);
             compaction = new(archive);
+            Calibration.Clear();
             workspace.Reset();
         }
     }
 
     private async Task<Result> Dispatch(ReadCall call, TurnOptions options, CancellationToken token, bool nested = false,
-        Task? admitAfter = null, TaskCompletionSource? admitted = null)
+        int? nativeCollectionSlots = null, Task? admitAfter = null, TaskCompletionSource? admitted = null)
     {
         token.ThrowIfCancellationRequested();
         var id = Guid.NewGuid();
@@ -187,7 +189,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             else if (deferredMcp)
                 result = new(call.Id, false, "MCP tools are deferred to codemode. Call them inside codemode via Tools.Call (use DescribeNamespace, SearchTools, or DescribeTool).");
             else if (options.EvaluationOnly || blocked || hooks?.BeforeTool != null && !await hooks.BeforeTool(call, token))
-                result = new(call.Id, false, "Tool disabled by session policy.");
+                result = new(call.Id, false, "Tool disabled by session policy.")
+                { FailureSource = call.Name is "subagent" or "subagent_start" ? "subagent_policy" : null };
             else if (call.Name is "subagent_send" or "subagent_inbox")
                 result = team?.Exchange(identity, call) ?? new(call.Id, false, "Messaging disabled.");
             else if (call.Name == "subagent_status" && options.MaxSubagents > 0 && call.Resource == "{}")
@@ -200,6 +203,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             else if (call.Name == "subagent_profiles" && subagentProfiles != null &&
                 options.MaxSubagents > 0 && call.Resource == "{}")
                 result = new(call.Id, true, ProfileList(options));
+            else if (call.Name == "subagent_start" && nativeCollectionSlots is int free && free <= jobs.Count)
+                result = new(call.Id, false, "No capacity to collect and report another background ticket. No child was started. Collect open tickets first; new background work requires a later wait and a final response turn.")
+                    { FailureSource = "subagent_collection_limit" };
             else if (call.Name is "subagent" or "subagent_start")
                 result = await DelegateAsync(call, options, token, admitAfter, admitted);
             else if (call.Name == "skill" && options.Skills == null &&
@@ -263,6 +269,14 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     public IAsyncEnumerable<string> ContinueAsync(TurnOptions options, CancellationToken token = default)
         => LoopAsync(null, options, token);
 
+    private async Task<ContextOverflowException> PreflightBlockedAsync(string reason = "protected_input")
+    {
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        await EmitAsync(new("context_preflight_blocked")
+        { Trace = new(Guid.NewGuid(), ExecutionTrace.Current, now, now, Source: reason) });
+        return new(ContextOverflowException.CannotFit) { Reason = reason };
+    }
+
     private async IAsyncEnumerable<ModelEvent> StreamWithRecovery(string name, ModelProfile profile, bool compacted,
         IReadOnlyList<Message> input, int requestLimit, int reserve, bool primary, Func<Instructions, int, Task<Message[]>> retry,
         [EnumeratorCancellation] CancellationToken token)
@@ -273,20 +287,27 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         {
             token.ThrowIfCancellationRequested();
             var request = hooks?.PrepareRequest == null ? input : await hooks.PrepareRequest(input, token);
-            var size = Compaction.Estimate(request);
+            var shape = new ContextPricing(profile.ContextSchema).Measure(request);
+            var forecast = primary ? Calibration.Predict(shape) : new InputForecast(shape.Total, shape.Total, "structural");
+            long size = forecast.PreflightInputTokens;
             if (size > requestLimit || attempt > 0 && size >= previous)
-                throw new ContextOverflowException(ContextOverflowException.CannotFit);
+                throw await PreflightBlockedAsync("prepared_request");
             if (attempt > 0) await EmitAsync(new("context_retry", size.ToString()));
             var observation = cache.Begin(name, profile.Cache, request, attempt > 0, compacted || attempt > 0);
             Usage? measured = null;
             bool completed = false, retryContext = false;
+            var agreement = new InputAgreement();
             try
             {
                 bool started = false;
                 var snapshot = primary ? ContextAccounting.Capture(Interlocked.Increment(ref contextRequest), name,
-                    profile.ContextLimit, requestLimit, reserve, request) : null;
+                    profile.ContextLimit, requestLimit, reserve, request) with
+                    { StructuralInputTokens = forecast.StructuralInputTokens, PreflightInputTokens = size,
+                        PreflightSource = forecast.PreflightSource } : null;
                 if (snapshot != null) Volatile.Write(ref contextUsage, snapshot);
-                await using var stream = profile.Provider.StreamAsync(request, token).GetAsyncEnumerator(token);
+                var response = primary && profile.Provider is InferenceTelemetry.LanguageModel observed
+                    ? observed.StreamAsync(request, forecast, token) : profile.Provider.StreamAsync(request, token);
+                await using var stream = response.GetAsyncEnumerator(token);
                 while (true)
                 {
                     bool more;
@@ -322,7 +343,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     if (!more) { completed = true; yield break; }
                     if (stream.Current is Usage usage)
                     {
-                        measured = usage;
+                        measured = agreement.Check(usage);
                         if (snapshot != null && !usage.InputCountIncomplete && usage.InputTokens >= 0)
                             Volatile.Write(ref contextUsage, snapshot.WithReportedInput(usage.InputTokens));
                     }
@@ -330,7 +351,12 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     yield return stream.Current;
                 }
             }
-            finally { cache.Finish(observation, measured, completed); }
+            finally
+            {
+                cache.Finish(observation, measured, completed);
+                if (primary && completed && !token.IsCancellationRequested)
+                    Calibration.Observe(shape, measured, profile.ContextLimit);
+            }
             if (retryContext)
             {
                 // Close the rejected stream before using the same provider to
@@ -411,8 +437,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             review = await workspace.BeginDiffRunAsync(input != null && options.GoalAttempt <= 1, options.ReadOnly, token);
             var prompt = input ?? history.OfType<User>().Last().Text;
             await EmitAsync(new("agent_start"));
-            if (next != null && Compaction.Estimate([next]) > options.ContextTokenBudget - options.ReserveTokens)
-                throw new ContextOverflowException(ContextOverflowException.CannotFit);
+            if (next != null && new ContextPricing(null).Measure([next]).Total > options.ContextTokenBudget - options.ReserveTokens)
+                throw await PreflightBlockedAsync();
             var (name, profile) = await models.SelectAsync(options.Model, prompt + (options.Model == null && advisor != null ? models.Advice(cache) : ""), metered, token);
             if (profile.SupportsImages == false && (options.Images is { Length: > 0 } ||
                 history.OfType<User>().Any(x => x.Images is { Count: > 0 })))
@@ -434,6 +460,13 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             if (budget != null) profile = profile with { Provider = budget.Track(profile.Provider) };
             var modelIdentity = (profile.Identity ?? new(null, null)) with { Profile = name };
             profile = profile with { Provider = new InferenceTelemetry.LanguageModel(profile.Provider, modelIdentity, EmitAsync) };
+            var pricing = new ContextPricing(profile.ContextSchema);
+            if (!options.EvaluationOnly) Calibration.Bind(profile.Provider, modelIdentity);
+            long Price(Message[] view)
+            {
+                var shape = pricing.Measure(view);
+                return options.EvaluationOnly ? shape.Total : Calibration.Predict(shape).PreflightInputTokens;
+            }
             LastModel = name;
             options = options with { Model = name };
             await EmitAsync(new("model", name));
@@ -448,8 +481,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     ["keep", "compact"], token) == "compact")
                 options = options with { ContextTurns = Math.Max(1, recent / 2) };
             int requestLimit = options.ContextTokenBudget - options.ReserveTokens;
-            if (next != null && Compaction.Estimate([next]) > requestLimit)
-                throw new ContextOverflowException(ContextOverflowException.CannotFit);
+            if (next != null && pricing.Measure([next]).Total > requestLimit)
+                throw await PreflightBlockedAsync();
             var selector = !options.EvaluationOnly && advisor is IContextSelector ? metered as IContextSelector : null;
             var guidance = await Turn.PrepareAsync(options, prompt, skills, workspace, metered, profile, token, EmitAsync, subagentProfiles != null);
             await EmitAsync(new("mode", options.Mode.ToString()));
@@ -495,18 +528,26 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     ? Retained()?.Where(x => x.WorktreeId == null && CanResume(x, options))
                         .Select(x => new { x.Id, x.Role, x.Model, x.ProfileId }).ToArray()
                     : null;
-                if (Compaction.Estimate([guidance, .. pending]) > requestLimit)
-                    throw new ContextOverflowException(ContextOverflowException.CannotFit);
                 var text = new StringBuilder();
                 List<ReadCall> calls = [];
                 await EmitAsync(new("message_start", Message: new Assistant("", [])));
                 var todos = workspace.Todos.Snapshot;
-                var turnGuide = guidance;
+                bool canCollectAndAnswer = options.MaxTurns - iterations >= 2;
+                var turnGuide = DelegationGuide(guidance, options, options.MaxCalls - ids.Count, canCollectAndAnswer);
+                bool toolsExhausted = ids.Count >= options.MaxCalls;
+                if (toolsExhausted)
+                    turnGuide = turnGuide with
+                    {
+                        Tools = new Dictionary<string, string>(), ToolChoice = null, SuggestedRoute = null,
+                        Text = turnGuide.Text + "\nThe tool-call limit for this run has been reached. Respond from the available evidence; say which work is incomplete. Do not request another tool."
+                    };
+                if (pricing.Measure([turnGuide, .. pending]).Total > requestLimit)
+                    throw await PreflightBlockedAsync("request_overhead");
                 bool isDirect = false;
-                if (engine?.Routes == true && policy.Routing is "adaptive" or "shadow" && iterations < options.MaxTurns &&
+                if (!toolsExhausted && engine?.Routes == true && policy.Routing is "adaptive" or "shadow" && iterations < options.MaxTurns &&
                     (input != null || pending.OfType<User>().Any()))
                 {
-                    var route = await router.Select(engine, guidance, pending.OfType<User>().LastOrDefault()?.Text ?? prompt,
+                    var route = await router.Select(engine, turnGuide, pending.OfType<User>().LastOrDefault()?.Text ?? prompt,
                         workspace, skills, history, canForce && guidance.ThinkingTokens == null,
                         canReplay && hooks?.PrepareRequest == null && guidance.ThinkingTokens == null,
                         options.MaxCalls - ids.Count, profile.Cache.Rates, cache.Metrics().GetValueOrDefault(name)?.Rate ?? 0,
@@ -518,12 +559,12 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                         calls.Add(direct);
                         isDirect = true;
                     }
-                    if (route.Mode == RoutingMode.Hint) turnGuide = guidance with { SuggestedRoute = route.Tool };
+                    if (route.Mode == RoutingMode.Hint) turnGuide = turnGuide with { SuggestedRoute = route.Tool };
                     if (route.Mode is RoutingMode.Forced or RoutingMode.None)
-                        turnGuide = guidance with { ToolChoice = route.Tool };
+                        turnGuide = turnGuide with { ToolChoice = route.Tool };
                 }
 
-                if (subagentProfiles != null && options.MaxSubagents > 0 && !options.EvaluationOnly)
+                if (!toolsExhausted && subagentProfiles != null && options.MaxSubagents > 0 && !options.EvaluationOnly)
                     turnGuide = turnGuide with
                     {
                         Text = turnGuide.Text + "\nEligible subagent profiles for this turn (the latest catalog is authoritative). " +
@@ -549,30 +590,36 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 bool usedCompaction = false;
                 async Task<Message[]> ProjectRequest(Instructions guide, int limit)
                 {
-                    // Account for the actual instruction/current-turn envelope, including
-                    // transient metadata where present. Never shrink pending input.
-                    var overhead = Compaction.Estimate(BuildRequest(guide, []));
-                    if (!pending.Any(m => m is User) && history.Any(m => m is User) &&
-                        (guide.SuggestedRoute != null || todos.Count > 0 || agents is { Length: > 0 }))
-                    {
-                        // On a tool callback the last user may live in projected history.
-                        // Reserve the metadata it would carry without counting its text twice.
-                        var envelope = new User("");
-                        overhead = Compaction.Estimate(BuildRequest(guide, [envelope])) - Compaction.Estimate([envelope]);
-                    }
-                    if (overhead > limit) throw new ContextOverflowException(ContextOverflowException.CannotFit);
+                    var fixedShape = pricing.Measure(BuildRequest(guide, []));
+                    if (!fixedShape.HasImages && history.OfType<User>().Any(u => u.Images is { Count: > 0 }))
+                        fixedShape = fixedShape with { HasImages = true };
+                    long overhead = options.EvaluationOnly ? fixedShape.Total : Calibration.Predict(fixedShape).PreflightInputTokens;
+                    if (overhead > limit) throw await PreflightBlockedAsync("request_overhead");
+                    long HistoryCost(Message[] view) => Price(BuildRequest(guide, view)) - overhead;
                     var contextOptions = options with
                     {
                         ContextTokenBudget = (int)(limit - overhead),
                         SummaryTokenBudget = limit,
+                        SummaryEffort = guide.Effort == "low" ? guide.Effort : null,
+                        SummaryThinkingTokens = guide.Effort == "low" ? guide.ThinkingTokens : null,
                         ContextCacheVersion = selector == null || workspace.DecisionCacheVersion == null
                             ? "" : workspace.DecisionCacheVersion()
                     };
                     var projected = await compaction.ProjectAsync(history, prompt, contextOptions, selector, profile.Provider,
-                        u => EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(u), ModelKey: name, Measured: u)), token);
+                        u => EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(u), ModelKey: name, Measured: u)),
+                        token, HistoryCost, candidate => pricing.Measure(candidate).Total,
+                        kind => {
+                            var now = System.Diagnostics.Stopwatch.GetTimestamp();
+                            return EmitAsync(new(kind) { Trace = new(Guid.NewGuid(), ExecutionTrace.Current, now, now) });
+                        });
                     var request = BuildRequest(guide, projected);
-                    if (Compaction.Estimate(request) > limit)
-                        throw new ContextOverflowException(ContextOverflowException.CannotFit);
+                    if (Price(request) > limit)
+                    {
+                        var boundaries = ContextWindow.Boundaries(history);
+                        var floor = boundaries.Length == 0 ? history : RollingSummary.Protected(history, boundaries[^1]);
+                        throw await PreflightBlockedAsync(HistoryCost(floor) > contextOptions.ContextTokenBudget
+                            ? "protected_history" : "history_projection");
+                    }
                     usedCompaction = !ReferenceEquals(projected, history);
                     if (usedCompaction)
                         await EmitAsync(new("context_compacted", history.Length.ToString()));
@@ -636,8 +683,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 }
 
                 if (calls.Any(call => call.RejectedCodeArgumentBytes == null)) ToolBatchStarting?.Invoke(Snapshot());
+                int nativeCollectionSlots = canCollectAndAnswer ? options.MaxCalls - ids.Count : 0;
                 if (options.ParallelReads && calls.Count > 1 && (calls.All(workspace.CanRunInParallel) ||
-                    !options.AllowSubagentWrites && calls.All(c => c.Name == "subagent")))
+                    UseReadOnlyDelegationPool(options) && calls.All(c => c.Name == "subagent")))
                 {
                     bool orderedSubagents = calls.All(c => c.Name == "subagent");
                     Task? previousAdmit = null;
@@ -645,15 +693,19 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     for (int i = 0; i < calls.Count; i++)
                     {
                         var slot = orderedSubagents ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
-                        pendingCalls[i] = Dispatch(calls[i], options, token, admitAfter: previousAdmit, admitted: slot);
-                        previousAdmit = slot?.Task;
+                        pendingCalls[i] = Dispatch(calls[i], options, token, nativeCollectionSlots: nativeCollectionSlots, admitAfter: previousAdmit, admitted: slot);
+                        if (slot != null)
+                        {
+                            Task settled = Task.WhenAny(slot.Task, pendingCalls[i]);
+                            previousAdmit = previousAdmit == null ? settled : Task.WhenAll(previousAdmit, settled);
+                        }
                     }
                     var results = await Task.WhenAll(pendingCalls);
                     foreach (var result in results) await AddResultAsync(result);
                 }
                 else
                 {
-                    foreach (var call in calls) await AddResultAsync(await Dispatch(call, options, token));
+                    foreach (var call in calls) await AddResultAsync(await Dispatch(call, options, token, nativeCollectionSlots: nativeCollectionSlots));
                 }
                 token.ThrowIfCancellationRequested();
                 Volatile.Write(ref history, (Message[])[.. history, .. pending]);

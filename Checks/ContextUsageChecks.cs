@@ -187,9 +187,9 @@ internal static class ContextUsageChecks
             }
             catch (ContextOverflowException) when (ending is "length" or "error") { failed = true; }
             catch (InvalidDataException) when (ending == "filter") { failed = true; }
-            catch (EndOfStreamException) when (ending == "eof") { failed = true; }
-            catch (IOException) when (ending == "read") { failed = true; }
-            catch (JsonException) when (ending is "json" or "tool") { failed = true; }
+            catch (EndOfStreamException error) when (ending == "eof" && InferenceTelemetry.IsProviderInterruption(error)) { failed = true; }
+            catch (IOException error) when (ending == "read" && !InferenceTelemetry.IsProviderInterruption(error)) { failed = true; }
+            catch (JsonException error) when (ending is ("json" or "tool") && !InferenceTelemetry.IsProviderInterruption(error)) { failed = true; }
             catch (OperationCanceledException) when (ending == "cancel") { failed = true; }
 
             var task = registry.ObserveSession("fixture", conversation.Id)!.Tasks.Single();

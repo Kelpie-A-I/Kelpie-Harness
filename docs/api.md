@@ -54,6 +54,13 @@ selection. `reasoning` is optional. Set `readOnly` to true to prohibit mutations
 | cancel | Interrupt the active run, including an approval wait |
 | reply | Resolve one interaction by its ID |
 
+A model connection or stream that ends unexpectedly before completion returns
+HTTP 502 with the code `provider_response_interrupted` and a fixed message.
+No provider error body, endpoint or partial text is included. The Host does not
+replay the interrupted inference. Inspect history and completed tool results
+before explicitly continuing or sending a new turn. Client cancellation,
+context overflow and checkpoint I/O are not mapped to this error.
+
 For a question, show the text and submit the user's answer. For an approval,
 display the requested resource and offer explicit approve and deny controls.
 Only the exact string `approve` authorizes that interaction.
@@ -137,7 +144,7 @@ The filesystem and bound external services still refer to the same resources.
 Set `options.codeMode` to On, Off or Only. On exposes direct tools and
 `codemode` together. Only requires tool calls through C# scripts. Off blocks
 scripts. Set `parallelReads` to true for independent safe reads. The defaults
-for `maxCalls` and `maxTurns` are both 64, each configurable from 1 to 1024.
+for `maxCalls` and `maxTurns` are both 64, each configurable from 1 to 1024. After all call slots are consumed, any remaining model turn is response-only: it receives the committed results without tool definitions or a routing suggestion. An unsolicited further tool call still fails before dispatch; the run does not gain another turn or tool slot.
 
 Goals accept `maxAttempts` from 1 to 16. The default is one. Each additional
 attempt can issue model requests and perform actions under the same scope.
@@ -537,7 +544,9 @@ Set `subagentDepth` from 1 (direct children only) to 4. Descendants
 share the root's delegation count and token budget. Only direct delegates
 with a write-eligible profile and current write permission are eligible for writes. `subagentTimeoutSeconds` optionally limits an
 assignment, including its queue time, to 1–3600 seconds. Cancellation
-is cooperative. `subagentRoles` maps up to 16 additional read-only role
+is cooperative. An expired assignment returns `Subagent timed out.` and ends its
+worker or queued handoff with `timed_out`; an explicit stop remains `cancelled`.
+Neither outcome automatically retries the assignment or rolls back earlier effects. `subagentRoles` maps up to 16 additional read-only role
 names to instructions. For example, use
 `{"subagentRoles":{"reviewTests":"Check assertion quality and coverage."}}`.
 

@@ -3,8 +3,11 @@ using System.Text;
 
 namespace Kelpie.Providers;
 
-internal sealed class ProtectedModel(ILanguageModel inner) : ILanguageModel, IToolChoiceProvider
+internal sealed class ProtectedModel(ILanguageModel inner) : ILanguageModel, IContextToolSchema, IToolChoiceProvider
 {
+    long IContextToolSchema.Framing(Instructions guide) => (inner as IContextToolSchema)?.Framing(guide) ?? 0;
+    string IContextToolSchema.ResultContent(Result result) => (inner as IContextToolSchema)?.ResultContent(result) ?? result.Text;
+    string IContextToolSchema.ArgumentContent(ReadCall call) => (inner as IContextToolSchema)?.ArgumentContent(call) ?? call.Resource;
     public bool SupportsToolChoice => inner is IToolChoiceProvider { SupportsToolChoice: true };
     public bool SupportsSyntheticToolCalls => inner is not IToolChoiceProvider || ((IToolChoiceProvider)inner).SupportsSyntheticToolCalls;
 
@@ -45,7 +48,7 @@ internal sealed class ProtectedModel(ILanguageModel inner) : ILanguageModel, ITo
             CredentialOutputScope.CheckEncoded(text.ToString());
             token.ThrowIfCancellationRequested();
         }
-        catch (ContextOverflowException) { failure = new ContextOverflowException(ContextOverflowException.CannotFit); }
+        catch (ContextOverflowException ex) { failure = new ContextOverflowException(ContextOverflowException.CannotFit) { OutputLimit = ex.OutputLimit }; }
         catch (HttpRequestException ex) when (ex.StatusCode is System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.UnprocessableEntity)
         { failure = new HttpRequestException("The authenticated request was rejected.", null, ex.StatusCode); }
         catch (OperationCanceledException ex)

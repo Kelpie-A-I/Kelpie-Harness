@@ -48,15 +48,20 @@ internal static class SemanticFileSearch
         var files = await dispatch(find, token);
         if (!files.Success || files.OutputOrigin != "workspace") return Error("Workspace search unavailable.");
 
+        bool moreListedPaths = false;
         var candidates = new List<RetrievalCandidate>();
         var paths = new Dictionary<string, string>(StringComparer.Ordinal);
         var seen = new HashSet<string>(windows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         foreach (string entry in files.Text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
         {
             token.ThrowIfCancellationRequested();
-            if (paths.Count >= SemanticRetrieval.MaxCandidates) break;
             string? relative = CandidatePath(entry, directoryPath, windows);
             if (relative == null || !seen.Add(relative)) continue;
+            if (paths.Count == SemanticRetrieval.MaxCandidates)
+            {
+                moreListedPaths = true;
+                break;
+            }
             string id = (paths.Count + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
             paths.Add(id, relative);
             var read = new ReadCall($"{call.Id}.candidate-{id}", "read", JsonSerializer.Serialize(new { path = relative, limit = 40 }));
@@ -66,14 +71,20 @@ internal static class SemanticFileSearch
                 candidates.Add(new(id, $"{relative}\n{SemanticJudge.Preview(result.Text, 640)}"));
         }
 
+        var coverage = new
+        {
+            scope = "assessed_previews", moreListedPaths,
+            unreadableListedPaths = paths.Count - candidates.Count,
+            listingCompleteness = "not_verified", globalAbsenceProven = false
+        };
         if (paths.Count != 0 && candidates.Count == 0)
             return new(call.Id, true, JsonSerializer.Serialize(new { status = "inconclusive", considered = 0,
-                source = "unavailable", matches = Array.Empty<object>() })) { OutputOrigin = "workspace_search" };
+                source = "unavailable", assessmentIssue = "no_readable_previews", coverage, matches = Array.Empty<object>() })) { OutputOrigin = "workspace_search" };
         var ranked = await SemanticRetrieval.FindAsync(query, candidates, judge, limit,
             judge.Authorizes(sandbox.RetrievalDecisionProvider), token);
         var output = new
         {
-            status = ranked.Status, considered = ranked.Considered, source = ranked.Source,
+            status = ranked.Status, considered = ranked.Considered, source = ranked.Source, assessmentIssue = ranked.AssessmentIssue, coverage,
             matches = ranked.Matches.Select(m => new { path = paths[m.Id], confidence = m.Confidence })
         };
         return new(call.Id, true, JsonSerializer.Serialize(output)) { OutputOrigin = "workspace_search" };

@@ -19,7 +19,7 @@ internal static class CodeModeReliabilityChecks
     private static string Bad => JsonSerializer.Serialize(new { script = SecretFixture });
     private static string Valid => JsonSerializer.Serialize(new { code = Script });
 
-    private sealed class Wire(Func<int, string, string> reply) : HttpMessageHandler
+    internal sealed class Wire(Func<int, string, string> reply) : HttpMessageHandler
     {
         internal int Calls { get; private set; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
@@ -41,10 +41,10 @@ internal static class CodeModeReliabilityChecks
     private static string End(bool usage = true) =>
         (usage ? "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n" : "") + "data: [DONE]\n";
 
-    private static string Call(string arguments, string id = "bad-call", bool usage = true) =>
+    internal static string Call(string arguments, string id = "bad-call", bool usage = true) =>
         Frame("tool_calls", Fragment(0, id, "codemode", arguments)) + End(usage);
 
-    private static string Final(string text) => "data: " + JsonSerializer.Serialize(new
+    internal static string Final(string text) => "data: " + JsonSerializer.Serialize(new
     {
         choices = new[] { new { delta = new { content = text }, finish_reason = "stop" } }
     }) + "\n" + End();
@@ -55,7 +55,7 @@ internal static class CodeModeReliabilityChecks
             MandatoryConfirmation: true) { McpTool = new("fixture", "effect") }
     };
 
-    private static ModelCatalog Catalog(HttpClient client, bool forcedStop = false) =>
+    internal static ModelCatalog Catalog(HttpClient client, bool forcedStop = false) =>
         new("fixture", new Dictionary<string, ModelProfile>
         {
             ["fixture"] = new(new Chat(client, new Uri("https://fixture.invalid/chat"), "fixture", acceptForcedStop: forcedStop), true)
@@ -82,8 +82,131 @@ internal static class CodeModeReliabilityChecks
             result.RootElement.GetProperty("Text").GetString() == CodeModeHelp.InvalidArguments;
     }
 
+    private static async Task ForcedStop(Action<bool, string> check)
+    {
+        Message[] history = [new Instructions("Fixture", Tools: new Dictionary<string, string> { ["codemode"] = CodeModeHelp.Describe(null) })
+            { ToolChoice = "codemode" }, new User("Use the advertised tool")];
+        foreach (string arguments in new[] { Valid, Bad, "{", "[]", """{"code":" "}""", """{"code":42}""", """{"code":"a","code":"b"}""" })
+        {
+            bool schema = false;
+            using var wire = new Wire((_, body) =>
+            {
+                using var json = JsonDocument.Parse(body);
+                var root = json.RootElement;
+                var parameters = root.GetProperty("tools")[0].GetProperty("function").GetProperty("parameters");
+                schema = root.GetProperty("tool_choice").GetProperty("function").GetProperty("name").GetString() == "codemode" &&
+                    parameters.GetProperty("additionalProperties").ValueKind == JsonValueKind.False &&
+                    parameters.GetProperty("required").EnumerateArray().Single().GetString() == "code" &&
+                    parameters.GetProperty("properties").GetProperty("code").GetProperty("description").GetString()!.Contains("C# statements");
+                int middle = arguments.Length / 2;
+                return Frame(null, Fragment(0, "forced", "codemode", arguments[..middle])) +
+                    Frame("stop", new { index = 0, function = new { arguments = arguments[middle..] } }) + End();
+            });
+            using var client = new HttpClient(wire);
+            var model = SubQ.Profile(client, "fixture-only", model: "fixture-model").Provider;
+            var events = await model.StreamAsync(history, default).ToArrayAsync();
+            var call = events.OfType<Request>().Single().Call;
+            check(schema && wire.Calls == 1 && events is [Usage { InputTokens: 12, OutputTokens: 3 }, Request] &&
+                call is { Id: "forced", Name: "codemode" } && (arguments == Valid
+                    ? call.Resource == Script && call.RejectedCodeArgumentBytes == null
+                    : call.Resource == "" && call.RejectedCodeArgumentBytes == Encoding.UTF8.GetByteCount(arguments)),
+                "Forced SubQ stop preserves valid scripts byte-for-byte or returns a non-executable failed receipt after usage");
+        }
+        const string harmless = """{"code":"return 1;"}""";
+        static string[] RejectedStops(string arguments)
+        {
+            string stop = Frame("stop", Fragment(0, "forced", "codemode", arguments));
+            return [
+                stop.Replace("\"type\":\"function\",", "", StringComparison.Ordinal),
+                stop.Replace("\"type\":\"function\"", "\"type\":\"other\"", StringComparison.Ordinal),
+                stop.Replace("\"id\":\"forced\"", "\"id\":\"old\",\"id\":\"forced\"", StringComparison.Ordinal),
+                stop.Replace("\"name\":\"codemode\"", "\"name\":\"read\",\"name\":\"codemode\"", StringComparison.Ordinal),
+                stop.Replace("\"index\":0", "\"index\":1,\"index\":0", StringComparison.Ordinal),
+                stop.Replace("\"choices\":[{", "\"choices\":[{\"index\":1,", StringComparison.Ordinal),
+                stop.Replace("\"id\":\"forced\"", "\"id\":\"not safe\"", StringComparison.Ordinal),
+                stop.Replace("\"arguments\":", "\"arguments\":\"\",\"arguments\":", StringComparison.Ordinal),
+                stop.Replace("\"choices\":[", "\"choices\":[],\"choices\":[", StringComparison.Ordinal),
+                stop.Replace("\"function\":{", "\"function\":{},\"function\":{", StringComparison.Ordinal),
+                Frame(null, Fragment(0, "old", "codemode", "")) + stop,
+                Frame(null, Fragment(0, "forced", "read", "")) + stop,
+                Frame("stop", Fragment(1, "forced", "codemode", arguments)),
+                Frame("stop", Fragment(0, "first", "codemode", harmless), Fragment(1, "second", "codemode", arguments)),
+                Frame("stop", Fragment(0, "forced", "read", arguments)),
+                Frame("content_filter", Fragment(0, "forced", "codemode", arguments)),
+                Frame("length", Fragment(0, "forced", "codemode", arguments))
+            ];
+        }
+        foreach (string arguments in new[] { Bad, harmless, """{"code":" "}""" })
+        foreach (string bad in RejectedStops(arguments))
+        {
+            using var wire = new Wire((_, _) => bad + End());
+            using var client = new HttpClient(wire);
+            var model = SubQ.Profile(client, "fixture-only", model: "fixture-model").Provider;
+            var seen = new List<ModelEvent>();
+            bool failed = false;
+            try { await foreach (var item in model.StreamAsync(history, default)) seen.Add(item); }
+            catch (InvalidDataException) { failed = true; }
+            check(failed && wire.Calls == 1 && !seen.OfType<Request>().Any() && seen.OfType<Usage>().Count() == 1,
+                "Ambiguous or incomplete forced stop cannot produce a Code Mode receipt or dispatch");
+        }
+        bool forced = false, paired = false;
+        using var stream = new Wire((number, body) =>
+        {
+            if (number == 1)
+            {
+                using var request = JsonDocument.Parse(body);
+                forced = request.RootElement.GetProperty("tool_choice").GetProperty("function").GetProperty("name").GetString() == "codemode";
+                return Frame("stop", Fragment(0, "bad-call", "codemode", Bad)) + End();
+            }
+            if (number != 2) throw new InvalidDataException();
+            paired = Pair(body, "bad-call", false);
+            return Final("recovered without operation");
+        });
+        using var http = new HttpClient(stream);
+        var models = new ModelCatalog("fixture", new Dictionary<string, ModelProfile>
+            { ["fixture"] = SubQ.Profile(http, "fixture-only", model: "fixture-model") });
+        int batches = 0, effects = 0;
+        var conversation = new Conversation("forced-stop", models, Grants(() => (++effects).ToString()),
+            advisor: new RoutingProtocols.ToolAdvisor("codemode"));
+        var registry = new Shared();
+        registry.Open(conversation);
+        conversation.Agent.ToolBatchStarting += _ => batches++;
+        var answer = await conversation.RunAsync("Inspect the fixture", new(CodeMode: CodeExposure.Only, Model: "fixture",
+            Reasoning: "low", MaxTurns: 2, MaxCalls: 1));
+        var task = registry.ObserveSession("forced-stop", conversation.Id)!.Tasks.Single();
+        var trace = registry.ObserveTask("forced-stop", conversation.Id, task.Id, 0, 256)!;
+        var failedTool = trace.Events.Single(e => e.Kind == "tool_result");
+        var failedModel = trace.Events.Single(e => e.Inference?.Kind == "llm" && e.Status == "failed");
+        check(forced && paired && stream.Calls == 2 && batches == 0 && effects == 0 && answer == "recovered without operation" &&
+            failedTool.Status == "failed" && failedTool.Span?.Source == CodeModeHelp.InvalidArgumentsSource &&
+            failedTool.Span.ParentId == failedModel.Span?.Id && task.TraceCounts is { UnpairedSpans: 0 } &&
+            !JsonSerializer.Serialize(trace).Contains(SecretFixture, StringComparison.Ordinal),
+            "A routed forced SubQ stop reaches the normal session repair path with one failed trace, no dispatch and no replay");
+
+        bool forcedAmbiguous = false;
+        using var ambiguous = new Wire((_, body) =>
+        {
+            using var request = JsonDocument.Parse(body);
+            forcedAmbiguous = request.RootElement.GetProperty("tool_choice").GetProperty("function").GetProperty("name").GetString() == "codemode";
+            return Frame(null, Fragment(0, "forced", "read", "")) + Frame("stop", Fragment(0, "forced", "codemode", harmless)) + End();
+        });
+        using var fixture = new HttpClient(ambiguous);
+        var blockedModels = new ModelCatalog("fixture", new Dictionary<string, ModelProfile>
+            { ["fixture"] = SubQ.Profile(fixture, "fixture-only", model: "fixture-model") });
+        int dispatched = 0, workers = 0;
+        var guard = new Session(blockedModels, new Workspace(Grants(() => (++effects).ToString())) { ObserveScripts = _ => workers++ },
+            new RoutingProtocols.ToolAdvisor("codemode"));
+        guard.ToolBatchStarting += _ => dispatched++;
+        bool blocked = false;
+        try { await guard.RunAsync("Inspect the fixture", new(Model: "fixture", Reasoning: "low", CodeMode: CodeExposure.Only)).ToArrayAsync(); }
+        catch (InvalidDataException) { blocked = true; }
+        check(blocked && forcedAmbiguous && ambiguous.Calls == 1 && dispatched == 0 && workers == 0 && effects == 0 && !guard.History.OfType<Result>().Any(),
+            "A forced stop with contradictory identity and valid C# never dispatches, retries or records a synthetic tool result");
+    }
+
     internal static async Task Run(Action<bool, string> check)
     {
+        await ForcedStop(check);
         foreach (string arguments in new[]
         {
             Bad, """{"code":null}""", """{"code":{"script":"x"}}""", """{"code":"a","code":"b"}""",
@@ -314,6 +437,7 @@ internal static class CodeModeReliabilityChecks
         var rejected = await directWorkspace.ExecuteAsync(new("replay", "codemode", Script) { RejectedCodeArgumentBytes = 1 }, default);
         check(!rejected.Success && observed == 0 && attempted == 0,
             "A rejection marker cannot become an executable broker replay even with nonempty code");
+        await BrokerTaskRecoveryChecks.Portable(check);
         await CodeModeTypedChecks.Run(check);
         await CodeModeCompilerMatrix.Run(check, false);
     }
@@ -378,6 +502,7 @@ internal static class CodeModeReliabilityChecks
             errorWorkspace.Scripts.Snapshot().Count == 0,
             "Native oversized aggregate store rejects after one approved effect without losing its receipt or committing state");
 
+        await BrokerTaskRecoveryChecks.Native(check, token);
         await CodeModeTypedChecks.Native(check, token);
         await NativeCompilerRecovery(check, token);
         await NativeFiles(check, token);
@@ -505,7 +630,7 @@ internal static class CodeModeReliabilityChecks
                 await Verify(line, invoice, true) && workspace.TaskDiff().Files.Select(f => f.Path).Order(StringComparer.Ordinal).SequenceEqual(["Invoice.cs", "Line.cs"]);
             check(baseline && functionallyCorrect && paired && correctPair && wire.Calls == 3 &&
                 contractReads == 1 && approvals == 2 && scripts == 1 && batches == 1 &&
-                rows.Length == 2 && !rows[0].Success && rows[1].Success && !rows.All(r => r.Success),
+                rows.Length == 2 && !rows[0].Success && rows[1].Success && rows[1].HostBrokerActivity is { SuccessfulWriteOrEditCalls: 2 } && !rows.All(r => r.Success),
                 "Native multi-file typed repair recovers functionally without hiding the rejected strict attempt");
         }
         finally { Directory.Delete(root, true); }

@@ -163,7 +163,8 @@ static byte[] Compile(string body)
             or "System.Linq.dll" or "System.Collections.dll" or "System.Text.Json.dll"
             or "System.Threading.Tasks.dll" or "System.Console.dll" or "System.Memory.dll")
         .Append(typeof(ScriptApi).Assembly.Location);
-    var compilation = CSharpCompilation.Create("Script", [CSharpSyntaxTree.ParseText(source)],
+    var tree = CSharpSyntaxTree.ParseText(source);
+    var compilation = CSharpCompilation.Create("Script", [tree],
         paths.Select(path => MetadataReference.CreateFromFile(path)),
         new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, concurrentBuild: false));
     using var buffer = new MemoryStream();
@@ -171,6 +172,8 @@ static byte[] Compile(string body)
     if (!result.Success)
         throw new ScriptCompilationFailure(compilation, result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)
             .Take(10).ToArray(), bodyStartLine, bodyLines);
+    var unobserved = ScriptDiagnostics.UnobservedCalls(compilation, tree);
+    if (unobserved.Length != 0) throw new ScriptCompilationFailure(compilation, unobserved, bodyStartLine, bodyLines);
     return buffer.ToArray();
 }
 
@@ -249,7 +252,7 @@ internal static class Bridge
             _ => "runtime_other"
         };
         lock (Output) lock (Values)
-            channel.WriteLine(JsonSerializer.Serialize(new { ok = error == null, category,
+            channel.WriteLine(JsonSerializer.Serialize(new { ok = error == null, category, pendingBroker = !Pending.IsEmpty,
                 codes = (exception as ScriptCompilationFailure)?.Codes,
                 output = Output.ToString().TrimEnd('\n'), error, store = Values }));
     }

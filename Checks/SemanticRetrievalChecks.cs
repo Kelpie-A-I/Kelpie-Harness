@@ -4,6 +4,14 @@ using Kelpie;
 
 internal static class SemanticRetrievalChecks
 {
+    private static int Answer(string behavior, string id) => behavior switch
+    {
+        "absent" => 0,
+        "denies-existing" => id == "candidate-1" ? 1 : 0,
+        "claims-missing" => id == "exists" ? 1 : 0,
+        _ => id is "exists" or "candidate-1" || behavior == "both" ? 1 : 0
+    };
+
     private sealed class Model(string behavior = "answer", string? expected = null) : ILanguageModel
     {
         internal int Calls;
@@ -27,15 +35,15 @@ internal static class SemanticRetrievalChecks
             var answers = input.RootElement.GetProperty("questions").EnumerateArray().Select(question =>
             {
                 string id = question.GetProperty("id").GetString()!;
-                int index = id == "exists" ? behavior == "absent" ? 0 : 1 :
-                    id == "candidate-1" || behavior == "both" ? 1 : 0;
+                int index = Answer(behavior, id);
                 return new { id, index, confidence = id == "candidate-2" ? .85 : .98 };
             }).ToArray();
             yield return new Delta(JsonSerializer.Serialize(answers.Reverse()));
         }
     }
 
-    private sealed class Advisor(string provider, string? expected = null) : IBatchDecisionModel
+    private sealed class Advisor(string provider, string? expected = null, string behavior = "answer",
+        bool deferCandidates = false, bool outage = false) : IBatchDecisionModel
     {
         public string DecisionModelId => provider;
         internal int Calls;
@@ -46,8 +54,9 @@ internal static class SemanticRetrievalChecks
                 state.Contains("foreign-mcp-data", StringComparison.Ordinal) ||
                 expected != null && !state.Contains(expected, StringComparison.Ordinal)) throw new InvalidDataException();
             Calls++;
+            if (outage) throw new IOException("Synthetic advisor unavailable.");
             return Task.FromResult(new DecisionBatch(questions.Reverse().Select(q =>
-                new DecisionAnswer(q.Id, q.Id is "exists" or "candidate-1" ? 1 : 0, .95)).ToArray()));
+                new DecisionAnswer(q.Id, Answer(behavior, q.Id), deferCandidates && q.Id != "exists" ? .2 : .95)).ToArray()));
         }
     }
 
@@ -89,6 +98,31 @@ internal static class SemanticRetrievalChecks
             absent is { Status: "no_adequate_result", Matches.Count: 0 } &&
             malformed is { Status: "inconclusive", Matches.Count: 0 },
             "Retrieval ranks independent relevance and refuses a forced winner on absence or malformed judgment");
+
+        foreach (var (behavior, status, matches) in new[]
+        {
+            ("answer", "answered", 1), ("absent", "no_adequate_result", 0),
+            ("denies-existing", "inconclusive", 0), ("claims-missing", "inconclusive", 0)
+        })
+        foreach (string route in new[] { "session", "decision", "mixed", "outage" })
+        {
+            var model = new Model(behavior);
+            var advisor = new Advisor("fixture", behavior: behavior, deferCandidates: route == "mixed", outage: route == "outage");
+            var physical = new List<InferenceMeasurement>();
+            var engine = route == "session" ? null : new DecisionEngine(advisor, new(), new(), a =>
+            {
+                if (a.Inference is { } row) physical.Add(row);
+                return Task.CompletedTask;
+            });
+            var judge = new SemanticJudge(engine, model, 8000, _ => Task.CompletedTask);
+            var result = await SemanticRetrieval.FindAsync("account access", candidates, judge, 2, true, token);
+            string source = route switch { "mixed" => "mixed", "decision" => "decision_model", _ => "session_model" };
+            check(result.Status == status && result.Considered == candidates.Length && result.Matches.Count == matches &&
+                (matches == 0 || result.Matches[0].Id == "account") && result.Source == source &&
+                model.Calls == (route == "decision" ? 0 : 1) && advisor.Calls == (route == "session" ? 0 : 1) &&
+                physical.Count == advisor.Calls && physical.All(row => row.DecisionWork?.Hooks is [{ Purpose: "SemanticRetrieval", Questions: 3 }]),
+                $"Semantic retrieval preserves consistent evidence and abstains on contradictions: {behavior}/{route}");
+        }
 
         check(SemanticFileSearch.NormalizePath(".\\./docs\\.\\guides\\", true, allowRoot: true) == "docs/guides" &&
             SemanticFileSearch.CandidatePath(".\\./topic\\.\\guide.md", "docs/guides", true) == "docs/guides/topic/guide.md" &&

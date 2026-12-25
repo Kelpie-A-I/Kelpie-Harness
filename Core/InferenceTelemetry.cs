@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 
 namespace Kelpie;
@@ -27,11 +28,17 @@ public sealed record InferenceMeasurement(string Kind, ModelIdentity Identity, s
     long? InputTokens, long? OutputTokens, long? CacheReadTokens = null, long? CacheWriteTokens = null,
     long? UnreportedCacheInput = null, decimal? ReportedUsd = null, decimal? EstimatedUsd = null,
     ProviderRateLimits? RateLimits = null, ResponseTiming? ResponseTiming = null, DecisionWork? DecisionWork = null,
-    string? Purpose = null, string? ReasoningEffort = null);
+    string? Purpose = null, string? ReasoningEffort = null)
+{
+    public InputForecast? Preflight { get; init; }
+}
 
 public static class InferenceTelemetry
 {
     private static readonly AsyncLocal<Action<ProviderRateLimits>?> CurrentQuota = new();
+    private static readonly ConditionalWeakTable<Exception, object> InterruptedProviders = new();
+
+    public static bool IsProviderInterruption(Exception error) => InterruptedProviders.TryGetValue(error, out _);
 
     public static void ReportRateLimits(ProviderRateLimits limits) => CurrentQuota.Value?.Invoke(limits);
 
@@ -50,7 +57,10 @@ public static class InferenceTelemetry
     {
         internal ILanguageModel Inner => inner;
 
-        public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
+        public IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history, CancellationToken token) =>
+            StreamAsync(history, null, token);
+
+        internal async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history, InputForecast? forecast,
             [EnumeratorCancellation] CancellationToken token)
         {
             var time = clock ?? TimeProvider.System;
@@ -72,6 +82,13 @@ public static class InferenceTelemetry
                     bool more;
                     CurrentQuota.Value = value => limits = value;
                     try { more = await stream.MoveNextAsync(); }
+                    catch (Exception error) when (error is HttpRequestException { StatusCode: null } or
+                        HttpIOException or EndOfStreamException or SocketException or IOException { InnerException: SocketException })
+                    {
+                        token.ThrowIfCancellationRequested();
+                        InterruptedProviders.GetValue(error, static _ => new object());
+                        throw;
+                    }
                     finally { CurrentQuota.Value = previous; }
                     if (!more) break;
                     var item = stream.Current;
@@ -118,7 +135,7 @@ public static class InferenceTelemetry
                 var measurement = new InferenceMeasurement("llm", identity, status,
                     (long)time.GetElapsedTime(started).TotalMilliseconds, input, output, read, written, unreported,
                     RateLimits: limits, ResponseTiming: timing, Purpose: instruction?.TracePurpose ?? "response",
-                    ReasoningEffort: instruction?.Effort);
+                    ReasoningEffort: instruction?.Effort) { Preflight = forecast };
                 await report(new("inference", Inference: measurement)
                 { Trace = trace with { Ended = Stopwatch.GetTimestamp(), OutputCalls = outputCalls,
                     Source = complete && rejectedArguments && !token.IsCancellationRequested ? CodeModeHelp.InvalidArgumentsSource : null } });

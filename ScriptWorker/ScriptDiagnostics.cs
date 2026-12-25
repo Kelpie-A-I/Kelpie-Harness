@@ -2,9 +2,80 @@ using System.Globalization;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Operations;
 
 internal static class ScriptDiagnostics
 {
+    private static readonly DiagnosticDescriptor Unobserved = new("KCM001", "Unobserved broker task",
+        "Await the broker SDK call, or retain its task and await it before finishing. Do not discard the task.",
+        "Code Mode", DiagnosticSeverity.Error, true);
+
+    private static readonly DiagnosticDescriptor TaskValue = new("KCM002", "Task used as script output",
+        "A task is not the result. Await the task before returning, printing or storing its value. If it has no result, await it as a statement.",
+        "Code Mode", DiagnosticSeverity.Error, true);
+
+    internal static Diagnostic[] UnobservedCalls(CSharpCompilation compilation, SyntaxTree tree)
+    {
+        var errors = new List<Diagnostic>();
+        SemanticModel? model = null;
+        foreach (var call in tree.GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>())
+        {
+            SyntaxNode value = call;
+            while (value.Parent is ParenthesizedExpressionSyntax parentheses) value = parentheses;
+            if (value.Parent is not ExpressionStatementSyntax)
+            {
+                if (value.Parent is not AssignmentExpressionSyntax assignment || assignment.Right != value ||
+                    !assignment.IsKind(SyntaxKind.SimpleAssignmentExpression) || assignment.Parent is not ExpressionStatementSyntax ||
+                    assignment.Left is not IdentifierNameSyntax { Identifier.ValueText: "_" }) continue;
+                model ??= compilation.GetSemanticModel(tree);
+                if (model.GetOperation(assignment.Left) is not IDiscardOperation) continue;
+            }
+            model ??= compilation.GetSemanticModel(tree);
+            if (model.GetSymbolInfo(call).Symbol is not IMethodSymbol { IsStatic: true, ContainingType: var type, ReturnType: INamedTypeSymbol task } ||
+                task.Name != "Task" || task.ContainingNamespace.ToDisplayString() != "System.Threading.Tasks" ||
+                !type.ContainingNamespace.IsGlobalNamespace || type.Name is not ("Tools" or "Decisions" or "Models") ||
+                type.ContainingAssembly.Identity.Name != typeof(ScriptApi).Assembly.GetName().Name) continue;
+            errors.Add(Diagnostic.Create(Unobserved, call.GetLocation()));
+            if (errors.Count == 10) break;
+        }
+        if (errors.Count < 10)
+        {
+            var root = tree.GetRoot();
+            foreach (var node in root.DescendantNodes())
+            {
+                ExpressionSyntax? value = null;
+                if (node is ReturnStatementSyntax { Expression: { } returned })
+                {
+                    model ??= compilation.GetSemanticModel(tree);
+                    if (model.GetEnclosingSymbol(returned.SpanStart) is IMethodSymbol
+                        { Name: "Run", MethodKind: MethodKind.Ordinary, ContainingType.Name: "Script" })
+                        value = returned;
+                }
+                else if (node is ArgumentSyntax arg && arg.Parent?.Parent is InvocationExpressionSyntax invocation &&
+                    (invocation.Expression is SimpleNameSyntax method && method.Identifier.ValueText is "Text" or "Store" ||
+                     invocation.Expression is MemberAccessExpressionSyntax member && member.Name.Identifier.ValueText is "Text" or "Store"))
+                {
+                    model ??= compilation.GetSemanticModel(tree);
+                    if (model.GetOperation(arg) is IArgumentOperation { Parameter: { } parameter } &&
+                        parameter.ContainingSymbol is IMethodSymbol owner && owner.IsStatic &&
+                        SymbolEqualityComparer.Default.Equals(owner.ContainingType, compilation.GetTypeByMetadataName("ScriptApi")) &&
+                        (owner.Name, parameter.Ordinal) is ("Text", 0) or ("Store", 1))
+                        value = arg.Expression;
+                }
+                if (value == null || model == null || model.GetTypeInfo(value).Type is not INamedTypeSymbol actual) continue;
+                var taskType = compilation.GetTypeByMetadataName("System.Threading.Tasks.Task");
+                for (var current = actual; current != null; current = current.BaseType)
+                {
+                    if (!SymbolEqualityComparer.Default.Equals(current, taskType)) continue;
+                    errors.Add(Diagnostic.Create(TaskValue, value.GetLocation()));
+                    break;
+                }
+                if (errors.Count == 10) break;
+            }
+        }
+        return errors.ToArray();
+    }
+
     internal static string Describe(CSharpCompilation compilation, Diagnostic diagnostic, int bodyStartLine, int bodyLines)
     {
         string location = "";
@@ -26,6 +97,7 @@ internal static class ScriptDiagnostics
         string detail = diagnostic.Id switch
         {
             "CS0029" => Conversion(compilation, model, expression),
+            "CS1503" => ArgumentConversion(compilation, model, site),
             "CS0019" => Operands(compilation, model, expression),
             "CS0828" => ValueRequired(compilation, model, site?.AncestorsAndSelf().OfType<AnonymousObjectMemberDeclaratorSyntax>()
                 .FirstOrDefault()?.Expression, "An anonymous property needs a value."),
@@ -34,12 +106,34 @@ internal static class ScriptDiagnostics
             "CS8917" => ValueRequired(compilation, model, expression, "The delegate type could not be inferred."),
             "CS0103" => "Name is unavailable in this script. Check the spelling and the permitted catalog; use Text(DescribeTool(name)) for a tool contract.",
             "CS1061" or "CS0117" => Member(compilation, model, expression),
+            "CS1955" => "This member is not callable. Properties such as ValueKind, Length, AllTools and Namespaces are read without parentheses; call methods such as GetString() with parentheses.",
             "CS1002" => "Expected a semicolon.",
             "CS1026" => "Expected a closing parenthesis.",
             "CS1513" => "Expected a closing brace.",
             _ => diagnostic.Descriptor.MessageFormat.ToString(CultureInfo.InvariantCulture)
         };
         return diagnostic.Id + location + ": " + detail;
+    }
+
+    private static string ArgumentConversion(CSharpCompilation compilation, SemanticModel? model, SyntaxNode? site)
+    {
+        const string generic = "Argument type mismatch. Check the method signature and pass a value of the declared parameter type.";
+        if (model == null || site?.AncestorsAndSelf().OfType<ArgumentSyntax>().FirstOrDefault() is not { } arg ||
+            arg.Parent is not ArgumentListSyntax args || args.Parent is not InvocationExpressionSyntax invocation) return generic;
+        var candidates = model.GetSymbolInfo(invocation).CandidateSymbols;
+        if (candidates.Length != 1 || candidates[0] is not IMethodSymbol method ||
+            method.Parameters.Any(p => p.IsParams) || arg.RefKindKeyword.RawKind != 0) return generic;
+        int position = args.Arguments.IndexOf(arg);
+        var parameter = arg.NameColon != null
+            ? method.Parameters.FirstOrDefault(p => p.Name == arg.NameColon.Name.Identifier.ValueText)
+            : position >= 0 && position < method.Parameters.Length ? method.Parameters[position] : null;
+        if (parameter == null || model.ClassifyConversion(arg.Expression, parameter.Type).IsImplicit) return generic;
+        string? from = KnownType(compilation, model.GetTypeInfo(arg.Expression).Type);
+        string? to = KnownType(compilation, parameter.Type);
+        if (from == null || to == null || from == to) return generic;
+        string hint = from == $"Task<{to}>" ? " Await the task before passing its value."
+            : from == "JsonElement" && to == "string" ? " Inspect ValueKind; for a JSON string, extract it with GetString()." : "";
+        return $"Argument {position + 1} is {from}; the parameter expects {to}.{hint}";
     }
 
     private static string Conversion(CSharpCompilation compilation, SemanticModel? model, ExpressionSyntax? expression)
@@ -122,11 +216,21 @@ internal static class ScriptDiagnostics
 
     private static string Member(CSharpCompilation compilation, SemanticModel? model, ExpressionSyntax? expression)
     {
-        string? type = null;
-        if (model != null && expression?.AncestorsAndSelf().OfType<MemberAccessExpressionSyntax>().FirstOrDefault() is { } member)
-            type = KnownType(compilation, model.GetTypeInfo(member.Expression).Type);
-        return "Requested member is not available" + (type == null ? "" : $" on {type}") +
-            ". Check the declared helper signature and actual return type; do not treat JsonElement as an object with arbitrary properties.";
+        const string general = "Check the declared helper signature and actual return type.";
+        if (model == null || expression?.AncestorsAndSelf().OfType<MemberAccessExpressionSyntax>().FirstOrDefault() is not { } member)
+            return "Requested member is not available. " + general;
+        var receiver = model.GetTypeInfo(member.Expression).Type;
+        string? type = KnownType(compilation, receiver);
+        string hint = type switch
+        {
+            "JsonElement" => "Inspect ValueKind. For an object use TryGetProperty, for an array use EnumerateArray() or GetArrayLength(), and for a string use GetString(). JSON fields are not C# members.",
+            "Nullable<JsonElement>" => "Check and unwrap the nullable value first (if (value is JsonElement item)); inspect item.ValueKind before reading fields.",
+            "string" => "This is already text. Use Length without parentheses; parse as JSON only if the text actually contains JSON.",
+            _ when type?.StartsWith("Task<", StringComparison.Ordinal) == true => "Await the call first, then use members of the result, not of the task.",
+            _ when receiver is IArrayTypeSymbol => "Use the array's Length property; inspect an element before using its members.",
+            _ => general
+        };
+        return "Requested member is not available" + (type == null ? "" : $" on {type}") + ". " + hint;
     }
 
     private static string? KnownType(CSharpCompilation compilation, ITypeSymbol? type, int depth = 0)

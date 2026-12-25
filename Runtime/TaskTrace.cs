@@ -99,6 +99,21 @@ internal sealed class TaskTrace(Guid id, ActionMode mode)
             case "subagent_worktree":
                 Append(activity.Kind, child: child);
                 break;
+            case "context_summary_replanned":
+                Append(activity.Kind, child: child, status: "replanned",
+                    span: trace == null ? null : Span(trace, "context_summary", child, "replanned"));
+                break;
+            case "context_summary_duplicate_blocked":
+            case "context_summary_attempt_limit":
+                Append(activity.Kind, child: child, status: "blocked",
+                    span: trace == null ? null : Span(trace, "context_summary", child, "blocked"));
+                break;
+            case "context_preflight_blocked":
+                var blocked = trace?.Source is "protected_input" or "request_overhead" or "protected_history"
+                    or "history_projection" or "prepared_request" ? trace : null;
+                Append(activity.Kind, child: child, status: "blocked",
+                    span: blocked == null ? null : Span(blocked, "context_preflight", child, "blocked"));
+                break;
             case "approval_automatic":
                 var approved = activity.TraceCall ?? activity.Call;
                 Append("approval_automatic", tool: Tool(approved?.Name), child: child, status: "approved",
