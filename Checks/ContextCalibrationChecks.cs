@@ -318,7 +318,7 @@ internal static class ContextCalibrationChecks
 
     private static async Task Persistent(Action<bool,string> check)
     {
-        var root=Directory.CreateTempSubdirectory("kelpie-estimate-");
+        var root=new DirectoryInfo(CodeModeReliabilityChecks.CreateFixtureWorkspace("kelpie-estimate-"));
         try
         {
             var model=new Model(()=>[new Delta("ok"), new Usage(1250,2)]);
