@@ -37,7 +37,16 @@ internal static class BackgroundCollectionChecks
             }
             int round = Round++;
             int n = round < plan.Length ? plan[round] : 0;
-            if (n > 0 && (insist || catalog.ContainsKey("subagent_start")))
+            if (n is -2 or -3 or -4)
+            {
+                var waiting = new Request(new($"r{round}-wait", "subagent_wait",
+                    JsonSerializer.Serialize(new {id = n == -2 ? pending.Single() : Guid.Empty.ToString()})));
+                var start = new Request(new($"r{round}-start", "subagent_start",
+                    JsonSerializer.Serialize(new {task="second record", role="worker"})));
+                yield return n == -3 ? start : waiting;
+                yield return n == -3 ? waiting : start;
+            }
+            else if (n > 0 && (insist || catalog.ContainsKey("subagent_start")))
                 for (int j=0;j<n;j++)
                 {
                     yield return new Request(new($"r{round}-{j}", "subagent_start", JsonSerializer.Serialize(new { task="local work", role="worker" })));
@@ -58,9 +67,28 @@ internal static class BackgroundCollectionChecks
             yield return new Usage(10, 2);
         }
     }
+    private sealed class LastTurn : ILanguageModel
+    {
+        internal bool Start, Foreground;
+        public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history, [EnumeratorCancellation] CancellationToken token)
+        {
+            await Task.Yield();
+            token.ThrowIfCancellationRequested();
+            var names = history.OfType<Instructions>().Single().Tools!;
+            Start = names.ContainsKey("subagent_start");
+            Foreground = names.ContainsKey("subagent");
+            yield return new Delta("no background ticket");
+        }
+    }
+
     public static async Task Run(Action<bool,string> check)
     {
-        foreach (var (cap,plan,expected) in new (int,int[],int)[]{(1,[1],1),(2,[1],1),(3,[1,1],1),(3,[2],1),(4,[2],2),(4,[1,1],2),(6,[3],3)})
+        var final = new LastTurn();
+        var lastSession = new Session(final, new Workspace(new Dictionary<string,ReadGrant>()));
+        await lastSession.RunAsync("No later turn", new(MaxTurns:1, MaxCalls:8, MaxSubagents:8)).ToArrayAsync();
+        check(!final.Start && final.Foreground && lastSession.ActiveSubagents.Count == 0,
+            "The last permitted native turn does not advertise a background ticket that cannot be collected");
+        foreach (var (cap,plan,expected) in new (int,int[],int)[]{(1,[1],1),(2,[1],1),(3,[1,1],1),(3,[2],1),(4,[2],2),(4,[1,1],2),(6,[3],3),(4,[1,-2],2),(4,[1,-3],1),(4,[1,-4],1)})
         foreach (bool insist in new[]{ false, true })
         {
             var driver = new Peer(plan,cap,insist);
@@ -77,7 +105,7 @@ internal static class BackgroundCollectionChecks
             int refused = session.History.OfType<Result>().Count(r => r.FailureSource == "subagent_collection_limit");
             bool bound = driver.Catalogs[0].Contains("subagent_start") == (cap >= 2) &&
                 driver.Catalogs[0].Contains("subagent") && driver.Catalogs[^1].Contains("subagent_wait") == false;
-            bool refusedCorrectly = refused == (cap == 3 && (plan.Length == 1 || insist) || cap == 1 && insist ? 1 : 0);
+            bool refusedCorrectly = refused == (cap == 3 && (plan.Length == 1 || insist) || cap == 1 && insist || plan.Any(n => n is -3 or -4) ? 1 : 0);
             check(reply.SequenceEqual(["reports="+target]) && queued == target && ended == target && driver.Children == target &&
                 uncollected == 0 && bound && refusedCorrectly && session.ActiveSubagents.Count == 0,
                 $"Background collection budget {cap}/[{string.Join(',',plan)}]/insist={insist}: {string.Join(',',reply)}, admitted={queued}, ended={ended}, uncollected={uncollected}, refused={refused}");
