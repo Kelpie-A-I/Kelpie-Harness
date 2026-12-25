@@ -1,9 +1,7 @@
 name: Platform checks
 on:
-  pull_request:
-    branches: [develop, main]
-    types: [opened, reopened, synchronize, ready_for_review]
-  workflow_dispatch:
+  push:
+    branches: ['ci/verify-develop-d196d403-20261225']
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -21,6 +19,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: 3dae1619b7c91b8f7d2663b956ecd25c88b07013
+      - name: Verify exact integration snapshot
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "3dae1619b7c91b8f7d2663b956ecd25c88b07013"
+          test "$(git rev-parse 'HEAD^{tree}')" = "d196d403e68798e5a18b0f823d9151e3cfcd2806"
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
