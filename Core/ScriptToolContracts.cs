@@ -51,7 +51,7 @@ internal static class ScriptToolContracts
 
     internal static string Describe(ScriptToolInfo tool, bool workspaceFiles)
     {
-        var sb = new StringBuilder("await Tools.Call(name, args) -> JsonElement. ");
+        var sb = new StringBuilder("await Tools.Call(name, args) -> JsonElement; await Tools.CallText(name, args) -> string (non-string values as JSON). ");
         if (Helpers.TryGetValue(tool.Name, out var helper)) sb.Append(helper).Append(". ");
         if (KnownArguments(tool.Name, workspaceFiles) is string arguments)
             sb.Append("Arguments: ").Append(arguments).Append(". ");

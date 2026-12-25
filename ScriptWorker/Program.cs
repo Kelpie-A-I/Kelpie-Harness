@@ -339,6 +339,12 @@ public static class ScriptApi
 public static class Tools
 {
     public static Task<JsonElement> Call(string name, object? args = null) => Bridge.Call(name, args ?? new { });
+    public static async Task<string> CallText(string name, object? args = null)
+    {
+        JsonElement value = await Call(name, args);
+        return value.ValueKind == JsonValueKind.String ? value.GetString()! : value.GetRawText();
+    }
+
     public static async Task<string> Read(string path) => (await Call("read", path)).ToString();
     public static async Task<string[]> Find(string pattern, string path = ".") =>
         (await Call("find", new { path, pattern })).ToString().Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries);

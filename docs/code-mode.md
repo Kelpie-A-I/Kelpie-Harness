@@ -28,6 +28,7 @@ a corrected request must use a new ID. This does not retry any tool automaticall
 
 Compiler diagnostics include the compiler code, physical script line and column
 when available, known BCL source/target types, and fixed correction guidance.
+When Roslyn can identify a method group, a void expression, an untyped null, or a JSON value, the hint addresses that expression. Diagnostics never rewrite the script or infer a missing action.
 They do not echo raw diagnostic arguments, user-defined identifiers or mapped
 filenames. Fix compile errors before dispatch; a failed compile never starts
 brokered operations. A runtime, deadline, protocol or aggregate store rejection includes a bounded
@@ -41,7 +42,7 @@ strict run with no failed tool attempts; this recovery never changes a failed
 attempt to success.
 
 Run `dotnet run --no-build -c Release --project Checks -- --code-mode-reliability`
-for the portable regression and `--code-mode-reliability-native` for native
+for the portable regression, `--code-mode-compiler-matrix` for the expanded synthetic compilation matrix, and `--code-mode-reliability-native` for native
 worker/approval acceptance on a properly isolated host. These are scripted
 provider fixtures, not evidence of improved real LLM-generated scripts.
 Repeat the paired live benchmark separately with authorized credentials and
@@ -72,6 +73,7 @@ declared schemas; the same contract is available in `DescribeTool(name)`,
 `JsonElement`, not a C# string or an arbitrary CLR object. For text, inspect
 `ValueKind` and use `GetString()` on a string element. For structured values
 use `TryGetProperty` or `GetProperty` only on an object with a known field.
+When only text is needed, `string text = await Tools.CallText(name, args);` calls the same broker exactly once. It unwraps a JSON string and returns JSON text for any other kind, including the string `"null"` for JSON null. This is not a way to fetch original response bytes. It does not swallow errors, grant access, validate a schema, or retry. Use `Tools.Call` if you must distinguish a JSON string from another JSON value.
 MCP results are parsed JSON where possible, otherwise a string element;
 declared output schemas describe expected structure but are not validated by
 the broker. Missing schemas mean an unknown shape, not a generated return type.
@@ -104,7 +106,7 @@ return new { note, previous = Load<int>("matchCount") };
 | `Tools.Read(keyOrPath)`, `Tools.Find(pattern, path)`, `Tools.Grep(pattern, path)`, `Tools.Ls(path)` | Read or discover resources |
 | `Tools.Write(path, content)`, `Tools.Edit(path, oldText, newText)`, `Tools.Shell(command, timeout)`, `Tools.Bash(command, timeout)`, `Tools.PowerShell(command, timeout)` | Request workspace operations subject to approval and scope |
 | `Tools.Todo(new { action = "list" })`, `Tools.AskUser(question)` | Access session tasks or wait for clarification |
-| `Tools.Call(name, args)` | Call a named operation and return a JsonElement |
+| `Tools.Call(name, args)`, `Tools.CallText(name, args)` | One named broker operation; return a JsonElement or its text projection, respectively |
 | `Models.All`, `Models.Classify(model, context)`, `Models.GenerateImages(model, context)` | Use explicitly registered SDK model callbacks with at most four concurrent calls |
 
 For example, `await Tools.Call("mcp__read_guide")` invokes the fixed
