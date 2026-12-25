@@ -630,7 +630,7 @@ internal static class CodeModeReliabilityChecks
                 await Verify(line, invoice, true) && workspace.TaskDiff().Files.Select(f => f.Path).Order(StringComparer.Ordinal).SequenceEqual(["Invoice.cs", "Line.cs"]);
             check(baseline && functionallyCorrect && paired && correctPair && wire.Calls == 3 &&
                 contractReads == 1 && approvals == 2 && scripts == 1 && batches == 1 &&
-                rows.Length == 2 && !rows[0].Success && rows[1].Success && !rows.All(r => r.Success),
+                rows.Length == 2 && !rows[0].Success && rows[1].Success && rows[1].HostBrokerActivity is { SuccessfulWriteOrEditCalls: 2 } && !rows.All(r => r.Success),
                 "Native multi-file typed repair recovers functionally without hiding the rejected strict attempt");
         }
         finally { Directory.Delete(root, true); }

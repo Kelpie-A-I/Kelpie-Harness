@@ -88,12 +88,12 @@ internal sealed class CodeMode
         {
             var result = await Execute(call, catalog, models, invoke, token, engine, authorizeDecision, cacheVersion, trace, report, nestedOutcomes);
             if (!result.Success) trace?.Fail("host_rejected");
-            return result;
+            return result with { HostBrokerActivity = nestedOutcomes.Counts() };
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
             trace?.Fail("timeout");
-            return new(call.Id, false, "Script deadline exceeded. " + nestedOutcomes.FailureHint());
+            return new(call.Id, false, "Script deadline exceeded. " + nestedOutcomes.FailureHint()) { HostBrokerActivity = nestedOutcomes.Counts() };
         }
         catch (OperationCanceledException)
         {
@@ -103,7 +103,7 @@ internal sealed class CodeMode
         catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception or JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
         {
             trace?.Fail("worker_unavailable_or_protocol");
-            return new(call.Id, false, "Code Mode worker unavailable or invalid response. " + nestedOutcomes.FailureHint());
+            return new(call.Id, false, "Code Mode worker unavailable or invalid response. " + nestedOutcomes.FailureHint()) { HostBrokerActivity = nestedOutcomes.Counts() };
         }
         finally
         {

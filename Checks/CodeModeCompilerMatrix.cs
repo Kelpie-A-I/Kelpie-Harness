@@ -128,6 +128,43 @@ internal static class CodeModeCompilerMatrix
         yield return new("other methods", "var xs = new int[] { 1 }; return new { fn = xs.Select };",
             "var xs = new int[] { 1 }; return new { data = xs.Select(x => x).ToArray() };", "CS0828", "method group", "Count()");
         foreach (var probe in MemberCases()) yield return probe;
+        foreach (var probe in OutputAndArgumentCases()) yield return probe;
+    }
+
+    private static IEnumerable<Probe> OutputAndArgumentCases()
+    {
+        foreach (string source in new[]
+        {
+            "Tools.Read(\"fixture\")", "Tools.Find(\"*.cs\")", "Tools.Ls()", "Tools.Grep(\"name\")",
+            "Tools.Write(\"fixture\", \"text\")", "Tools.Edit(\"fixture\", \"old\", \"new\")",
+            "Tools.CallText(\"fixture\")", "Tools.Call(\"fixture\")", "Models.Classify(new {}, new {})",
+            "Decisions.Evaluate(\"relevant?\", \"fixture\")", "Task.WhenAll(Tools.Read(\"one\"), Tools.Read(\"two\"))",
+            "Task.FromResult(17)"
+        })
+        foreach (var format in new[] { "return VALUE;", "Text(VALUE);", "Store(\"result\", VALUE);",
+            "ScriptApi.Store(value: VALUE, key: \"value\");" })
+        foreach (bool local in new[] { false, true })
+        {
+            string prefix = local ? $"var {Marker} = {source};\n" : "";
+            string value = local ? Marker : source;
+            yield return new("task as output", prefix + format.Replace("VALUE", value),
+                prefix + format.Replace("VALUE", "await " + value), "KCM002", "Await the task", Marker);
+        }
+        foreach ((string call, string bad, string good, string hint) in new[]
+        {
+            ("await Tools.Read(VALUE);", "42", "\"file\"", "int; the parameter expects string"),
+            ("await Tools.Edit(\"file\", VALUE, \"new\");", "JsonSerializer.SerializeToElement(\"old\")", "\"old\"", "JsonElement; the parameter expects string"),
+            ("await Tools.Write(\"file\", VALUE);", "Tools.Read(\"other\")", "await Tools.Read(\"other\")", "Await the task"),
+            ("await Tools.Find(VALUE);", "new[] { \"name\" }", "\"name\"", "string[]; the parameter expects string"),
+            ("await Tools.Shell(\"test\", VALUE);", "\"20\"", "20", "string; the parameter expects int"),
+            ("await Tools.Grep(path: VALUE, pattern: \"x\");", "false", "\".\"", "bool; the parameter expects string"),
+            ("await Tools.CallText(VALUE);", "3", "\"fixture\"", "int; the parameter expects string")
+        })
+        foreach (bool local in new[] { false, true })
+        {
+            string Bad(string x) => local ? $"var {Marker} = {x};\n" + call.Replace("VALUE", Marker) : call.Replace("VALUE", x);
+            yield return new("argument types", Bad(bad), Bad(good), "CS1503", hint, "{0}");
+        }
     }
 
     internal static async Task Run(Action<bool, string> check, bool full)

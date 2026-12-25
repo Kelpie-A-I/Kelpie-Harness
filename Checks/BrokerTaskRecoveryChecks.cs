@@ -30,18 +30,36 @@ internal static class BrokerTaskRecoveryChecks
             "var Tools = new { Read = (Func<string, Task<string>>)(s => Task.FromResult(s)) }; Tools.Read(\"n\");"
         })
             check((await CodeModeTypedChecks.Compile(body)).Success, "Awaited, retained and unrelated tasks keep their existing C# semantics");
+        foreach (string body in new[]
+        {
+            "Task<string> Later() { return Tools.Read(\"n\"); } return await Later();",
+            "Func<Task<string>> later = () => { return Tools.Read(\"n\"); }; Text(await later());",
+            "void Text(Task t) {} Text(Task.CompletedTask);",
+            "var t = Tools.Read(\"n\"); Store(\"v\", await t);",
+            "var t = Tools.Read(\"n\"); Text(t.Status); return await t;",
+            "Task t = Task.CompletedTask; await t; Text(42);"
+        })
+            check((await CodeModeTypedChecks.Compile(body)).Success, "Legitimate task composition and explicitly selected task properties remain available");
+        var unknownArgument = await CodeModeTypedChecks.Compile("var PrivateFixture = new Version(); return await Tools.Read(PrivateFixture);");
+        check(!unknownArgument.Success && unknownArgument.Diagnostic.Contains("Argument type mismatch") &&
+            !unknownArgument.Diagnostic.Contains("PrivateFixture") && !unknownArgument.Diagnostic.Contains("Version") &&
+            !unknownArgument.Diagnostic.Contains("{0}"), "Unknown argument types have a usable source-free fallback");
+        await CodeModeBrokerEvidenceChecks.Wire(check);
         var ledger = new ScriptCallOutcomes(new Dictionary<string, ScriptToolInfo> { ["edit"] = new("edit", "") });
         var first = ledger.Start("edit");
         var second = ledger.Start("private-broker-fixture");
         first.Finish(true);
         check(ledger.HasUnconfirmed && ledger.FailureHint().Contains("no confirmed result") &&
             !ledger.FailureHint().Contains("private-broker-fixture"), "Pending broker requests are distinct from confirmed receipts with no argument leakage");
+        check(ledger.Counts() == new BrokerActivityCounts(1, 0, 1, 1), "Host activity separates successful edits from unresolved outcomes");
         second.Finish(false);
+        check(ledger.Counts() == new BrokerActivityCounts(1, 1, 0, 1), "Host activity keeps a caught failure distinct from a successful operation");
         check(!ledger.HasUnconfirmed, "Settled broker failures are not mistaken for pending requests");
     }
 
     internal static async Task Native(Action<bool, string> check, CancellationToken token)
     {
+        await CodeModeBrokerEvidenceChecks.Native(check, token);
         int effects = 0, verified = 0, approvals = 0;
         var calls = new List<ScriptAttemptReport>();
         string failing = """

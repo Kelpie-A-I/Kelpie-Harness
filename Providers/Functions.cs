@@ -87,7 +87,9 @@ internal static class Functions
         return tokens;
     }
 
-    internal static string ResultContent(Result result) => JsonSerializer.Serialize(new { result.Success, result.Text });
+    internal static string ResultContent(Result result) => result.HostBrokerActivity == null
+        ? JsonSerializer.Serialize(new { result.Success, result.Text })
+        : JsonSerializer.Serialize(new { result.Success, result.Text, result.HostBrokerActivity });
 
     internal static string ArgumentContent(ReadCall call) => JsonSerializer.Serialize(Encode(call));
 

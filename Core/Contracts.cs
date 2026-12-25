@@ -46,6 +46,9 @@ public sealed record User(string Text) : Message
     }
 }
 public sealed record Assistant(string Text, IReadOnlyList<ReadCall> Calls) : Message;
+internal sealed record BrokerActivityCounts(int ReturnedSuccess, int ReturnedFailureOrBlocked, int Unconfirmed,
+    int SuccessfulWriteOrEditCalls);
+
 public sealed record Result(string Id, bool Success, string Text, string Tool = "read") : Message
 {
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
@@ -60,6 +63,8 @@ public sealed record Result(string Id, bool Success, string Text, string Tool = 
     internal bool ScreenOutput { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     internal string? FailureSource { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal BrokerActivityCounts? HostBrokerActivity { get; init; }
 }
 
 public sealed record ReadCall(string Id, string Name, string Resource)

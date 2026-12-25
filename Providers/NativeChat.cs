@@ -24,6 +24,15 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
             : new { name, description, input_schema = schema };
     }
 
+    private static JsonElement GeminiResult(Result result) => result.HostBrokerActivity == null
+        ? JsonSerializer.SerializeToElement(new { success = result.Success, output = result.Text })
+        : JsonSerializer.SerializeToElement(new { success = result.Success, output = result.Text, hostBrokerActivity = result.HostBrokerActivity });
+
+    private string ToolContent(Result result) => result.HostBrokerActivity == null ? result.Text :
+        gemini ? GeminiResult(result).GetRawText() : Functions.ResultContent(result);
+
+    string IContextToolSchema.ResultContent(Result result) => ToolContent(result);
+
     private object Payload(IReadOnlyList<Message> history)
     {
         List<object> turns = [];
@@ -71,8 +80,8 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
                     break;
                 case Result result:
                     parts.Add(gemini ? new { functionResponse = new { id = result.Id, name = result.Tool,
-                            response = new { success = result.Success, output = result.Text } } }
-                        : new { type = "tool_result", tool_use_id = result.Id, content = result.Text, is_error = !result.Success });
+                            response = GeminiResult(result) } }
+                        : new { type = "tool_result", tool_use_id = result.Id, content = ToolContent(result), is_error = !result.Success });
                     break;
             }
         }
@@ -112,12 +121,12 @@ internal sealed class NativeChat(HttpClient client, Uri endpoint, string model, 
         return payload;
     }
 
-    private static long EstimateTurns(IReadOnlyList<Message> history) =>
+    private long EstimateTurns(IReadOnlyList<Message> history) =>
         history.Sum(m => m switch
         {
             User u => Encoding.UTF8.GetByteCount(u.PromptText) / 4L,
             Assistant a => Encoding.UTF8.GetByteCount(a.Text) / 4L + a.Calls.Sum(c => Encoding.UTF8.GetByteCount(c.Resource) / 4L),
-            Result r => Encoding.UTF8.GetByteCount(r.Text) / 4L,
+            Result r => Encoding.UTF8.GetByteCount(ToolContent(r)) / 4L,
             _ => 0L
         });
 

@@ -10,6 +10,10 @@ internal static class ScriptDiagnostics
         "Await the broker SDK call, or retain its task and await it before finishing. Do not discard the task.",
         "Code Mode", DiagnosticSeverity.Error, true);
 
+    private static readonly DiagnosticDescriptor TaskValue = new("KCM002", "Task used as script output",
+        "A task is not the result. Await the task before returning, printing or storing its value. If it has no result, await it as a statement.",
+        "Code Mode", DiagnosticSeverity.Error, true);
+
     internal static Diagnostic[] UnobservedCalls(CSharpCompilation compilation, SyntaxTree tree)
     {
         var errors = new List<Diagnostic>();
@@ -33,6 +37,41 @@ internal static class ScriptDiagnostics
                 type.ContainingAssembly.Identity.Name != typeof(ScriptApi).Assembly.GetName().Name) continue;
             errors.Add(Diagnostic.Create(Unobserved, call.GetLocation()));
             if (errors.Count == 10) break;
+        }
+        if (errors.Count < 10)
+        {
+            var root = tree.GetRoot();
+            foreach (var node in root.DescendantNodes())
+            {
+                ExpressionSyntax? value = null;
+                if (node is ReturnStatementSyntax { Expression: { } returned })
+                {
+                    model ??= compilation.GetSemanticModel(tree);
+                    if (model.GetEnclosingSymbol(returned.SpanStart) is IMethodSymbol
+                        { Name: "Run", MethodKind: MethodKind.Ordinary, ContainingType.Name: "Script" })
+                        value = returned;
+                }
+                else if (node is ArgumentSyntax arg && arg.Parent?.Parent is InvocationExpressionSyntax invocation &&
+                    (invocation.Expression is SimpleNameSyntax method && method.Identifier.ValueText is "Text" or "Store" ||
+                     invocation.Expression is MemberAccessExpressionSyntax member && member.Name.Identifier.ValueText is "Text" or "Store"))
+                {
+                    model ??= compilation.GetSemanticModel(tree);
+                    if (model.GetOperation(arg) is IArgumentOperation { Parameter: { } parameter } &&
+                        parameter.ContainingSymbol is IMethodSymbol owner && owner.IsStatic &&
+                        SymbolEqualityComparer.Default.Equals(owner.ContainingType, compilation.GetTypeByMetadataName("ScriptApi")) &&
+                        (owner.Name, parameter.Ordinal) is ("Text", 0) or ("Store", 1))
+                        value = arg.Expression;
+                }
+                if (value == null || model == null || model.GetTypeInfo(value).Type is not INamedTypeSymbol actual) continue;
+                var taskType = compilation.GetTypeByMetadataName("System.Threading.Tasks.Task");
+                for (var current = actual; current != null; current = current.BaseType)
+                {
+                    if (!SymbolEqualityComparer.Default.Equals(current, taskType)) continue;
+                    errors.Add(Diagnostic.Create(TaskValue, value.GetLocation()));
+                    break;
+                }
+                if (errors.Count == 10) break;
+            }
         }
         return errors.ToArray();
     }
@@ -58,6 +97,7 @@ internal static class ScriptDiagnostics
         string detail = diagnostic.Id switch
         {
             "CS0029" => Conversion(compilation, model, expression),
+            "CS1503" => ArgumentConversion(compilation, model, site),
             "CS0019" => Operands(compilation, model, expression),
             "CS0828" => ValueRequired(compilation, model, site?.AncestorsAndSelf().OfType<AnonymousObjectMemberDeclaratorSyntax>()
                 .FirstOrDefault()?.Expression, "An anonymous property needs a value."),
@@ -73,6 +113,27 @@ internal static class ScriptDiagnostics
             _ => diagnostic.Descriptor.MessageFormat.ToString(CultureInfo.InvariantCulture)
         };
         return diagnostic.Id + location + ": " + detail;
+    }
+
+    private static string ArgumentConversion(CSharpCompilation compilation, SemanticModel? model, SyntaxNode? site)
+    {
+        const string generic = "Argument type mismatch. Check the method signature and pass a value of the declared parameter type.";
+        if (model == null || site?.AncestorsAndSelf().OfType<ArgumentSyntax>().FirstOrDefault() is not { } arg ||
+            arg.Parent is not ArgumentListSyntax args || args.Parent is not InvocationExpressionSyntax invocation) return generic;
+        var candidates = model.GetSymbolInfo(invocation).CandidateSymbols;
+        if (candidates.Length != 1 || candidates[0] is not IMethodSymbol method ||
+            method.Parameters.Any(p => p.IsParams) || arg.RefKindKeyword.RawKind != 0) return generic;
+        int position = args.Arguments.IndexOf(arg);
+        var parameter = arg.NameColon != null
+            ? method.Parameters.FirstOrDefault(p => p.Name == arg.NameColon.Name.Identifier.ValueText)
+            : position >= 0 && position < method.Parameters.Length ? method.Parameters[position] : null;
+        if (parameter == null || model.ClassifyConversion(arg.Expression, parameter.Type).IsImplicit) return generic;
+        string? from = KnownType(compilation, model.GetTypeInfo(arg.Expression).Type);
+        string? to = KnownType(compilation, parameter.Type);
+        if (from == null || to == null || from == to) return generic;
+        string hint = from == $"Task<{to}>" ? " Await the task before passing its value."
+            : from == "JsonElement" && to == "string" ? " Inspect ValueKind; for a JSON string, extract it with GetString()." : "";
+        return $"Argument {position + 1} is {from}; the parameter expects {to}.{hint}";
     }
 
     private static string Conversion(CSharpCompilation compilation, SemanticModel? model, ExpressionSyntax? expression)

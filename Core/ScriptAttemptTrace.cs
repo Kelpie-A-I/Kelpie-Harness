@@ -63,7 +63,7 @@ internal sealed class ScriptAttemptTrace
     }
 
     private static bool IsCompilerCode(string value) =>
-        value == "KCM001" || value.Length is 6 or 7 && value.StartsWith("CS", StringComparison.Ordinal) &&
+        value is "KCM001" or "KCM002" || value.Length is 6 or 7 && value.StartsWith("CS", StringComparison.Ordinal) &&
         value.AsSpan(2).IndexOfAnyExceptInRange('0', '9') < 0;
 
     internal ScriptAttemptReport Snapshot()
