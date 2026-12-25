@@ -22,7 +22,10 @@ argument byte count still contributes to estimated token budget enforcement.
 For a Chat profile that explicitly accepts a forced-function `stop`, the
 same rules apply after that finish reason is normalized. The request must have
 actually sent a forced choice matching the single returned, advertised
-function. A missing function type or unstable ID still disqualifies recovery.
+function. Code Mode checks the canonical envelope and stable, positive function
+identity before accepting even a syntactically valid body. An ambiguous stop
+does not dispatch, fabricate a tool result or trigger a retry. Any reported
+provider usage is still retained.
 A blank body in an otherwise canonical call yields a failed receipt, not a
 usable first script.
 

@@ -112,18 +112,32 @@ internal static class CodeModeReliabilityChecks
                     : call.Resource == "" && call.RejectedCodeArgumentBytes == Encoding.UTF8.GetByteCount(arguments)),
                 "Forced SubQ stop preserves valid scripts byte-for-byte or returns a non-executable failed receipt after usage");
         }
-        string canonicalStop = Frame("stop", Fragment(0, "forced", "codemode", Bad));
-        foreach (string bad in new[] {
-            canonicalStop.Replace("\"type\":\"function\",", "", StringComparison.Ordinal),
-            canonicalStop.Replace("\"id\":\"forced\"", "\"id\":\"old\",\"id\":\"forced\"", StringComparison.Ordinal),
-            Frame(null, Fragment(0, "old", "codemode", "")) + canonicalStop,
-            Frame("stop", Fragment(1, "forced", "codemode", Bad)),
-            Frame("stop", Fragment(0, "first", "codemode", Valid), Fragment(1, "second", "codemode", Bad)),
-            Frame("stop", Fragment(0, "forced", "read", Bad)),
-            Frame("content_filter", Fragment(0, "forced", "codemode", Bad)),
-            Frame("length", Fragment(0, "forced", "codemode", Bad)),
-            Frame("stop", Fragment(0, "forced", "codemode", """{"code":" "}""")).Replace("\"type\":\"function\",", "", StringComparison.Ordinal)
-        })
+        const string harmless = """{"code":"return 1;"}""";
+        static string[] RejectedStops(string arguments)
+        {
+            string stop = Frame("stop", Fragment(0, "forced", "codemode", arguments));
+            return [
+                stop.Replace("\"type\":\"function\",", "", StringComparison.Ordinal),
+                stop.Replace("\"type\":\"function\"", "\"type\":\"other\"", StringComparison.Ordinal),
+                stop.Replace("\"id\":\"forced\"", "\"id\":\"old\",\"id\":\"forced\"", StringComparison.Ordinal),
+                stop.Replace("\"name\":\"codemode\"", "\"name\":\"read\",\"name\":\"codemode\"", StringComparison.Ordinal),
+                stop.Replace("\"index\":0", "\"index\":1,\"index\":0", StringComparison.Ordinal),
+                stop.Replace("\"choices\":[{", "\"choices\":[{\"index\":1,", StringComparison.Ordinal),
+                stop.Replace("\"id\":\"forced\"", "\"id\":\"not safe\"", StringComparison.Ordinal),
+                stop.Replace("\"arguments\":", "\"arguments\":\"\",\"arguments\":", StringComparison.Ordinal),
+                stop.Replace("\"choices\":[", "\"choices\":[],\"choices\":[", StringComparison.Ordinal),
+                stop.Replace("\"function\":{", "\"function\":{},\"function\":{", StringComparison.Ordinal),
+                Frame(null, Fragment(0, "old", "codemode", "")) + stop,
+                Frame(null, Fragment(0, "forced", "read", "")) + stop,
+                Frame("stop", Fragment(1, "forced", "codemode", arguments)),
+                Frame("stop", Fragment(0, "first", "codemode", harmless), Fragment(1, "second", "codemode", arguments)),
+                Frame("stop", Fragment(0, "forced", "read", arguments)),
+                Frame("content_filter", Fragment(0, "forced", "codemode", arguments)),
+                Frame("length", Fragment(0, "forced", "codemode", arguments))
+            ];
+        }
+        foreach (string arguments in new[] { Bad, harmless, """{"code":" "}""" })
+        foreach (string bad in RejectedStops(arguments))
         {
             using var wire = new Wire((_, _) => bad + End());
             using var client = new HttpClient(wire);
@@ -168,6 +182,26 @@ internal static class CodeModeReliabilityChecks
             failedTool.Span.ParentId == failedModel.Span?.Id && task.TraceCounts is { UnpairedSpans: 0 } &&
             !JsonSerializer.Serialize(trace).Contains(SecretFixture, StringComparison.Ordinal),
             "A routed forced SubQ stop reaches the normal session repair path with one failed trace, no dispatch and no replay");
+
+        bool forcedAmbiguous = false;
+        using var ambiguous = new Wire((_, body) =>
+        {
+            using var request = JsonDocument.Parse(body);
+            forcedAmbiguous = request.RootElement.GetProperty("tool_choice").GetProperty("function").GetProperty("name").GetString() == "codemode";
+            return Frame(null, Fragment(0, "forced", "read", "")) + Frame("stop", Fragment(0, "forced", "codemode", harmless)) + End();
+        });
+        using var fixture = new HttpClient(ambiguous);
+        var blockedModels = new ModelCatalog("fixture", new Dictionary<string, ModelProfile>
+            { ["fixture"] = SubQ.Profile(fixture, "fixture-only", model: "fixture-model") });
+        int dispatched = 0, workers = 0;
+        var guard = new Session(blockedModels, new Workspace(Grants(() => (++effects).ToString())) { ObserveScripts = _ => workers++ },
+            new RoutingProtocols.ToolAdvisor("codemode"));
+        guard.ToolBatchStarting += _ => dispatched++;
+        bool blocked = false;
+        try { await guard.RunAsync("Inspect the fixture", new(Model: "fixture", Reasoning: "low", CodeMode: CodeExposure.Only)).ToArrayAsync(); }
+        catch (InvalidDataException) { blocked = true; }
+        check(blocked && forcedAmbiguous && ambiguous.Calls == 1 && dispatched == 0 && workers == 0 && effects == 0 && !guard.History.OfType<Result>().Any(),
+            "A forced stop with contradictory identity and valid C# never dispatches, retries or records a synthetic tool result");
     }
 
     internal static async Task Run(Action<bool, string> check)

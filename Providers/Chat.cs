@@ -135,6 +135,12 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             if (data == "[DONE]")
             {
                 if (finish == "length" && calls.Count == 0) throw new ContextOverflowException("Generation reached its limit.");
+                bool canonicalCode = canonical && calls.Count == 1 && calls.TryGetValue(0, out var candidate) &&
+                    !candidate.IdentityChanged && candidate.SawFunctionType && candidate.Name == "codemode" &&
+                    candidate.Id is { Length: > 0 and <= 256 } candidateId &&
+                    candidateId.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.') &&
+                    instructions?.Tools?.ContainsKey("codemode") == true &&
+                    instructions.ToolChoice is null or "codemode";
                 // Some providers close a forced function stream with stop. Only accept this
                 // when explicitly opted in by the provider capability, and only for one
                 // explicitly requested, advertised function. Arguments still go through
@@ -143,16 +149,12 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
                     payload.ContainsKey("tool_choice") && instructions?.ToolChoice is string forced &&
                     forced != "none" && instructions.Tools?.ContainsKey(forced) == true &&
                     calls.Count == 1 && calls.TryGetValue(0, out var single) &&
-                    single.Name == forced && !string.IsNullOrWhiteSpace(single.Id))
+                    single.Name == forced && !string.IsNullOrWhiteSpace(single.Id) &&
+                    (forced != "codemode" || canonicalCode))
                     finish = "tool_calls";
                 if (finish is not ("stop" or "tool_calls") || calls.Count > 0 && finish != "tool_calls")
                     throw new InvalidDataException("Incomplete generation.");
-                bool recoverable = canonical && finish == "tool_calls" && calls.Count == 1 && calls.TryGetValue(0, out var candidate) &&
-                    !candidate.IdentityChanged && candidate.SawFunctionType && candidate.Name == "codemode" &&
-                    candidate.Id is { Length: > 0 and <= 256 } candidateId &&
-                    candidateId.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.') &&
-                    instructions?.Tools?.ContainsKey("codemode") == true &&
-                    instructions.ToolChoice is null or "codemode";
+                bool recoverable = finish == "tool_calls" && canonicalCode;
                 if (reportedUsage != null) yield return reportedUsage;
                 foreach (var call in calls.Values)
                     yield return ParseTerminalCall(call, recoverable);
