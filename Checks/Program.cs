@@ -1,4 +1,6 @@
 using Kelpie;
+if (args is ["--subagent-load-matrix"]) { using var bound = new CancellationTokenSource(TimeSpan.FromMinutes(3)); Environment.ExitCode = await DelegationLoadStress.Matrix(bound.Token); return; }
+if (args.Length > 0 && args[0].StartsWith("--expanded-", StringComparison.Ordinal)) { Environment.ExitCode = await ExpandedVerify.Run(args); return; }
 if (args is ["--offline-bench" or "--offline-bench-native"]) { Environment.ExitCode = await OfflineDecisionBench.Run(args[0] == "--offline-bench-native"); return; }
 if (args is ["--autonomous-sim"]) { await AutonomousMatrix.Run(); return; }
 if (args is ["--semantic-file-live"]) { Environment.ExitCode = await SemanticPathMatrix.LiveRun(); return; }
@@ -67,6 +69,8 @@ if (args is ["--codex-quota-fixture", var quotaMode]) { await ExecutionTraceChec
 if (args is ["--overlays"]) { await OverlayChecks.Run(Check); return; }
 if (args is ["--credential-vault"]) { await CredentialVaultChecks.Run(Check); await VaultRequestChecks.Run(Check); return; }
 if (args is ["--credential-request-native"]) { await VaultRequestChecks.Native(Check); return; }
+if (args is ["--retrieval-coverage"]) { await RetrievalCoverageChecks.Run(Check); return; }
+if (args is ["--subagent-admission"]) { await DelegationAdmissionChecks.Run(Check); return; }
 if (args is ["--subagent-deadlines"]) { await SubagentChecks.Deadlines(Check); return; }
 if (args is ["--task-observability"]) { await TaskObservationChecks.Run(Check); return; }
 if (args is ["--context-calibration"]) { await ContextCalibrationChecks.Run(Check); return; }
@@ -154,6 +158,8 @@ catch (OperationCanceledException)
     Check(interrupted.History.Count == 0, "Cancellation interrupts reads and discards partial turns");
 }
 
+await RetrievalCoverageChecks.Run(Check);
+await DelegationAdmissionChecks.Run(Check);
 await DecisionContracts.Run(Check);
 await RoutingProtocols.Run(Check);
 await GoalAssessmentChecks.Run(Check);

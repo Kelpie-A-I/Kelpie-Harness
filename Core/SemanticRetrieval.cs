@@ -40,7 +40,7 @@ public static class SemanticRetrieval
         bool? exists = assessed.Yes("exists");
         if (exists == false)
         {
-            string status = material.Any(c => assessed.Yes(c.key) == true) ? "inconclusive" : "no_adequate_result";
+            string status = material.All(c => assessed.Yes(c.key) == false) ? "no_adequate_result" : "inconclusive";
             return new(status, [], snapshot.Length, assessed.Source);
         }
         var matches = material.Select((c, i) => (Key: c.key, Id: snapshot[i].Id, Order: i))

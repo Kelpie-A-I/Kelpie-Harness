@@ -266,3 +266,9 @@ It binds loopback only and requires port 5248 to be free. No provider keys
 or paid calls are used. A separate interrupted pending interaction verifies
 that a review-required rejection returns actionable metadata and makes no
 inference call. A rejected command does not create a new execution trace.
+
+Parallel foreground delegation admits eligible calls in the coordinator’s declared order even when intervening requests are rejected by validation or by an operator hook. Only admitted children emit child spans; denied calls keep their own ordinary tool result. The portable admission regression verifies that a later child cannot take an earlier eligible child’s last slot.
+
+Retrieval with incomplete individual judgments reports an inconclusive result, not confirmed absence. This resolution is local, emits no additional inference span or payload, and does not retry. The portable coverage cases check counts for the existing session and decision routes.
+
+Semantic coverage is derived from the existing authorized listing, 16 candidate slots and bounded previews. It reports scope and counts without additional tool or provider spans or path disclosure. Portable tests cover 0, 1, 16, 17 and 39 listed entries, aliases, filtered entries and a denied link fixture; the native fixture still requires a supported sandbox.

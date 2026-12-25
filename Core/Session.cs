@@ -665,7 +665,11 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     {
                         var slot = orderedSubagents ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
                         pendingCalls[i] = Dispatch(calls[i], options, token, admitAfter: previousAdmit, admitted: slot);
-                        previousAdmit = slot?.Task;
+                        if (slot != null)
+                        {
+                            Task settled = Task.WhenAny(slot.Task, pendingCalls[i]);
+                            previousAdmit = previousAdmit == null ? settled : Task.WhenAll(previousAdmit, settled);
+                        }
                     }
                     var results = await Task.WhenAll(pendingCalls);
                     foreach (var result in results) await AddResultAsync(result);
