@@ -215,7 +215,7 @@ and records no completed-task execution trace.
 | Operation | Trace source | Regression coverage |
 | --- | --- | --- |
 | LLM, Auto and reasoning | Logical stream, identity and selected effort; distinct timing sources | Portable timed fixtures and authenticated streaming Host smoke |
-| Decision hooks | Model, skills, reasoning, routing, context, approval, Goal, semantic retrieval, output screening, child report and Code Mode SDK at real dispatch | Portable task/decision fixtures; native SDK integration and authenticated Goal smoke |
+| Decision hooks | Model, skills, reasoning, routing, context, approval, Goal, semantic retrieval, output screening, child report and Code Mode SDK at real dispatch | Portable task/decision fixtures, including semantic consistency across session, advisor, mixed and fallback routes (no extra inference for a contradiction); native SDK integration and authenticated Goal smoke |
 | Native/host tools and approval | Shared dispatch span and interaction wait | Portable task checks; approved, cancelled and redacted HTTP runs |
 | Nested Code/Code Mode | Outer execution span with broker, MCP, decision and configured script-model children | Portable nested broker test and platform-native worker test |
 | Recoverable Code Mode argument failure | Failed LLM and correlated pre-dispatch code_mode result with fixed invalid_code_arguments source; no broker/worker child or replay. Native worker errors expose a bounded category in the outer span. | Code Mode reliability portable fixtures and native approved/denied/corrected-script and failure-category tests |

@@ -37,13 +37,18 @@ public static class SemanticRetrieval
             .. material.Select(c => new DecisionQuestion(c.key, $"Does {c.key} itself contain adequate material for the query?"))
         ];
         var assessed = await judge.AssessAsync(state, questions, allowDecision, "SemanticRetrieval", token);
-        if (assessed.Yes("exists") == false) return new("no_adequate_result", [], snapshot.Length, assessed.Source);
+        bool? exists = assessed.Yes("exists");
+        if (exists == false)
+        {
+            string status = material.Any(c => assessed.Yes(c.key) == true) ? "inconclusive" : "no_adequate_result";
+            return new(status, [], snapshot.Length, assessed.Source);
+        }
         var matches = material.Select((c, i) => (Key: c.key, Id: snapshot[i].Id, Order: i))
             .Where(c => assessed.Yes(c.Key) == true)
             .Select(c => new { c.Id, c.Order, assessed.Answers[c.Key].Confidence })
             .OrderByDescending(c => c.Confidence).ThenBy(c => c.Order).Take(limit)
             .Select(c => new RetrievalMatch(c.Id, c.Confidence)).ToArray();
-        if (assessed.Yes("exists") == true && matches.Length != 0)
+        if (exists == true && matches.Length != 0)
             return new("answered", Array.AsReadOnly(matches), snapshot.Length, assessed.Source);
         return new("inconclusive", [], snapshot.Length, assessed.Source);
     }
