@@ -1,5 +1,6 @@
 using Kelpie;
 if (args is ["--subagent-recovery-matrix"]) { await DelegationRecoveryChecks.Run(Check, true); return; }
+if (args is ["--subagent-collection-budget"]) { await BackgroundCollectionChecks.Run(Check); return; }
 if (args is ["--subagent-pool"]) { await DelegationPoolChecks.Run(Check); return; }
 if (args is ["--subagent-load-matrix"]) { using var bound = new CancellationTokenSource(TimeSpan.FromMinutes(3)); Environment.ExitCode = await DelegationLoadStress.Matrix(bound.Token); return; }
 if (args.Length > 0 && args[0].StartsWith("--expanded-", StringComparison.Ordinal)) { Environment.ExitCode = await ExpandedVerify.Run(args); return; }
@@ -165,6 +166,7 @@ catch (OperationCanceledException)
 
 await RetrievalCoverageChecks.Run(Check);
 await DelegationAdmissionChecks.Run(Check);
+await BackgroundCollectionChecks.Run(Check);
 await DecisionContracts.Run(Check);
 await RoutingProtocols.Run(Check);
 await GoalAssessmentChecks.Run(Check);

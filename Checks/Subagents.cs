@@ -411,6 +411,20 @@ internal static class SubagentChecks
         await coordinator.RunAsync("script", new(MaxSubagents:1, CodeMode:CodeExposure.Only), token).ToArrayAsync(token);
         var result = coordinator.History.OfType<Result>().Single();
         check(result.Success && result.Text.Contains("private result"), "Code-only sessions can delegate through the broker");
+        var backgroundModel = new Scenario((history, _) => Task.FromResult<ModelEvent[]>(history.Last() switch
+        {
+            User("script") => [new Request(new("outer", "codemode", """
+                var ticket = await Tools.CallText("subagent_start", new { task = "nested job", role = "review" });
+                return await Tools.Call("subagent_wait", JsonSerializer.Deserialize<JsonElement>(ticket));
+                """))],
+            User("nested job") => [new Delta("collected in one outer call")],
+            _ => [new Delta("done")]
+        }));
+        var nested = new Session(backgroundModel, new Workspace(new Dictionary<string, ReadGrant>()));
+        await nested.RunAsync("script", new(MaxSubagents:1, MaxCalls:1, CodeMode:CodeExposure.Only), token).ToArrayAsync(token);
+        check(nested.History.OfType<Result>().ToArray() is [{ Success:true } combined] &&
+            combined.Text.Contains("collected in one outer call", StringComparison.Ordinal) && nested.ActiveSubagents.Count == 0,
+            "An in-script background start and wait share one outer call without losing either nested broker result");
     }
 
 }

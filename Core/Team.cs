@@ -65,19 +65,19 @@ public sealed partial class Session
         }
     }
 
-    private Instructions DelegationGuide(Instructions guide, TurnOptions options, int callsLeft)
+    private Instructions DelegationGuide(Instructions guide, TurnOptions options, int callsLeft, bool collectionTurn)
     {
         if (options.MaxSubagents == 0 || guide.Tools?.ContainsKey("subagent") != true) return guide;
         var owner = coordinator ?? this;
         int admitted = Volatile.Read(ref owner.delegated);
         int startsLeft = Math.Min(callsLeft, Math.Max(0, options.MaxSubagents - admitted));
         int tickets = jobs.Count;
+        int background = collectionTurn ? Math.Min(startsLeft, Math.Max(0, callsLeft - tickets) / 2) : 0;
         var tools = new Dictionary<string, string>(guide.Tools, StringComparer.Ordinal);
-        if (startsLeft == 0)
-        {
-            tools.Remove("subagent");
-            tools.Remove("subagent_start");
-        }
+        if (startsLeft == 0) tools.Remove("subagent");
+        if (background == 0) tools.Remove("subagent_start");
+        else if (tools.TryGetValue("subagent_start", out var startHelp))
+            tools["subagent_start"] = startHelp + $" At most {background} new background ticket(s) this turn; reserve one later call per ticket.";
         if (tickets == 0) tools.Remove("subagent_wait");
         if (reports.IsEmpty) tools.Remove("subagent_report");
         int malformed = 0, rejected = 0;
@@ -87,7 +87,7 @@ public sealed partial class Session
                 if (result.Success || result.Tool is not ("subagent" or "subagent_start")) continue;
                 if (result.FailureSource == "subagent_arguments") malformed++;
                 else if (result.FailureSource is "subagent_limit" or "subagent_model" or "subagent_policy"
-                    or "subagent_profile" or "subagent_resume") rejected++;
+                    or "subagent_profile" or "subagent_resume" or "subagent_collection_limit") rejected++;
             }
         string state = admitted == 0 && malformed == 0 && rejected == 0 ? "" :
             $"\nDelegation: {startsLeft} new starts available, {tickets} uncollected background tickets, {callsLeft} total tool calls left. " +

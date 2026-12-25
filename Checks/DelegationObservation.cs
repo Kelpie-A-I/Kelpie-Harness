@@ -22,7 +22,7 @@ internal sealed class DelegationObservation
                 !admitted.ContainsKey(call.Id))
             {
                 string reason = result.FailureSource is "subagent_arguments" or "subagent_profile" or "subagent_policy"
-                    or "subagent_resume" or "subagent_limit" or "subagent_model" ? result.FailureSource : "unclassified";
+                    or "subagent_resume" or "subagent_limit" or "subagent_model" or "subagent_collection_limit" ? result.FailureSource : "unclassified";
                 rejections.AddOrUpdate(reason, 1, (_, n) => n + 1);
             }
         }

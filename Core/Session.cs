@@ -152,7 +152,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     }
 
     private async Task<Result> Dispatch(ReadCall call, TurnOptions options, CancellationToken token, bool nested = false,
-        Task? admitAfter = null, TaskCompletionSource? admitted = null)
+        int? nativeCollectionSlots = null, Task? admitAfter = null, TaskCompletionSource? admitted = null)
     {
         token.ThrowIfCancellationRequested();
         var id = Guid.NewGuid();
@@ -203,6 +203,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             else if (call.Name == "subagent_profiles" && subagentProfiles != null &&
                 options.MaxSubagents > 0 && call.Resource == "{}")
                 result = new(call.Id, true, ProfileList(options));
+            else if (call.Name == "subagent_start" && nativeCollectionSlots is int free && free <= jobs.Count)
+                result = new(call.Id, false, "No capacity to collect another background ticket in this run. No child was started.")
+                    { FailureSource = "subagent_collection_limit" };
             else if (call.Name is "subagent" or "subagent_start")
                 result = await DelegateAsync(call, options, token, admitAfter, admitted);
             else if (call.Name == "skill" && options.Skills == null &&
@@ -529,7 +532,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 List<ReadCall> calls = [];
                 await EmitAsync(new("message_start", Message: new Assistant("", [])));
                 var todos = workspace.Todos.Snapshot;
-                var turnGuide = DelegationGuide(guidance, options, options.MaxCalls - ids.Count);
+                var turnGuide = DelegationGuide(guidance, options, options.MaxCalls - ids.Count, iterations < options.MaxTurns);
                 bool toolsExhausted = ids.Count >= options.MaxCalls;
                 if (toolsExhausted)
                     turnGuide = turnGuide with
@@ -679,6 +682,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 }
 
                 if (calls.Any(call => call.RejectedCodeArgumentBytes == null)) ToolBatchStarting?.Invoke(Snapshot());
+                int nativeCollectionSlots = iterations < options.MaxTurns ? options.MaxCalls - ids.Count : 0;
                 if (options.ParallelReads && calls.Count > 1 && (calls.All(workspace.CanRunInParallel) ||
                     UseReadOnlyDelegationPool(options) && calls.All(c => c.Name == "subagent")))
                 {
@@ -688,7 +692,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     for (int i = 0; i < calls.Count; i++)
                     {
                         var slot = orderedSubagents ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
-                        pendingCalls[i] = Dispatch(calls[i], options, token, admitAfter: previousAdmit, admitted: slot);
+                        pendingCalls[i] = Dispatch(calls[i], options, token, nativeCollectionSlots: nativeCollectionSlots, admitAfter: previousAdmit, admitted: slot);
                         if (slot != null)
                         {
                             Task settled = Task.WhenAny(slot.Task, pendingCalls[i]);
@@ -700,7 +704,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 }
                 else
                 {
-                    foreach (var call in calls) await AddResultAsync(await Dispatch(call, options, token));
+                    foreach (var call in calls) await AddResultAsync(await Dispatch(call, options, token, nativeCollectionSlots: nativeCollectionSlots));
                 }
                 token.ThrowIfCancellationRequested();
                 Volatile.Write(ref history, (Message[])[.. history, .. pending]);
