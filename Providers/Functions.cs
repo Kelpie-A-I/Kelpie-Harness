@@ -12,6 +12,15 @@ internal interface IJsonResultModel : IFunctionSchemaModel
     string IContextToolSchema.ResultContent(Result result) => Functions.ResultContent(result);
 }
 
+internal interface IJsonArgumentModel : IJsonResultModel
+{
+    string IContextToolSchema.ArgumentContent(ReadCall call)
+    {
+        try { return Functions.ArgumentContent(call); }
+        catch (JsonException) { return call.Resource; }
+    }
+}
+
 internal static class Functions
 {
     public static object[] Definitions(IReadOnlyList<Message> history)
@@ -71,14 +80,16 @@ internal static class Functions
         {
             var function = JsonSerializer.SerializeToElement(definition).GetProperty("function");
             if (guide.Tools == null)
-                tokens += ContextPricing.Text(function.GetProperty("name").GetString()).Tokens +
-                    ContextPricing.Text(function.GetProperty("description").GetString()).Tokens;
-            tokens += 8 + ContextPricing.Text(function.GetProperty("parameters").GetRawText()).Tokens;
+                tokens += ContextPricing.Text(function.GetProperty("name").GetString()) +
+                    ContextPricing.Text(function.GetProperty("description").GetString());
+            tokens += 8 + ContextPricing.Text(function.GetProperty("parameters").GetRawText());
         }
         return tokens;
     }
 
     internal static string ResultContent(Result result) => JsonSerializer.Serialize(new { result.Success, result.Text });
+
+    internal static string ArgumentContent(ReadCall call) => JsonSerializer.Serialize(Encode(call));
 
     public static object Encode(ReadCall call) => call.Name switch
     {

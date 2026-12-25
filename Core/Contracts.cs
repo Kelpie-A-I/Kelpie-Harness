@@ -73,6 +73,7 @@ public sealed record Usage(long InputTokens, long OutputTokens, long CachedToken
 {
     [System.Text.Json.Serialization.JsonIgnore]
     public bool InputCountIncomplete { get; init; }
+    internal bool InputCountConflicting { get; init; }
     public long CacheWriteTokens { get; init; }
     public long UnreportedCacheInput { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
@@ -82,6 +83,22 @@ public sealed record Usage(long InputTokens, long OutputTokens, long CachedToken
     public double? CacheHitRate => InputTokens > UnreportedCacheInput
         ? (double)CachedTokens / (InputTokens - UnreportedCacheInput) : null;
 }
+internal struct InputAgreement
+{
+    private long? first;
+    private bool conflict;
+    internal Usage Check(Usage value)
+    {
+        conflict |= value.InputCountConflicting;
+        if (!value.InputCountIncomplete && value.InputTokens >= 0)
+        {
+            conflict |= first.HasValue && first.Value != value.InputTokens;
+            first ??= value.InputTokens;
+        }
+        return conflict ? value with { InputCountConflicting = true } : value;
+    }
+}
+
 public sealed record Delta(string Text) : ModelEvent;
 public sealed record Request(ReadCall Call) : ModelEvent;
 

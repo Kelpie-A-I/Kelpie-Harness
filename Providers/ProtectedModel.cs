@@ -7,6 +7,7 @@ internal sealed class ProtectedModel(ILanguageModel inner) : ILanguageModel, ICo
 {
     long IContextToolSchema.Framing(Instructions guide) => (inner as IContextToolSchema)?.Framing(guide) ?? 0;
     string IContextToolSchema.ResultContent(Result result) => (inner as IContextToolSchema)?.ResultContent(result) ?? result.Text;
+    string IContextToolSchema.ArgumentContent(ReadCall call) => (inner as IContextToolSchema)?.ArgumentContent(call) ?? call.Resource;
     public bool SupportsToolChoice => inner is IToolChoiceProvider { SupportsToolChoice: true };
     public bool SupportsSyntheticToolCalls => inner is not IToolChoiceProvider || ((IToolChoiceProvider)inner).SupportsSyntheticToolCalls;
 

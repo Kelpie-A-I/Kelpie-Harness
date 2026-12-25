@@ -15,7 +15,9 @@ internal static class ContextCalibrationChecks
     {
         Corpus(check);
         Scope(check);
+        await EncodedArguments(check);
         await Receipts(check);
+        await MergedFrames(check);
         await Persistent(check);
         await Projection(check);
         var mismatch = await ContextAdmissionAssay.Run(true);
@@ -36,7 +38,8 @@ internal static class ContextCalibrationChecks
             ("{\"k\":101},", 6), ("bin13.02=056/scale3; ", 10), ("réponse utile. ", 4),
             ("Ω=300; ", 4) };
         int paired = 0, unsafeOld = 0, unsafeNew = 0, falseOld = 0, falseNew = 0;
-        long errorOld = 0, errorNew = 0;
+        long errorOld = 0, errorNew = 0, errorMixed = 0;
+        int unsafeMixed = 0, falseMixed = 0;
         using var http = new HttpClient();
         var pricing = new ContextPricing((IContextToolSchema)new Chat(http, new Uri("https://fixture.invalid"), "test"));
         foreach (var rule in rules)
@@ -51,11 +54,19 @@ internal static class ContextCalibrationChecks
             calibration.Observe(earlier, new(prefix + rule.Tokens * prior, 19, 10));
             var shape = pricing.Measure(Build(n));
             long candidate = calibration.Predict(shape).PreflightInputTokens, baseline = Compaction.Estimate(Build(n));
+            var mixed = new ContextCalibration();
+            var other = rules[(Array.IndexOf(rules, rule) + 3) % rules.Length];
+            var cross = pricing.Measure([Guide, new User(string.Concat(Enumerable.Repeat(other.Unit, prior)))]);
+            mixed.Observe(cross, new(prefix + other.Tokens * prior, 10));
+            long mixedForecast = mixed.Predict(shape).PreflightInputTokens;
             long actual = prefix + rule.Tokens * n;
+            errorMixed += Math.Abs(mixedForecast - actual);
             errorOld += Math.Abs(baseline - actual);
             errorNew += Math.Abs(candidate - actual);
             foreach (int limit in new[] { 360, 720, 1080, 1440, 1800 })
             {
+                if (mixedForecast <= limit && actual > limit) unsafeMixed++;
+                if (mixedForecast > limit && actual <= limit) falseMixed++;
                 if (baseline <= limit && actual > limit) unsafeOld++;
                 if (candidate <= limit && actual > limit) unsafeNew++;
                 if (baseline > limit && actual <= limit) falseOld++;
@@ -64,12 +75,15 @@ internal static class ContextCalibrationChecks
             paired++;
         }
         Console.WriteLine($"Context synthetic corpus: pairs={paired}, budget decisions={5*paired}, MAE={errorOld/(double)paired:F1}->{errorNew/(double)paired:F1}, unsafe admission={unsafeOld}->{unsafeNew}, unnecessary projection={falseOld}->{falseNew}.");
+        Console.WriteLine($"Cross-family warm-up: pairs={paired}, MAE={errorMixed/(double)paired:F1}, unsafe admission={unsafeMixed}, unnecessary projection={falseMixed}.");
+        check(errorMixed < errorOld && unsafeMixed < unsafeOld && falseMixed <= 5*paired/10,
+            "A different preceding content family improves on the baseline without unbounded requests for compaction");
         check(paired == 576 && errorNew < errorOld/3 && unsafeNew < unsafeOld/4 && falseNew <= 5*paired/40,
             "Held-out synthetic price grammar improves forecasting on 576 separate pairs with bounded needless projections across 2,880 budget decisions");
         var dense = ContextPricing.Text(string.Concat(Enumerable.Repeat("1,2,", 100)));
         var prose = ContextPricing.Text(new string('a', 400));
-        check(dense.Tokens > 3 * prose.Tokens && dense.Extra > 0 && ContextPricing.Text("東京").Tokens == 3 &&
-            ContextPricing.Text("🧪").Tokens == 2 && ContextPricing.Text("é").Tokens == 1,
+        check(dense > 3 * prose && ContextPricing.Text("東京") == 3 &&
+            ContextPricing.Text("🧪") == 2 && ContextPricing.Text("é") == 1,
             "Equal UTF-8 volume does not price dense digits like prose; supplementary and multibyte text are not JSON escape sequences");
         var quoted = new Result("id", true, "東京🧪\"quoted\"");
         check(pricing.Measure([quoted]).Body > new ContextPricing(null).Measure([quoted]).Body,
@@ -79,11 +93,72 @@ internal static class ContextCalibrationChecks
             "Built-in adapter counts actual function parameter schemas in addition to advertised names and descriptions");
     }
 
+    private sealed class WireTap(string protocol) : HttpMessageHandler
+    {
+        internal JsonElement Body;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            using var parsed = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            Body = parsed.RootElement.Clone();
+            var data = protocol switch
+            {
+                "ollama" => """{"message":{"content":"ok"},"done":true}""",
+                "responses" => """data: {"type":"response.completed","response":{"status":"completed","output":[]}}""",
+                _ => """data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}""" + "\ndata: [DONE]"
+            };
+            return new(System.Net.HttpStatusCode.OK) { Content = new StringContent(data + "\n") };
+        }
+    }
+
+    private static async Task EncodedArguments(Action<bool,string> check)
+    {
+        foreach (string protocol in new[]{"chat","responses","ollama"})
+        foreach (string code in new[]{"""var line = "abc";""", "var path = \"C:\\\\fixture\";\nConsole.WriteLine(path);",
+            string.Concat(Enumerable.Repeat("Console.WriteLine(\"東京🧪\\\"測定\\\"\");\n",28))})
+        {
+            var tap = new WireTap(protocol);
+            using var http = new HttpClient(tap);
+            var endpoint = new Uri("https://fixture.invalid/test");
+            ILanguageModel model = protocol switch
+            {
+                "chat" => new Chat(http, endpoint, "model"),
+                "responses" => new Kelpie.Providers.Responses(http, endpoint, "model", _=>Task.FromResult("fixture")),
+                _ => new Ollama(http, "model", endpoint)
+            };
+            var schema = (IContextToolSchema)model;
+            var item = new ReadCall("c", "codemode", code);
+            var answer = new Assistant("",[item]);
+            Message[] request = [Guide,new User("inspect"),answer,new Result("c",true,"ok","codemode")];
+            await model.StreamAsync(request,default).ToArrayAsync();
+            var arg = protocol == "responses" ? tap.Body.GetProperty("input").EnumerateArray().First(x=>
+                x.TryGetProperty("type",out var t) && t.GetString()=="function_call").GetProperty("arguments") :
+                tap.Body.GetProperty("messages")[2].GetProperty("tool_calls")[0].GetProperty("function").GetProperty("arguments");
+            string expected;
+            if(protocol == "ollama")
+            {
+                check(arg.ValueKind == JsonValueKind.Object && arg.GetProperty("code").GetString()==code,
+                    "Ollama sends an object, not a string containing JSON");
+                expected = code;
+            }
+            else
+            {
+                expected = arg.GetString()!;
+                using var inner = JsonDocument.Parse(expected);
+                check(inner.RootElement.GetProperty("code").GetString()==code && expected != code,
+                    "The captured Chat/Responses inner JSON round-trips quoted, escaped and non-Latin Code Mode");
+            }
+            var cost = new ContextPricing(schema).Measure([answer]);
+            check(schema.ArgumentContent(item) == expected && cost.Body ==
+                16 + ContextPricing.Text(item.Id) + ContextPricing.Text(item.Name) + ContextPricing.Text(expected),
+                "The provider-specific argument representation contributes once, without double-counting its source");
+        }
+    }
+
     private static void Scope(Action<bool,string> check)
     {
         var c = new ContextCalibration();
         var model = new Model(() => [new Delta("ok")]);
-        var shape = new PromptShape(100, 500, 2, 20, false);
+        var shape = new PromptShape(100, 500, 2, false);
         c.Bind(model, Identity);
         c.Observe(shape, new(970, 150, 760) {CacheWriteTokens=55});
         check(c.Predict(shape) == new InputForecast(600,970,"receiptAdjusted") &&
@@ -91,7 +166,7 @@ internal static class ContextCalibrationChecks
             c.Predict(shape with {Body=200}).PreflightInputTokens == 485,
             "A single comparable receipt adjusts up once; an unseen prefix grows by local structure rather than multiplying a fixed overhead");
         foreach (var different in new[] { shape with {Header=102},shape with {Tools=1},
-            shape with {Density=55},shape with {HasImages=true} })
+            shape with {HasImages=true} })
             check(c.Predict(different).PreflightSource == "structural", "Incompatible structure or unknown image price stays uncalibrated");
         foreach (var bad in new Usage?[] { null, new(0, 9999), new(-1,9999), new(99,0){InputCountIncomplete=true},
             new(long.MaxValue,3) })
@@ -99,6 +174,16 @@ internal static class ContextCalibrationChecks
         c.Observe(shape with {HasImages=true},new(999,5));
         c.Observe(shape,new(16001,5),16000);
         check(c.Capture()!.Anchors.Length==1, "Missing, zero, incomplete, unrepresentable and multimodal totals do not train text prices");
+        var low = shape with {Body=700};
+        c.Observe(low,new(810,3));
+        var series=Enumerable.Range(1,1600).Select(n => c.Predict(shape with {Body=n}).PreflightInputTokens).ToArray();
+        check(series.Zip(series.Skip(1)).All(pair => pair.Second > pair.First) &&
+            series[600]-series[598] <= 3 && series[599] <= 720,
+            "A conflicting newer measurement cannot make two additional units cheaper at an anchor boundary, or force stale overcompaction");
+        c.Observe(shape,new(1200,3));
+        var reversed=Enumerable.Range(1,1600).Select(n => c.Predict(shape with {Body=n}).PreflightInputTokens).ToArray();
+        check(reversed.Zip(reversed.Skip(1)).All(pair => pair.Second > pair.First) &&
+            reversed[599]>=1200,"A newer larger miss raises prices monotonically without selecting an older optimistic anchor");
         c.Observe(shape,new(510,9));
         check(c.Predict(shape).PreflightInputTokens==600, "A fresh fitting observation never discounts the structural floor");
         for(int i=0;i<20;i++) c.Observe(shape with{Body=500+i}, new(700+i,0));
@@ -164,6 +249,71 @@ internal static class ContextCalibrationChecks
                 (kind=="evaluation"?chat.Agent.LastContextUsage==null:chat.Agent.LastContextUsage!.PreflightSource=="structural"),
                 $"Primary receipts ({kind}) train exactly once when eligible, with no cache/output inflation");
         }
+    }
+
+    private sealed class Frames(string wire) : HttpMessageHandler
+    {
+        internal int Calls;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Calls++;
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) {Content = new StringContent(wire)});
+        }
+    }
+
+    private static async Task MergedFrames(Action<bool,string> check)
+    {
+        foreach (string protocol in new[]{"chat","gemini"})
+        foreach (var (counts, expected, eligible) in new (int?[],int,bool)[] {
+            ([1000,null,1300],1300,false), ([1300,1000],1000,false), ([0,1000],1000,false),
+            ([1000,1000],1000,true), ([null,1000],1000,true), ([1000,null,1000],1000,true) })
+        {
+            var records = new List<string>();
+            foreach (var count in counts)
+            {
+                var fields = new Dictionary<string,int>();
+                if (count is int n) fields[protocol == "chat" ? "prompt_tokens" : "promptTokenCount"] = n;
+                fields[protocol == "chat" ? "completion_tokens" : "candidatesTokenCount"] = 3;
+                records.Add("data: " + (protocol == "chat" ? JsonSerializer.Serialize(new { usage=fields }) :
+                    JsonSerializer.Serialize(new { usageMetadata=fields })));
+            }
+            records.Add(protocol == "chat" ? """data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}""" :
+                """data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}""");
+            if(protocol=="chat")records.Add("data: [DONE]");
+            var transport=new Frames(string.Join("\n",records)+"\n");
+            using var http=new HttpClient(transport);
+            var endpoint=new Uri("https://fixture.invalid/");
+            ILanguageModel provider=protocol=="chat" ? new Chat(http,endpoint,"m") :
+                new NativeChat(http,endpoint,"m","synthetic",true,new CachePolicy());
+            var c=Open(provider);
+            var registry=new Shared();
+            registry.Open(c);
+            var receipts=new List<Usage>();
+            using var subscription=c.Agent.Subscribe(a => {if(a.Measured!=null)receipts.Add(a.Measured);return ValueTask.CompletedTask;});
+            await c.RunAsync("test wire counters",new(CodeMode:CodeExposure.Off));
+            var task=registry.ObserveSession("f",c.Id)!.Tasks.Single();
+            var events=registry.ObserveTask("f",c.Id,task.Id,0,256)!;
+            var measured=events.Events.Select(e=>e.Inference).OfType<InferenceMeasurement>().Single();
+            check(transport.Calls==1 && receipts.Count==1 && receipts[0].InputTokens==expected &&
+                c.Agent.LastContextUsage!.ReportedInputTokens==expected && measured.InputTokens==expected &&
+                c.Agent.Calibration.Capture()?.Anchors.Length==(eligible?1:(int?)null) &&
+                !JsonSerializer.Serialize(receipts).Contains("Conflicting",StringComparison.Ordinal),
+                $"{protocol}: repeated/split stream counts retain exactly one public receipt; training eligible={eligible}");
+        }
+        var split=new Frames("""
+            data: {"usage":{"prompt_tokens":1000}}
+
+            data: {"usage":{"completion_tokens":3}}
+
+            data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}
+
+            data: [DONE]
+            """.Replace("\r",""));
+        using var client=new HttpClient(split);
+        var chat=Open(new Chat(client,new Uri("https://fixture.invalid"),"m"));
+        await chat.RunAsync("separate counters",new(CodeMode:CodeExposure.Off));
+        check(chat.Agent.Calibration.Capture()?.Anchors is [{Actual:1000}] && chat.ReportedUsage["main"].OutputTokens==3,
+            "Input-only then output-only Chat frames reconcile once and remain usable for calibration");
     }
 
     private static async Task Persistent(Action<bool,string> check)

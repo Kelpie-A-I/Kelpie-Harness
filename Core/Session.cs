@@ -289,8 +289,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             if (attempt > 0) await EmitAsync(new("context_retry", size.ToString()));
             var observation = cache.Begin(name, profile.Cache, request, attempt > 0, compacted || attempt > 0);
             Usage? measured = null;
-            bool completed = false, retryContext = false, conflictingInput = false;
-            long? knownInput = null;
+            bool completed = false, retryContext = false;
+            var agreement = new InputAgreement();
             try
             {
                 bool started = false;
@@ -337,12 +337,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     if (!more) { completed = true; yield break; }
                     if (stream.Current is Usage usage)
                     {
-                        measured = usage;
-                        if (!usage.InputCountIncomplete && usage.InputTokens >= 0)
-                        {
-                            conflictingInput |= knownInput != null && knownInput != usage.InputTokens;
-                            knownInput = usage.InputTokens;
-                        }
+                        measured = agreement.Check(usage);
                         if (snapshot != null && !usage.InputCountIncomplete && usage.InputTokens >= 0)
                             Volatile.Write(ref contextUsage, snapshot.WithReportedInput(usage.InputTokens));
                     }
@@ -353,7 +348,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             finally
             {
                 cache.Finish(observation, measured, completed);
-                if (primary && completed && !token.IsCancellationRequested && !conflictingInput)
+                if (primary && completed && !token.IsCancellationRequested)
                     Calibration.Observe(shape, measured, profile.ContextLimit);
             }
             if (retryContext)

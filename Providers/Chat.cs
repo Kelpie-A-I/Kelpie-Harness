@@ -9,7 +9,7 @@ namespace Kelpie.Providers;
 public sealed class Chat(HttpClient client, Uri endpoint, string model, string? key = null,
     Func<CancellationToken, Task<string>>? resolveKey = null, bool useCacheId = false,
     string? budgetField = null, bool includeUsage = false, bool commandCode = false,
-    bool acceptForcedStop = false) : ILanguageModel, IJsonResultModel, IToolChoiceProvider
+    bool acceptForcedStop = false) : ILanguageModel, IJsonArgumentModel, IToolChoiceProvider
 {
     public bool SupportsToolChoice => !commandCode && !endpoint.IsLoopback;
     private static object Encode(Message message) => message switch
@@ -28,7 +28,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             tool_calls = answer.Calls.Select(call => new
             {
                 id = call.Id, type = "function",
-                function = new { name = call.Name, arguments = JsonSerializer.Serialize(Functions.Encode(call)) }
+                function = new { name = call.Name, arguments = Functions.ArgumentContent(call) }
             })
         },
         Assistant answer => new { role = "assistant", content = answer.Text },
@@ -128,6 +128,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
         string? finish = null;
         Usage? reportedUsage = null;
         bool canonical = true;
+        var inputAgreement = new InputAgreement();
         while (await reader.ReadLineAsync(token) is { } line)
         {
             if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
@@ -178,7 +179,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
                         ? CacheUsage.Read(usage, inputTokens, knownOutput, "prompt_tokens_details")
                         : (reportedUsage ?? new(-1, -1)) with { OutputTokens = knownOutput };
                     long? knownText = textTokens ?? (outputTokens < 0 ? reportedUsage?.StreamedTextTokens : null);
-                    reportedUsage = latest with { StreamedTextTokens = knownText <= knownOutput ? knownText : null };
+                    reportedUsage = inputAgreement.Check(latest with { StreamedTextTokens = knownText <= knownOutput ? knownText : null });
                     reportUsage(reportedUsage);
                 }
             }
