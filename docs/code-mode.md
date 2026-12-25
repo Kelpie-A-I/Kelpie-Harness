@@ -63,6 +63,48 @@ arguments, missing/multiple calls and compiler rejections separately; an
 actionable rejection is not a first-script success. Only a separate isolated
 execution test can verify the requested effect or its absence.
 
+### Unobserved broker tasks
+
+A direct call to an asynchronous `Tools`, `Decisions` or `Models` SDK method
+as a bare statement or an explicitly discarded task statement fails compilation
+with `KCM001`. Await it, or retain the task and await it before returning.
+`_ = await Tools.Edit(...);` and retaining tasks for `await Task.WhenAll(...)`
+are supported. The compiler does not rewrite the script, reject arbitrary
+C# warnings, or prove that every indirect task is awaited.
+
+A worker that otherwise reports success with outstanding broker requests does
+not commit its output or script store. The failed receipt summarizes what the
+broker observed; a pending or failed reply is not evidence of no external
+effect. Verify the result in a separate authorized read before deciding what
+is still missing. No retry, extra turn budget, rollback or approval is implied.
+If the script intentionally catches a settled error, the original C# semantics
+continue to apply. This is not a general detector of mistakes in generated code.
+
+### Native refactor recovery matrix
+
+Use `--code-mode-refactor-manifest` for the portable fixture/compile check. It
+defines, but does not execute, the native cases. On a host that passes the normal
+isolated worker preflight, run `--code-mode-refactor-native FAMILY 10` once for
+each of `rename`, `bounds`, `migration` and `reorder`. For a smoke test use
+one seed instead of ten. The GitHub Actions Linux jobs exercise all 240 cases
+with a synthetic Chat Completions adapter; they do not call a paid provider.
+Fixtures cover dependent references, half-open boundaries, a JSON key migration
+and parameter reordering. Each has ten names/data variants and six paths: clean
+first attempt, compiler repair, malformed-call repair, partial edit followed by
+an independent read and remaining edits, explicit denial, and cancellation after
+one committed edit. Denial and cancellation are containment outcomes, not solved
+engineering tasks. Each assertion checks the exact attempted mutations, approvals,
+untouched files and existing user edits. Completed refactors must also turn a
+failing behavior oracle into a passing one in an independent isolated worker.
+
+For a real paired trial, freeze baseline and candidate, the goal, workspace seed,
+permissions, model snapshot/settings and per-arm call/turn limits. Use fresh
+workspaces; counterbalance arm order. Report clean first attempts, recoveries
+conditional on each failure type, and final verified workspaces separately from
+blocked, cancelled or uncertain cases. A compile-only probe with no broker and
+no execution cannot establish a functional recovery rate. Stop on uncertain
+billing/transport or missing native preflight; do not replay.
+
 ## Example
 
 ```csharp

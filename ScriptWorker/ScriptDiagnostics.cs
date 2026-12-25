@@ -2,9 +2,41 @@ using System.Globalization;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Operations;
 
 internal static class ScriptDiagnostics
 {
+    private static readonly DiagnosticDescriptor Unobserved = new("KCM001", "Unobserved broker task",
+        "Await the broker SDK call, or retain its task and await it before finishing. Do not discard the task.",
+        "Code Mode", DiagnosticSeverity.Error, true);
+
+    internal static Diagnostic[] UnobservedCalls(CSharpCompilation compilation, SyntaxTree tree)
+    {
+        var errors = new List<Diagnostic>();
+        SemanticModel? model = null;
+        foreach (var call in tree.GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>())
+        {
+            SyntaxNode value = call;
+            while (value.Parent is ParenthesizedExpressionSyntax parentheses) value = parentheses;
+            if (value.Parent is not ExpressionStatementSyntax)
+            {
+                if (value.Parent is not AssignmentExpressionSyntax assignment || assignment.Right != value ||
+                    !assignment.IsKind(SyntaxKind.SimpleAssignmentExpression) || assignment.Parent is not ExpressionStatementSyntax ||
+                    assignment.Left is not IdentifierNameSyntax { Identifier.ValueText: "_" }) continue;
+                model ??= compilation.GetSemanticModel(tree);
+                if (model.GetOperation(assignment.Left) is not IDiscardOperation) continue;
+            }
+            model ??= compilation.GetSemanticModel(tree);
+            if (model.GetSymbolInfo(call).Symbol is not IMethodSymbol { IsStatic: true, ContainingType: var type, ReturnType: INamedTypeSymbol task } ||
+                task.Name != "Task" || task.ContainingNamespace.ToDisplayString() != "System.Threading.Tasks" ||
+                !type.ContainingNamespace.IsGlobalNamespace || type.Name is not ("Tools" or "Decisions" or "Models") ||
+                type.ContainingAssembly.Identity.Name != typeof(ScriptApi).Assembly.GetName().Name) continue;
+            errors.Add(Diagnostic.Create(Unobserved, call.GetLocation()));
+            if (errors.Count == 10) break;
+        }
+        return errors.ToArray();
+    }
+
     internal static string Describe(CSharpCompilation compilation, Diagnostic diagnostic, int bodyStartLine, int bodyLines)
     {
         string location = "";

@@ -44,19 +44,7 @@ jobs:
       - name: Exercise Linux isolation
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap util-linux
-          if ! bwrap --unshare-user --ro-bind / / /usr/bin/true; then
-            # Permit namespaces for bubblewrap on the CI host without changing the global AppArmor setting.
-            sudo apparmor_parser -r <<'PROFILE'
-          abi <abi/4.0>,
-          include <tunables/global>
-          profile kelpie-ci-bwrap /usr/bin/bwrap flags=(unconfined) {
-            userns,
-          }
-          PROFILE
-          fi
-          bwrap --unshare-user --ro-bind / / /usr/bin/true
+          bash .github/workflows/setup-bwrap.sh
           dotnet run --no-build -c Release --project Checks
       - name: Benchmark native Code Mode fixtures
         if: runner.os == 'Linux'
@@ -81,3 +69,24 @@ jobs:
           Start-Sleep -Seconds 5
           wsl.exe -d Ubuntu-24.04 --exec id
           dotnet run --no-build -c Release --project Checks -- --wsl
+
+  refactor-recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [rename, bounds, migration, reorder]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet build Checks/Checks.csproj -c Release -warnaserror
+      - run: bash .github/workflows/setup-bwrap.sh
+      - name: Verify native recovery, preservation, denial and cancellation
+        env:
+          FAMILY: ${{ matrix.family }}
+        run: dotnet run --no-build -c Release --project Checks -- --code-mode-refactor-native "$FAMILY" 10

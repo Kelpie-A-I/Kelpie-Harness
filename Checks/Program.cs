@@ -72,6 +72,19 @@ if (args is ["--task-observability"]) { await TaskObservationChecks.Run(Check); 
 if (args is ["--context-calibration"]) { await ContextCalibrationChecks.Run(Check); return; }
 if (args is ["--context-usage"]) { await ContextUsageChecks.Run(Check); return; }
 if (args is ["--context-recovery"]) { await ContextRecoveryChecks.Run(Check); return; }
+if (args is ["--code-mode-broker-recovery"]) { await BrokerTaskRecoveryChecks.Portable(Check); return; }
+if (args is ["--code-mode-refactor-manifest"]) { await CodeModeRefactorMatrix.Manifest(Check); return; }
+if (args is ["--code-mode-refactor-native", ..])
+{
+    if (args is not [_, var family, var seeds] || !CodeModeRefactorMatrix.Families.Contains(family) || !int.TryParse(seeds, out int seedCount) || seedCount is < 1 or > 10)
+    {
+        Console.Error.WriteLine("Expected a known refactor family and 1 to 10 seeds.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    Environment.ExitCode = await CodeModeRefactorMatrix.Native(family, seedCount, Check);
+    return;
+}
 if (args is ["--code-mode-compiler-matrix"]) { await CodeModeCompilerMatrix.Run(Check, true); return; }
 if (args is ["--code-mode-reliability"]) { await CodeModeReliabilityChecks.Run(Check); return; }
 if (args is ["--code-mode-reliability-native"]) { await CodeModeReliabilityChecks.Run(Check); await CodeModeReliabilityChecks.Native(Check, default); return; }

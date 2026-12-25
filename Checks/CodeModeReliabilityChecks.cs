@@ -19,7 +19,7 @@ internal static class CodeModeReliabilityChecks
     private static string Bad => JsonSerializer.Serialize(new { script = SecretFixture });
     private static string Valid => JsonSerializer.Serialize(new { code = Script });
 
-    private sealed class Wire(Func<int, string, string> reply) : HttpMessageHandler
+    internal sealed class Wire(Func<int, string, string> reply) : HttpMessageHandler
     {
         internal int Calls { get; private set; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
@@ -41,10 +41,10 @@ internal static class CodeModeReliabilityChecks
     private static string End(bool usage = true) =>
         (usage ? "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n" : "") + "data: [DONE]\n";
 
-    private static string Call(string arguments, string id = "bad-call", bool usage = true) =>
+    internal static string Call(string arguments, string id = "bad-call", bool usage = true) =>
         Frame("tool_calls", Fragment(0, id, "codemode", arguments)) + End(usage);
 
-    private static string Final(string text) => "data: " + JsonSerializer.Serialize(new
+    internal static string Final(string text) => "data: " + JsonSerializer.Serialize(new
     {
         choices = new[] { new { delta = new { content = text }, finish_reason = "stop" } }
     }) + "\n" + End();
@@ -55,7 +55,7 @@ internal static class CodeModeReliabilityChecks
             MandatoryConfirmation: true) { McpTool = new("fixture", "effect") }
     };
 
-    private static ModelCatalog Catalog(HttpClient client, bool forcedStop = false) =>
+    internal static ModelCatalog Catalog(HttpClient client, bool forcedStop = false) =>
         new("fixture", new Dictionary<string, ModelProfile>
         {
             ["fixture"] = new(new Chat(client, new Uri("https://fixture.invalid/chat"), "fixture", acceptForcedStop: forcedStop), true)
@@ -437,6 +437,7 @@ internal static class CodeModeReliabilityChecks
         var rejected = await directWorkspace.ExecuteAsync(new("replay", "codemode", Script) { RejectedCodeArgumentBytes = 1 }, default);
         check(!rejected.Success && observed == 0 && attempted == 0,
             "A rejection marker cannot become an executable broker replay even with nonempty code");
+        await BrokerTaskRecoveryChecks.Portable(check);
         await CodeModeTypedChecks.Run(check);
         await CodeModeCompilerMatrix.Run(check, false);
     }
@@ -501,6 +502,7 @@ internal static class CodeModeReliabilityChecks
             errorWorkspace.Scripts.Snapshot().Count == 0,
             "Native oversized aggregate store rejects after one approved effect without losing its receipt or committing state");
 
+        await BrokerTaskRecoveryChecks.Native(check, token);
         await CodeModeTypedChecks.Native(check, token);
         await NativeCompilerRecovery(check, token);
         await NativeFiles(check, token);

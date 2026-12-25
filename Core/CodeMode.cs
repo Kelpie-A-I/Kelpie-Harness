@@ -295,6 +295,13 @@ internal sealed class CodeMode
                     continue;
                 }
                 bool success = message.GetProperty("ok").GetBoolean();
+                if (success && (nestedOutcomes.HasUnconfirmed ||
+                    message.TryGetProperty("pendingBroker", out var pending) && pending.ValueKind == JsonValueKind.True))
+                {
+                    trace?.Fail("incomplete_broker");
+                    return new(call.Id, false, "Script ended before all broker replies were confirmed. Its output and script store were not committed. " +
+                        nestedOutcomes.FailureHint(), call.Name) { FailureSource = "code_mode_incomplete_broker" };
+                }
                 var output = message.GetProperty("output").GetString() ?? "";
                 if (success)
                 {

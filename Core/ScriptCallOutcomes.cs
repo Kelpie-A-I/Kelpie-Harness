@@ -7,12 +7,15 @@ internal sealed class ScriptCallOutcomes(IReadOnlyDictionary<string, ScriptToolI
     internal sealed class Receipt(string tool)
     {
         internal string Tool { get; } = tool;
-        private string status = "no confirmed result";
+        internal const string Pending = "no confirmed result";
+        private string status = Pending;
         internal string Status => Volatile.Read(ref status);
         internal void Finish(bool success) => Volatile.Write(ref status, success ? "returned success" : "returned failure or blocked");
     }
 
     private readonly ConcurrentQueue<Receipt> outcomes = new();
+
+    internal bool HasUnconfirmed => outcomes.Any(receipt => receipt.Status == Receipt.Pending);
 
     internal Receipt Start(string name)
     {
