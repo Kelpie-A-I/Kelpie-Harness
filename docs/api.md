@@ -144,7 +144,7 @@ The filesystem and bound external services still refer to the same resources.
 Set `options.codeMode` to On, Off or Only. On exposes direct tools and
 `codemode` together. Only requires tool calls through C# scripts. Off blocks
 scripts. Set `parallelReads` to true for independent safe reads. The defaults
-for `maxCalls` and `maxTurns` are both 64, each configurable from 1 to 1024.
+for `maxCalls` and `maxTurns` are both 64, each configurable from 1 to 1024. After all call slots are consumed, any remaining model turn is response-only: it receives the committed results without tool definitions or a routing suggestion. An unsolicited further tool call still fails before dispatch; the run does not gain another turn or tool slot.
 
 Goals accept `maxAttempts` from 1 to 16. The default is one. Each additional
 attempt can issue model requests and perform actions under the same scope.

@@ -524,15 +524,20 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     ? Retained()?.Where(x => x.WorktreeId == null && CanResume(x, options))
                         .Select(x => new { x.Id, x.Role, x.Model, x.ProfileId }).ToArray()
                     : null;
-                if (pricing.Measure([guidance, .. pending]).Total > requestLimit)
-                    throw await PreflightBlockedAsync("request_overhead");
                 var text = new StringBuilder();
                 List<ReadCall> calls = [];
                 await EmitAsync(new("message_start", Message: new Assistant("", [])));
                 var todos = workspace.Todos.Snapshot;
-                var turnGuide = guidance;
+                bool toolsExhausted = ids.Count >= options.MaxCalls;
+                var turnGuide = toolsExhausted ? guidance with
+                {
+                    Tools = new Dictionary<string, string>(), ToolChoice = null, SuggestedRoute = null,
+                    Text = guidance.Text + "\nThe tool-call limit for this run has been reached. Respond from the available evidence; say which work is incomplete. Do not request another tool."
+                } : guidance;
+                if (pricing.Measure([turnGuide, .. pending]).Total > requestLimit)
+                    throw await PreflightBlockedAsync("request_overhead");
                 bool isDirect = false;
-                if (engine?.Routes == true && policy.Routing is "adaptive" or "shadow" && iterations < options.MaxTurns &&
+                if (!toolsExhausted && engine?.Routes == true && policy.Routing is "adaptive" or "shadow" && iterations < options.MaxTurns &&
                     (input != null || pending.OfType<User>().Any()))
                 {
                     var route = await router.Select(engine, guidance, pending.OfType<User>().LastOrDefault()?.Text ?? prompt,
@@ -552,7 +557,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                         turnGuide = guidance with { ToolChoice = route.Tool };
                 }
 
-                if (subagentProfiles != null && options.MaxSubagents > 0 && !options.EvaluationOnly)
+                if (!toolsExhausted && subagentProfiles != null && options.MaxSubagents > 0 && !options.EvaluationOnly)
                     turnGuide = turnGuide with
                     {
                         Text = turnGuide.Text + "\nEligible subagent profiles for this turn (the latest catalog is authoritative). " +
@@ -596,7 +601,10 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     var projected = await compaction.ProjectAsync(history, prompt, contextOptions, selector, profile.Provider,
                         u => EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(u), ModelKey: name, Measured: u)),
                         token, HistoryCost, candidate => pricing.Measure(candidate).Total,
-                        kind => EmitAsync(new(kind)));
+                        kind => {
+                            var now = System.Diagnostics.Stopwatch.GetTimestamp();
+                            return EmitAsync(new(kind) { Trace = new(Guid.NewGuid(), ExecutionTrace.Current, now, now) });
+                        });
                     var request = BuildRequest(guide, projected);
                     if (Price(request) > limit)
                     {

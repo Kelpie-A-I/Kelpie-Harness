@@ -18,6 +18,8 @@ internal sealed class RollingSummary
     private int pendingHistoryLength;
     private bool pendingRecovered;
     private const int MaxUpdates = 4;
+    internal const int MaxRequestTokens = 8192;
+    internal bool RetainsHandoffAfterFailure => through > 0 && attempts.Any(a => a.Identity == AttemptScope);
     internal const int MaxAttempts = 64;
     private const int MaxTrackedModels = 8;
     private readonly List<ContextSummaryAttempt> attempts = [];
@@ -207,7 +209,7 @@ internal sealed class RollingSummary
         int budget = options.ContextTokenBudget;
         long initial = historyCost(current);
         long Room(int end) => budget - historyCost(Minimal(history, end, ""));
-        int requestBudget = Math.Min(8192, options.SummaryTokenBudget ?? budget);
+        int requestBudget = Math.Min(MaxRequestTokens, options.SummaryTokenBudget ?? budget);
         int envelope = Math.Min(600, requestBudget / 5);
         int nominal = Math.Min(Math.Clamp(budget / 5, 48, 600), envelope);
         long room = Room(cut);
@@ -230,7 +232,8 @@ internal sealed class RollingSummary
 
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(45));
-        int start = through, bestEnd = through;
+        int start = through, bestEnd = through, sourceLimit = cut;
+        bool replanned = false;
         string previous = notes, bestNotes = notes;
         var best = current;
         long bestCost = initial;
@@ -250,7 +253,8 @@ internal sealed class RollingSummary
                 string? fingerprint = null;
                 int allowance = ceiling;
                 var rows = new StringBuilder();
-                for (int i = start; i < cut; i++)
+                var sizes = new List<(int End, int Length)>();
+                for (int i = start; i < sourceLimit; i++)
                 {
                     deadline.Token.ThrowIfCancellationRequested();
                     string row = history[i] switch
@@ -264,6 +268,7 @@ internal sealed class RollingSummary
                     if (row.Length > 32000 - rows.Length) break;
                     rows.AppendLine($"[{i}] ({row.Length} UTF-16 units) {row}");
                     if (Array.BinarySearch(boundaries, i + 1) < 0) continue;
+                    sizes.Add((i + 1, rows.Length));
                     var data = new User($"Previous notes ({previous.Length} UTF-16 units):\n{previous}\nIndexed records:\n{rows}");
                     Message[] Build(int reserve) => [Guide(reserve), data];
                     bool Fits(Message[] view, int reserve) => measureSummary(view) <= requestBudget - reserve;
@@ -308,19 +313,38 @@ internal sealed class RollingSummary
 
                 var summary = new StringBuilder();
                 bool eligible = true;
-                await foreach (var item in model.StreamAsync(request, deadline.Token))
+                Usage? terminalUsage = null;
+                bool unexpected = false;
+                try
                 {
-                    if (item is Usage measured) { await usage(measured); continue; }
-                    deadline.Token.ThrowIfCancellationRequested();
-                    if (item is Delta delta)
+                    await foreach (var item in model.StreamAsync(request, deadline.Token))
                     {
-                        if (eligible && delta.Text.Length <= maxBytes - summary.Length) summary.Append(delta.Text);
-                        else eligible = false;
+                        if (item is Usage measured) { await usage(measured); terminalUsage = measured; continue; }
+                        deadline.Token.ThrowIfCancellationRequested();
+                        if (item is Delta delta)
+                        {
+                            if (eligible && delta.Text.Length <= maxBytes - summary.Length) summary.Append(delta.Text);
+                            else eligible = false;
+                        }
+                        else unexpected = true;
                     }
-                    else eligible = false;
                 }
+                catch (ContextOverflowException ex) when (ex.OutputLimit && !unexpected && !replanned && bestCost > budget &&
+                    update + 1 < MaxUpdates && !deadline.IsCancellationRequested &&
+                    terminalUsage is { InputTokens: >= 0, OutputTokens: > 0, InputCountIncomplete: false, InputCountConflicting: false })
+                {
+                    int right = sizes.FindIndex(item => item.End == boundary);
+                    if (right < 1) break;
+                    int smaller = sizes[right].Length * 2 / 3;
+                    int split = sizes.FindLastIndex(right - 1, item => item.Length <= smaller);
+                    sourceLimit = sizes[Math.Max(0, split)].End;
+                    replanned = true;
+                    if (replayBlocked != null) await replayBlocked("context_summary_replanned");
+                    continue;
+                }
+                sourceLimit = cut;
                 deadline.Token.ThrowIfCancellationRequested();
-                if (!eligible || Encoding.UTF8.GetByteCount(summary.ToString()) > maxBytes) break;
+                if (unexpected || !eligible || Encoding.UTF8.GetByteCount(summary.ToString()) > maxBytes) break;
                 string next = summary.ToString().Trim();
                 if (next.Length == 0) break;
                 completed.Add((boundary, fingerprint));
@@ -329,7 +353,7 @@ internal sealed class RollingSummary
                 if (cost < bestCost && cost <= budget)
                     (bestEnd, bestNotes, best, bestCost) = (boundary, next, candidateView, cost);
                 (start, previous) = (boundary, next);
-                if (cost <= target && options.ContextTurns == null) break;
+                if (cost <= target && (options.ContextTurns == null || replanned)) break;
             }
         }
         catch (Exception e) when (!token.IsCancellationRequested &&

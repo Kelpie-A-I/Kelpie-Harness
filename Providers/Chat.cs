@@ -135,7 +135,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             var data = line[5..].Trim();
             if (data == "[DONE]")
             {
-                if (finish == "length" && calls.Count == 0) throw new ContextOverflowException("Generation reached its limit.");
+                if (finish == "length" && calls.Count == 0) throw new ContextOverflowException("Generation reached its limit.") { OutputLimit = canonical };
                 bool canonicalCode = canonical && calls.Count == 1 && calls.TryGetValue(0, out var candidate) &&
                     !candidate.IdentityChanged && candidate.SawFunctionType && candidate.Name == "codemode" &&
                     candidate.Id is { Length: > 0 and <= 256 } candidateId &&

@@ -74,6 +74,7 @@ if (args is ["--subagent-admission"]) { await DelegationAdmissionChecks.Run(Chec
 if (args is ["--subagent-deadlines"]) { await SubagentChecks.Deadlines(Check); return; }
 if (args is ["--task-observability"]) { await TaskObservationChecks.Run(Check); return; }
 if (args is ["--context-summary-replay"]) { await ContextSummaryReplayChecks.Run(Check); return; }
+if (args is ["--context-refit"]) { Environment.ExitCode = await ContextRefitChecks.Matrix(); return; }
 if (args is ["--small-context"]) { await SmallContextChecks.Run(Check); return; }
 if (args is ["--context-calibration"]) { await ContextCalibrationChecks.Run(Check); return; }
 if (args is ["--context-usage"]) { await ContextUsageChecks.Run(Check); return; }
@@ -172,6 +173,7 @@ await Integration.Run(Check);
 await WindowChecks.Run(Check);
 await ContextCalibrationChecks.Run(Check);
 await SmallContextChecks.Run(Check);
+await ContextRefitChecks.Run(Check);
 await ContextSummaryReplayChecks.Run(Check);
 await ContextUsageChecks.Run(Check);
 await SubagentChecks.Run(Check);

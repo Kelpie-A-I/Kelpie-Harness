@@ -99,6 +99,10 @@ internal sealed class TaskTrace(Guid id, ActionMode mode)
             case "subagent_worktree":
                 Append(activity.Kind, child: child);
                 break;
+            case "context_summary_replanned":
+                Append(activity.Kind, child: child, status: "replanned",
+                    span: trace == null ? null : Span(trace, "context_summary", child, "replanned"));
+                break;
             case "context_summary_duplicate_blocked":
             case "context_summary_attempt_limit":
                 Append(activity.Kind, child: child, status: "blocked");

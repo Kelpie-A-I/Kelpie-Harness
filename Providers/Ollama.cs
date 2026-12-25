@@ -66,11 +66,6 @@ public sealed class Ollama(HttpClient client, string model, Uri? endpoint = null
             }
             if (root.GetProperty("done").GetBoolean())
             {
-                if (root.TryGetProperty("done_reason", out var reason) && reason.GetString() == "length")
-                {
-                    if (batch.Count == 0) throw new ContextOverflowException("Generation reached its limit.");
-                    throw new InvalidDataException("Truncated response.");
-                }
                 long input = CacheUsage.ReadCount(root, "prompt_eval_count");
                 long output = CacheUsage.ReadCount(root, "eval_count");
                 if (input >= 0 || output >= 0)
@@ -79,6 +74,11 @@ public sealed class Ollama(HttpClient client, string model, Uri? endpoint = null
                         duration.ValueKind == JsonValueKind.Number && duration.TryGetInt64(out var ns) && ns > 0 ? ns : null;
                     yield return new Usage(input, output)
                         { UnreportedCacheInput = Math.Max(0, input), GenerationNanoseconds = generation };
+                }
+                if (root.TryGetProperty("done_reason", out var reason) && reason.GetString() == "length")
+                {
+                    if (batch.Count == 0) throw new ContextOverflowException("Generation reached its limit.") { OutputLimit = true };
+                    throw new InvalidDataException("Truncated response.");
                 }
                 foreach (var call in batch) yield return new Request(call);
                 yield break;

@@ -43,10 +43,14 @@ internal sealed class Compaction(ToolArchive? archive)
         var current = allowSummary ? Rolling.Current(history, model, options.ContextTokenBudget, historyCost) : history;
         long size = historyCost(current);
         int budget = options.ContextTokenBudget;
-        int target = allowSummary && options.SummarizeOverflow && options.ContextTurns == null
+        bool keepFittingHandoff = Rolling.RetainsHandoffAfterFailure &&
+            (options.SummaryTokenBudget ?? budget) <= RollingSummary.MaxRequestTokens;
+        int target = allowSummary && !keepFittingHandoff && options.SummarizeOverflow && options.ContextTurns == null
             ? budget - budget / 8 : budget;
         if (size <= target && options.ContextTurns == null) return current;
         var boundaries = ContextWindow.Boundaries(history);
+        if (size > budget && boundaries.Length > 0 && historyCost(RollingSummary.Protected(history, boundaries[^1])) > budget)
+            return current;
         // Keep the turn window pinned while the newest turn in history is still mid-tool-loop.
         bool hasActiveTurn = history.Length > 0 && history[^1] is not Assistant { Calls.Count: 0 };
         int effectiveTurns = options.ContextTurns is int turns ? (hasActiveTurn ? turns + 1 : turns) : 0;
