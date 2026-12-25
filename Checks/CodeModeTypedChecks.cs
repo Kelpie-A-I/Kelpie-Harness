@@ -27,7 +27,7 @@ internal static class CodeModeTypedChecks
 
     internal static async Task Run(Action<bool, string> check)
     {
-        var folder = Directory.CreateTempSubdirectory("kelpie-typed-contracts-").FullName;
+        var folder = CodeModeReliabilityChecks.CreateFixtureWorkspace("kelpie-typed-contracts-");
         try
         {
             var workspace = new Workspace(Grants(), sandbox: new Sandbox(root: folder));

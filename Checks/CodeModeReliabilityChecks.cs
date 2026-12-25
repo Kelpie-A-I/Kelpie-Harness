@@ -9,6 +9,13 @@ internal static class CodeModeReliabilityChecks
 {
     private const string SecretFixture = "malformed-payload-do-not-retain-8b23";
     private const string Script = """return await Tools.CallText("mcp__fixture_effect", new {});""";
+    internal static string CreateFixtureWorkspace(string prefix)
+    {
+        string path = Directory.CreateTempSubdirectory(prefix).FullName;
+        return OperatingSystem.IsMacOS() && (path.StartsWith("/var/", StringComparison.Ordinal) ||
+            path.StartsWith("/tmp/", StringComparison.Ordinal)) ? "/private" + path : path;
+    }
+
     private static string Bad => JsonSerializer.Serialize(new { script = SecretFixture });
     private static string Valid => JsonSerializer.Serialize(new { code = Script });
 
@@ -275,7 +282,7 @@ internal static class CodeModeReliabilityChecks
             check(exhausted && wire.Calls == 1, "Discarded invalid arguments cannot bypass shared budget enforcement");
         }
 
-        var folder = Directory.CreateTempSubdirectory("kelpie-code-help-").FullName;
+        var folder = CreateFixtureWorkspace("kelpie-code-help-");
         try
         {
             var permitted = new Workspace(Grants(() => "fixture"), sandbox: new Sandbox(root: folder));
@@ -447,8 +454,7 @@ internal static class CodeModeReliabilityChecks
         const string afterInvoice = "int Invoice(int unitPrice, int quantity, int rebate) => DiscountedLine(unitPrice, quantity, rebate);";
         const string contract = "The new helper is DiscountedLine. The net amount is unit price multiplied by quantity minus the rebate once.";
         const string unrelated = "Unrelated fixture.";
-        var root = Directory.CreateTempSubdirectory("kelpie-code-repair-").FullName;
-        if (OperatingSystem.IsMacOS() && root.StartsWith("/var/", StringComparison.Ordinal)) root = "/private" + root;
+        var root = CreateFixtureWorkspace("kelpie-code-repair-");
         try
         {
             await File.WriteAllTextAsync(Path.Combine(root, "Line.cs"), beforeLine, token);
