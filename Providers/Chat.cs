@@ -40,7 +40,31 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
     private sealed class Partial
     {
         public string? Id, Name;
+        public bool IdentityChanged, SawFunctionType;
         public readonly StringBuilder Arguments = new();
+    }
+
+    private static bool DuplicateFields(JsonElement value) =>
+        value.ValueKind != JsonValueKind.Object ||
+        value.EnumerateObject().Select(field => field.Name).Distinct(StringComparer.Ordinal).Count() != value.EnumerateObject().Count();
+
+    private static Request ParseTerminalCall(Partial call, bool recoverable)
+    {
+        string arguments = call.Arguments.ToString();
+        Request Rejection() => new(new ReadCall(call.Id!, "codemode", "")
+        {
+            RejectedCodeArgumentBytes = Encoding.UTF8.GetByteCount(arguments)
+        });
+        try
+        {
+            using var json = JsonDocument.Parse(arguments);
+            var parsed = Functions.Parse(call.Id ?? Guid.NewGuid().ToString("N"), call.Name, json.RootElement);
+            return recoverable && string.IsNullOrWhiteSpace(parsed.Resource) ? Rejection() : new Request(parsed);
+        }
+        catch (Exception error) when (recoverable && error is JsonException or InvalidDataException)
+        {
+            return Rejection();
+        }
     }
 
     public async IAsyncEnumerable<ModelEvent> StreamAsync(IReadOnlyList<Message> history,
@@ -101,6 +125,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
         var calls = new SortedDictionary<int, Partial>();
         string? finish = null;
         Usage? reportedUsage = null;
+        bool canonical = true;
         while (await reader.ReadLineAsync(token) is { } line)
         {
             if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
@@ -108,6 +133,12 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             if (data == "[DONE]")
             {
                 if (finish == "length" && calls.Count == 0) throw new ContextOverflowException("Generation reached its limit.");
+                bool recoverable = canonical && finish == "tool_calls" && calls.Count == 1 && calls.TryGetValue(0, out var candidate) &&
+                    !candidate.IdentityChanged && candidate.SawFunctionType && candidate.Name == "codemode" &&
+                    candidate.Id is { Length: > 0 and <= 256 } candidateId &&
+                    candidateId.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.') &&
+                    instructions?.Tools?.ContainsKey("codemode") == true &&
+                    instructions.ToolChoice is null or "codemode";
                 // Some providers close a forced function stream with stop. Only accept this
                 // when explicitly opted in by the provider capability, and only for one
                 // explicitly requested, advertised function. Arguments still go through
@@ -122,15 +153,12 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
                     throw new InvalidDataException("Incomplete generation.");
                 if (reportedUsage != null) yield return reportedUsage;
                 foreach (var call in calls.Values)
-                {
-                    using var json = JsonDocument.Parse(call.Arguments.ToString());
-                    yield return new Request(Functions.Parse(call.Id ?? Guid.NewGuid().ToString("N"),
-                        call.Name, json.RootElement));
-                }
+                    yield return ParseTerminalCall(call, recoverable);
                 yield break;
             }
 
             using var chunk = JsonDocument.Parse(data);
+            canonical &= !DuplicateFields(chunk.RootElement);
             if (chunk.RootElement.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
             {
                 long inputTokens = CacheUsage.ReadCount(usage, "prompt_tokens");
@@ -154,22 +182,54 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             if (!chunk.RootElement.TryGetProperty("choices", out var choices)) continue;
             if (choices.GetArrayLength() == 0) continue;
             var choice = choices[0];
+            canonical &= choices.GetArrayLength() == 1 && !DuplicateFields(choice) &&
+                (!choice.TryGetProperty("index", out var choiceIndex) || choiceIndex.ValueKind == JsonValueKind.Number &&
+                    choiceIndex.TryGetInt32(out int selectedChoice) && selectedChoice == 0);
             if (finish != null) throw new InvalidDataException("Data after finish.");
             if (choice.TryGetProperty("finish_reason", out var reason)) finish = reason.GetString();
             var delta = choice.GetProperty("delta");
+            canonical &= !DuplicateFields(delta);
             if (delta.TryGetProperty("content", out var content) && content.GetString() is { } text)
                 yield return new Delta(text);
-            if (!delta.TryGetProperty("tool_calls", out var batch) || batch.ValueKind != JsonValueKind.Array)
+            if (!delta.TryGetProperty("tool_calls", out var batch) || batch.ValueKind == JsonValueKind.Null)
                 continue;
+            if (batch.ValueKind != JsonValueKind.Array)
+            {
+                canonical = false;
+                continue;
+            }
+            var fragmentIndices = new HashSet<int>();
             foreach (var fragment in batch.EnumerateArray())
             {
                 var index = fragment.GetProperty("index").GetInt32();
                 if (index is < 0 or >= 32) throw new InvalidDataException();
                 if (!calls.TryGetValue(index, out var part)) calls[index] = part = new();
-                if (fragment.TryGetProperty("id", out var id)) part.Id = id.GetString();
+                canonical &= fragmentIndices.Add(index) && !DuplicateFields(fragment);
+                if (fragment.TryGetProperty("type", out var type))
+                {
+                    bool functionType = type.ValueKind == JsonValueKind.String && type.GetString() == "function";
+                    part.IdentityChanged |= !functionType;
+                    part.SawFunctionType |= functionType;
+                }
+                if (fragment.TryGetProperty("id", out var id))
+                {
+                    string? value = id.GetString();
+                    part.IdentityChanged |= string.IsNullOrWhiteSpace(value) || part.Id != null && value != part.Id;
+                    part.Id = value;
+                }
                 if (!fragment.TryGetProperty("function", out var function)) continue;
-                if (function.TryGetProperty("name", out var name)) part.Name = name.GetString();
-                if (function.TryGetProperty("arguments", out var args)) part.Arguments.Append(args.GetString());
+                canonical &= !DuplicateFields(function);
+                if (function.TryGetProperty("name", out var name))
+                {
+                    string? value = name.GetString();
+                    part.IdentityChanged |= string.IsNullOrWhiteSpace(value) || part.Name != null && value != part.Name;
+                    part.Name = value;
+                }
+                if (function.TryGetProperty("arguments", out var args))
+                {
+                    canonical &= args.ValueKind == JsonValueKind.String;
+                    part.Arguments.Append(args.GetString());
+                }
                 if (part.Arguments.Length > 65536) throw new InvalidDataException();
             }
         }

@@ -72,7 +72,8 @@ internal sealed class RunBudget(long limit)
                     bytes += item switch
                     {
                         Delta d => Encoding.UTF8.GetByteCount(d.Text),
-                        Request r => Encoding.UTF8.GetByteCount(r.Call.Name) + (long)Encoding.UTF8.GetByteCount(r.Call.Resource),
+                        Request r => Encoding.UTF8.GetByteCount(r.Call.Name) + (long)Math.Max(
+                            Encoding.UTF8.GetByteCount(r.Call.Resource), r.Call.RejectedCodeArgumentBytes ?? 0),
                         _ => 0
                     };
                     long extra = (bytes + 3) / 4 - previous;

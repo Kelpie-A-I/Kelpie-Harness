@@ -20,7 +20,9 @@ internal static class Turn
         if (deferMcp)
             foreach (var key in catalog.Keys.Where(k => k.StartsWith("mcp__", StringComparison.Ordinal)).ToArray())
                 catalog.Remove(key);
-        string mcpSummary = deferMcp ? workspace.FormatMcpNamespaces(options.ReadOnly) : "";
+        var scriptCatalog = deferMcp ? workspace.ScriptCatalog(options.ReadOnly).Values.ToArray() : [];
+        string mcpSummary = deferMcp ? CatalogFormatter.FormatMcpNamespaces(scriptCatalog
+            .Where(t => t.Name.StartsWith("mcp__", StringComparison.Ordinal)).ToArray()) : "";
         var supported = profile.Efforts ?? ["low", "medium", "high"];
         if (profile.SupportsReasoning && options.Reasoning != null && !supported.Contains(options.Reasoning))
             throw new ArgumentException("Unsupported reasoning effort.");
@@ -104,14 +106,16 @@ internal static class Turn
                 text += " Allowed subagent models (first is default): " + JsonSerializer.Serialize(options.SubagentModels);
             if (!options.AllowSubagentWrites || options.ReadOnly) text += " All delegates are read-only.";
         }
+        string? codeModeHelp = options.CodeMode == CodeExposure.Off ? null :
+            CodeModeHelp.Describe(workspace.ScriptDecisionEngine(options.ReadOnly, options.Engine), catalog, !string.IsNullOrEmpty(mcpSummary),
+                scriptCatalog);
         if (options.CodeMode == CodeExposure.Only)
         {
             AppendSection(ContextAccounting.Tools, "\nUse tools inside codemode only. Available tools:\n" + CatalogFormatter.FormatBoundedTools(catalog));
             if (!string.IsNullOrEmpty(mcpSummary)) AppendSection(ContextAccounting.Tools, "\n" + mcpSummary);
             catalog.Clear();
         }
-        if (options.CodeMode != CodeExposure.Off)
-            catalog["codemode"] = CodeModeHelp.Describe(workspace.ScriptDecisionEngine(options.ReadOnly, options.Engine));
+        if (codeModeHelp != null) catalog["codemode"] = codeModeHelp;
         var selected = options.Skills;
         if (selected == null && skills.Count > 0)
         {

@@ -39,18 +39,23 @@ internal sealed class ScriptAttemptTrace
         lock (sync) failure ??= category;
     }
 
-    internal void WorkerFailure(JsonElement message)
+    internal static string WorkerFailureCategory(JsonElement message)
     {
         string? category = message.TryGetProperty("category", out var kind) && kind.ValueKind == JsonValueKind.String
             ? kind.GetString() : null;
+        return category switch
+        {
+            "compiler" or "runtime_argument" or "runtime_invalid_operation" or "runtime_null_reference" or
+                "runtime_arithmetic" or "runtime_other" => category,
+            _ => "worker_error"
+        };
+    }
+
+    internal void WorkerFailure(JsonElement message)
+    {
         lock (sync)
         {
-            failure ??= category switch
-            {
-                "compiler" or "runtime_argument" or "runtime_invalid_operation" or "runtime_null_reference" or
-                    "runtime_arithmetic" or "runtime_other" => category,
-                _ => "worker_error"
-            };
+            failure ??= WorkerFailureCategory(message);
             if (failure == "compiler" && message.TryGetProperty("codes", out var codes) && codes.ValueKind == JsonValueKind.Array)
                 compilerCodes = codes.EnumerateArray().Take(10).Where(c => c.ValueKind == JsonValueKind.String)
                     .Select(c => c.GetString()!).Where(IsCompilerCode).Distinct().ToArray();

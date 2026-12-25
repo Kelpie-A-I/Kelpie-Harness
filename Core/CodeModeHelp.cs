@@ -2,6 +2,9 @@ namespace Kelpie;
 
 internal static class CodeModeHelp
 {
+    internal const string InvalidArgumentsSource = "invalid_code_arguments";
+    internal const string InvalidArguments = "Code Mode arguments were rejected before execution. Send exactly one JSON property code containing a C# async method body string. No script or brokered operation ran.";
+
     internal const string ReadExample = """
         var inputs = new System.Collections.Generic.List<string>();
         foreach (var key in new[] { "first", "second" }) inputs.Add(await Tools.Read(key));
@@ -28,14 +31,25 @@ internal static class CodeModeHelp
         return relevant == null ? "?" : relevant.Value ? "yes" : "no";
         """;
 
-    internal static string Describe(DecisionEngine? engine)
+    internal static string Describe(DecisionEngine? engine, IReadOnlyDictionary<string, string>? catalog = null, bool hasMcp = false, IEnumerable<ScriptToolInfo>? contracts = null)
     {
-        const string tools = "Run a C# async method body without Markdown fences. Keep scripts short and direct without redundant commentary. " +
-            "Task<string> Tools.Read(string path); Task<JsonElement> Tools.Call(string name, object? args = null); " +
-            "AllTools, Namespaces, ListTools(ns?), SearchTools(query, limit?, ns?), DescribeTool(name), DescribeNamespace(name), Text(value), Store(key, value), Load<T>(key) and return. " +
-            "For a collection, read each input once in a single loop. Never sample a key in a separate script when reads are limited. Process all items and return the requested final format in the same script. " +
-            "If a result is uncertain, include the relevant source text in the script output instead of a placeholder. " +
-            "No direct host filesystem or network. Example for lengths (replace keys and transformation): " + ReadExample;
+        string tools = "Call codemode with exactly one JSON property code (string): a C# async method body, no Markdown. " +
+            "Await each broker call. For text, string s = await Tools.CallText(name, args); JSON objects/arrays/scalars become JSON text. " +
+            "For structured data, Tools.Call(name, args) returns Task<JsonElement>, not Task<string>. After await, inspect ValueKind; use GetString() for a string, TryGetProperty on an object. " +
+            "Use Text(value) or Store(key, value) as statements: they return void. Return values directly, e.g. return new { count = rows.Length }; for a string or array use Length, for a LINQ sequence use Count(). " +
+            "SearchTools(query), ListTools(ns?), DescribeTool(name), DescribeNamespace(name), AllTools, Namespaces and Load<T>(key) are local catalog/state operations. " +
+            "No direct host filesystem or network. A failed script may already have effects; verify their results before repeating writes or external actions. " +
+            "For collections, read each input once, process all items and return the requested format. If uncertain, return the relevant source, not a placeholder. Example (replace keys):\n" + ReadExample;
+        var helpers = ScriptToolContracts.HelperSignatures(catalog).ToArray();
+        if (helpers.Length > 0) tools += "\nWorkspace helpers: " + string.Join("; ", helpers) + ".";
+        if (catalog?.ContainsKey("write") == true || catalog?.ContainsKey("edit") == true)
+            tools += "\nFor file mutations, await as a statement unless you need the JSON string receipt.";
+        if (hasMcp)
+        {
+            tools += "\nTools.Read is for read resources/files, not MCP. Call MCP tools by exact advertised name. Use Tools.CallText for text or Tools.Call for JSON. " +
+                "Inspect unknown contracts with Text(DescribeTool(name)); the broker checks MCP input arguments against their schema; declared output schemas are not validated.";
+            if (contracts != null) tools += ScriptToolContracts.DeferredSummary(contracts);
+        }
         if (engine == null) return tools;
         var operations = engine.Capabilities.Operations;
         var help = tools + "\nOptional, host-authorized decision callbacks. " +

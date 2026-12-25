@@ -58,7 +58,7 @@ public static class InferenceTelemetry
             var trace = new ExecutionTrace(Guid.NewGuid(), ExecutionTrace.Current, Stopwatch.GetTimestamp());
             List<string>? outputCalls = null;
             long? firstText = null, lastText = null;
-            bool calledTool = false;
+            bool calledTool = false, rejectedArguments = false;
             var instruction = history.OfType<Instructions>().FirstOrDefault();
             Usage? last = null;
             ProviderRateLimits? limits = null;
@@ -79,6 +79,7 @@ public static class InferenceTelemetry
                     else if (item is Request request)
                     {
                         calledTool = true;
+                        rejectedArguments |= request.Call?.RejectedCodeArgumentBytes != null;
                         outputCalls ??= [];
                         if (outputCalls.Count < 256 && request.Call?.Id is { Length: > 0 and <= 256 } id) outputCalls.Add(id);
                     }
@@ -99,7 +100,7 @@ public static class InferenceTelemetry
                     Math.Clamp(last!.CachedTokens, 0, input!.Value - unreported.Value);
                 long? written = read == null ? null :
                     Math.Clamp(last!.CacheWriteTokens, 0, input!.Value - unreported!.Value - read.Value);
-                var status = token.IsCancellationRequested ? "cancelled" : complete ? "completed" : "failed";
+                var status = token.IsCancellationRequested ? "cancelled" : complete && !rejectedArguments ? "completed" : "failed";
                 double? first = firstText is long arrival ? time.GetElapsedTime(started, arrival).TotalMilliseconds : null;
                 GenerationRate? generation = null, observed = null;
                 if (status == "completed" && output is > 0 && last != null)
@@ -119,7 +120,8 @@ public static class InferenceTelemetry
                     RateLimits: limits, ResponseTiming: timing, Purpose: instruction?.TracePurpose ?? "response",
                     ReasoningEffort: instruction?.Effort);
                 await report(new("inference", Inference: measurement)
-                { Trace = trace with { Ended = Stopwatch.GetTimestamp(), OutputCalls = outputCalls } });
+                { Trace = trace with { Ended = Stopwatch.GetTimestamp(), OutputCalls = outputCalls,
+                    Source = complete && rejectedArguments && !token.IsCancellationRequested ? CodeModeHelp.InvalidArgumentsSource : null } });
             }
         }
     }

@@ -154,11 +154,13 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
     {
         token.ThrowIfCancellationRequested();
         var id = Guid.NewGuid();
-        var trace = new ExecutionTrace(id, ExecutionTrace.Current, System.Diagnostics.Stopwatch.GetTimestamp());
+        bool rejected = call.RejectedCodeArgumentBytes != null;
+        var trace = new ExecutionTrace(id, ExecutionTrace.Current, System.Diagnostics.Stopwatch.GetTimestamp(),
+            Source: rejected ? CodeModeHelp.InvalidArgumentsSource : null);
         using var scope = ExecutionTrace.Enter(id);
         using var reports = ExecutionTrace.ReportTo(EmitAsync);
         await EmitAsync(new("tool_execution_start", Call: call) { Trace = trace });
-        var mutates = workspace.MayMutate(call);
+        var mutates = !rejected && workspace.MayMutate(call);
         bool affectsDecisions = mutates || call.Name is "todo" or "subagent" or "subagent_start";
         if (affectsDecisions)
         {
@@ -177,7 +179,12 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 CodeExposure.On => deferredMcp,
                 _ => false
             };
-            if (deferredMcp)
+            if (rejected)
+            {
+                token.ThrowIfCancellationRequested();
+                result = new(call.Id, false, CodeModeHelp.InvalidArguments);
+            }
+            else if (deferredMcp)
                 result = new(call.Id, false, "MCP tools are deferred to codemode. Call them inside codemode via Tools.Call (use DescribeNamespace, SearchTools, or DescribeTool).");
             else if (options.EvaluationOnly || blocked || hooks?.BeforeTool != null && !await hooks.BeforeTool(call, token))
                 result = new(call.Id, false, "Tool disabled by session policy.");
@@ -235,7 +242,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
         }
         result = result with { Id = call.Id, Tool = call.Name };
         await EmitAsync(new("tool_execution_end", Message: result, Call: call)
-        { Trace = trace with { Ended = System.Diagnostics.Stopwatch.GetTimestamp() } });
+        { Trace = trace with { Ended = System.Diagnostics.Stopwatch.GetTimestamp(),
+            Source = result.FailureSource ?? trace.Source } });
         return result;
     }
 
@@ -456,6 +464,10 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 guidance = guidance with { Tools = withRecall };
             }
             var ids = new HashSet<string>();
+            var historicCalls = history.OfType<Assistant>().SelectMany(answer => answer.Calls).ToArray();
+            var historicIds = historicCalls.Select(call => call.Id).ToHashSet(StringComparer.Ordinal);
+            var historicRejectedIds = historicCalls.Where(call => call.RejectedCodeArgumentBytes != null)
+                .Select(call => call.Id).ToHashSet(StringComparer.Ordinal);
             var judge = new SemanticJudge(engine, profile.Provider, requestLimit, u =>
                 EmitAsync(new("usage", System.Text.Json.JsonSerializer.Serialize(u), ModelKey: name, Measured: u)));
             options = options with { AuxiliaryJudge = judge };
@@ -588,6 +600,16 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                                 if (string.IsNullOrWhiteSpace(request.Call.Id) ||
                                     !ids.Add(request.Call.Id) || ids.Count > options.MaxCalls)
                                     throw new InvalidDataException("Invalid call ID or tool limit exceeded.");
+                                bool rejectedCall = request.Call.RejectedCodeArgumentBytes is int;
+                                if (historicRejectedIds.Contains(request.Call.Id) || rejectedCall && historicIds.Contains(request.Call.Id) ||
+                                    calls.Any(call => call.RejectedCodeArgumentBytes != null) ||
+                                    request.Call.RejectedCodeArgumentBytes is int rejectedBytes &&
+                                    (calls.Count != 0 || rejectedBytes is < 0 or > 262144 || request.Call.Name != "codemode" ||
+                                     request.Call.Resource.Length != 0 || options.EvaluationOnly || options.CodeMode == CodeExposure.Off ||
+                                     turnGuide.Tools?.ContainsKey("codemode") != true || turnGuide.ToolChoice is not (null or "codemode") ||
+                                     request.Call.Id.Length > 256 ||
+                                     !request.Call.Id.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.')))
+                                    throw new InvalidDataException("Invalid rejected Code Mode request.");
                                 calls.Add(request.Call);
                                 break;
                             default:
@@ -613,7 +635,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                     await AddAsync(result);
                 }
 
-                if (calls.Count > 0) ToolBatchStarting?.Invoke(Snapshot());
+                if (calls.Any(call => call.RejectedCodeArgumentBytes == null)) ToolBatchStarting?.Invoke(Snapshot());
                 if (options.ParallelReads && calls.Count > 1 && (calls.All(workspace.CanRunInParallel) ||
                     !options.AllowSubagentWrites && calls.All(c => c.Name == "subagent")))
                 {

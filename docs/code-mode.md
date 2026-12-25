@@ -6,6 +6,48 @@ argument named `code`. Supply an async method body without Markdown fences.
 Code Mode uses no Node.js, QuickJS, Microsoft Agent Framework or
 Microsoft.Extensions.AI packages.
 
+## Recovering invalid calls
+
+The Chat Completions adapter can report malformed arguments as a failed
+Code Mode attempt rather than aborting the session. This applies only to a
+complete terminal singleton `codemode` function call that was advertised
+and not excluded by a forced tool choice. The stream must have one choice,
+call index zero, stable identity, no ambiguous duplicate envelope fields, and
+an ASCII call ID of at most 256 letters, digits, underscores, dots or hyphens. The ID is reserved and paired with a failed
+result. The canonical call retains an empty, non-executable code placeholder
+and a rejection marker, not the raw malformed arguments. Future provider
+requests encode the empty string and the truthful failure. The original
+argument byte count still contributes to estimated token budget enforcement.
+
+No worker, broker, approval, replay journal, or pending-effect checkpoint
+runs for that rejected call. The model can submit a new corrected call within
+the existing call, turn, token and approval ceilings. A mixed batch, unstable
+identity, disabled function, interrupted stream or repeated call ID is not
+recovered by this path. A rejected ID remains reserved in canonical history;
+a corrected request must use a new ID. This does not retry any tool automatically.
+
+Compiler diagnostics include the compiler code, physical script line and column
+when available, known BCL source/target types, and fixed correction guidance.
+When Roslyn can identify a method group, a void expression, an untyped null, or a JSON value, the hint addresses that expression. Diagnostics never rewrite the script or infer a missing action.
+They do not echo raw diagnostic arguments, user-defined identifiers or mapped
+filenames. Fix compile errors before dispatch; a failed compile never starts
+brokered operations. A runtime, deadline, protocol or aggregate store rejection includes a bounded
+summary of observed tool outcomes (returned success, returned failure or blocked,
+or no confirmed result). These are broker receipts, not proof of rollback or
+external effect state. Verify effects before repeating writes or external
+actions; there is no automatic replay. The trace records the fixed failure
+category and existing nested spans, not raw diagnostics, scripts or arguments.
+Distinguish a functionally corrected task from a
+strict run with no failed tool attempts; this recovery never changes a failed
+attempt to success.
+
+Run `dotnet run --no-build -c Release --project Checks -- --code-mode-reliability`
+for the portable regression, `--code-mode-compiler-matrix` for the expanded synthetic compilation matrix, and `--code-mode-reliability-native` for native
+worker/approval acceptance on a properly isolated host. These are scripted
+provider fixtures, not evidence of improved real LLM-generated scripts.
+Repeat the paired live benchmark separately with authorized credentials and
+a working native sandbox before claiming a model-quality improvement.
+
 ## Example
 
 ```csharp
@@ -19,7 +61,33 @@ return matches;
 ```
 
 The host must configure a workspace for file tools. Without one, a script
-can still use the authorized catalog.
+can still use the authorized catalog. Typed Find, Grep, Ls, Write and Edit
+helpers are described only when the effective catalog allows them. MCP
+guidance appears only when MCP tools are accessible; use the exact advertised
+name and inspect its contract before calling. The catalog's bounded C# contracts
+are derived from the available tool names, the broker result conversion and
+declared schemas; the same contract is available in `DescribeTool(name)`,
+`ListTools()` and `SearchTools(query)`. A lookup does not invoke the tool.
+
+`Tools.Call` always returns `Task<JsonElement>`; awaiting it yields a
+`JsonElement`, not a C# string or an arbitrary CLR object. For text, inspect
+`ValueKind` and use `GetString()` on a string element. For structured values
+use `TryGetProperty` or `GetProperty` only on an object with a known field.
+When only text is needed, `string text = await Tools.CallText(name, args);` calls the same broker exactly once. It unwraps a JSON string and returns JSON text for any other kind, including the string `"null"` for JSON null. This is not a way to fetch original response bytes. It does not swallow errors, grant access, validate a schema, or retry. Use `Tools.Call` if you must distinguish a JSON string from another JSON value.
+MCP results are parsed JSON where possible, otherwise a string element;
+declared output schemas describe expected structure but are not validated by
+the broker. Missing schemas mean an unknown shape, not a generated return type.
+`Tools.Read`, `Grep` and `Ls` await to strings, and `Find` awaits to
+`string[]`. File mutation helpers await to a JSON string receipt; simply
+await them when the return value is not needed.
+
+```csharp
+string source = await Tools.Read("note");
+JsonElement receipt = await Tools.Call("read", "note");
+if (receipt.ValueKind == JsonValueKind.String)
+    Text(receipt.GetString());
+return source.Length;
+```
 
 ```csharp
 var note = await Tools.Read("note");
@@ -38,7 +106,7 @@ return new { note, previous = Load<int>("matchCount") };
 | `Tools.Read(keyOrPath)`, `Tools.Find(pattern, path)`, `Tools.Grep(pattern, path)`, `Tools.Ls(path)` | Read or discover resources |
 | `Tools.Write(path, content)`, `Tools.Edit(path, oldText, newText)`, `Tools.Shell(command, timeout)`, `Tools.Bash(command, timeout)`, `Tools.PowerShell(command, timeout)` | Request workspace operations subject to approval and scope |
 | `Tools.Todo(new { action = "list" })`, `Tools.AskUser(question)` | Access session tasks or wait for clarification |
-| `Tools.Call(name, args)` | Call a named operation and return a JsonElement |
+| `Tools.Call(name, args)`, `Tools.CallText(name, args)` | One named broker operation; return a JsonElement or its text projection, respectively |
 | `Models.All`, `Models.Classify(model, context)`, `Models.GenerateImages(model, context)` | Use explicitly registered SDK model callbacks with at most four concurrent calls |
 
 For example, `await Tools.Call("mcp__read_guide")` invokes the fixed
@@ -49,8 +117,8 @@ summaries (`mcp__<server>` with tool counts and bounded descriptions) to keep
 the prompt prefix stable for caching. In `CodeExposure.Only`, the inline tool
 list is also bounded with an explicit `+N more tools omitted` hint pointing to
 `SearchTools`, `DescribeTool`, and `ListTools`. Inside Code Mode, the worker
-catalog carries real `description`, `namespace`, `inputSchema`, and
-`outputSchema` metadata so scripts can discover and invoke tools cleanly. MCP
+catalog carries real `description`, `namespace`, `inputSchema`,
+`outputSchema` metadata and a bounded `contract` summary so scripts can discover and invoke tools cleanly. MCP
 results drop `_meta` recursively and prefer `structuredContent` when present;
 dynamic MCP calls validate arguments against `inputSchema` and return schema
 hints on error. Unavailable or denied operations throw inside the script. Await

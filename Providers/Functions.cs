@@ -54,7 +54,7 @@ internal static class Functions
 
     public static object Encode(ReadCall call) => call.Name switch
     {
-        "codemode" => new { code = call.Resource },
+        "codemode" => new { code = call.RejectedCodeArgumentBytes == null ? call.Resource : "" },
         "ask_user" => new { question = call.Resource },
         "tool_search" => new { query = call.Resource },
         "subagent" or "subagent_start" or "subagent_send" or "subagent_wait" or "subagent_report" or "subagent_inbox" or "subagent_status" or "subagent_profiles" or "bash" or "shell" or "powershell" or "write" or "edit" or "verify_text" or "todo" or "ls" or "find" or "grep" or "semantic_find" or "control_act" or "control_observe" or "request_credential" when call.Resource.StartsWith('{')

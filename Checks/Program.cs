@@ -70,6 +70,9 @@ if (args is ["--credential-request-native"]) { await VaultRequestChecks.Native(C
 if (args is ["--task-observability"]) { await TaskObservationChecks.Run(Check); return; }
 if (args is ["--context-usage"]) { await ContextUsageChecks.Run(Check); return; }
 if (args is ["--context-recovery"]) { await ContextRecoveryChecks.Run(Check); return; }
+if (args is ["--code-mode-compiler-matrix"]) { await CodeModeCompilerMatrix.Run(Check, true); return; }
+if (args is ["--code-mode-reliability"]) { await CodeModeReliabilityChecks.Run(Check); return; }
+if (args is ["--code-mode-reliability-native"]) { await CodeModeReliabilityChecks.Run(Check); await CodeModeReliabilityChecks.Native(Check, default); return; }
 if (args is ["--trace-native"]) { await ExecutionTraceChecks.Native(Check); return; }
 if (args is ["--wsl-policy"]) { await WslPolicy.Run(Check); return; }
 if (args is ["--soak"]) { await Endurance.Soak(Check); return; }
@@ -167,6 +170,7 @@ await CachePolicyChecks.Run(Check);
 await PlanChecks.Run(Check);
 await Reconnection.Run(Check);
 await McpCodeModeChecks.Run(Check, default);
+await CodeModeReliabilityChecks.Run(Check);
 await Endurance.Run(Check, 48);
 Check(WslRunner.DrivePath(@"C:\test path\example") == "/mnt/c/test path/example", "WSL preserves drive path boundaries");
 foreach (string path in new[] { @"\\server\root", @"D:\..\other", @"C:\folder:stream" })
@@ -201,6 +205,7 @@ await DecisionChecks.Run(Check, true);
 using (var engineeringDeadline = new CancellationTokenSource(TimeSpan.FromMinutes(2)))
     await MultiFileEngineeringBench.Native(Check, engineeringDeadline.Token);
 await McpCodeModeChecks.RunNative(Check, default);
+await CodeModeReliabilityChecks.Native(Check, default);
 await Modes.Run(Check);
 await Workflows.Run(Check);
 

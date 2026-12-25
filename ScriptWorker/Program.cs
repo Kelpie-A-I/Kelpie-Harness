@@ -110,7 +110,12 @@ static async Task<byte[]> ReadStableFile(string filePath)
 if (args is ["--compile-only"])
 {
     // Used by the SDK contract check; no assembly is loaded or executed.
-    Compile(Console.In.ReadToEnd());
+    try { Compile(Console.In.ReadToEnd()); }
+    catch (ScriptCompilationFailure failure)
+    {
+        Console.WriteLine(failure.Message);
+        Environment.ExitCode = 1;
+    }
     return;
 }
 
@@ -139,7 +144,7 @@ catch (Exception e)
 
 static byte[] Compile(string body)
 {
-    var source = """
+    var prefix = """
         using System;
         using System.Collections.Generic;
         using System.Linq;
@@ -149,7 +154,10 @@ static byte[] Compile(string body)
         public static class Script {
             public static async Task<object?> Run() {
         #line 1 "script"
-        """ + "\n" + body + "\n#line default\nreturn null; }}";
+        """;
+    var source = prefix + "\n" + body + "\n#line default\nreturn null; }}";
+    int bodyStartLine = prefix.Count(c => c == '\n') + 1;
+    int bodyLines = body.Count(c => c == '\n') + 1;
     var paths = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator)
         .Where(p => Path.GetFileName(p) is "System.Private.CoreLib.dll" or "System.Runtime.dll"
             or "System.Linq.dll" or "System.Collections.dll" or "System.Text.Json.dll"
@@ -161,14 +169,14 @@ static byte[] Compile(string body)
     using var buffer = new MemoryStream();
     var result = compilation.Emit(buffer);
     if (!result.Success)
-        throw new ScriptCompilationFailure(result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)
-            .Take(10).ToArray());
+        throw new ScriptCompilationFailure(compilation, result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error)
+            .Take(10).ToArray(), bodyStartLine, bodyLines);
     return buffer.ToArray();
 }
 
 internal sealed class Finished : Exception;
-internal sealed class ScriptCompilationFailure(Diagnostic[] diagnostics)
-    : Exception(string.Join("\n", diagnostics.Select(d => d.ToString())))
+internal sealed class ScriptCompilationFailure(CSharpCompilation compilation, Diagnostic[] diagnostics, int bodyStartLine, int bodyLines)
+    : Exception(string.Join("\n", diagnostics.Select(d => ScriptDiagnostics.Describe(compilation, d, bodyStartLine, bodyLines))))
 {
     internal string[] Codes { get; } = diagnostics.Select(d => d.Id).Distinct().ToArray();
 }
@@ -331,6 +339,12 @@ public static class ScriptApi
 public static class Tools
 {
     public static Task<JsonElement> Call(string name, object? args = null) => Bridge.Call(name, args ?? new { });
+    public static async Task<string> CallText(string name, object? args = null)
+    {
+        JsonElement value = await Call(name, args);
+        return value.ValueKind == JsonValueKind.String ? value.GetString()! : value.GetRawText();
+    }
+
     public static async Task<string> Read(string path) => (await Call("read", path)).ToString();
     public static async Task<string[]> Find(string pattern, string path = ".") =>
         (await Call("find", new { path, pattern })).ToString().Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries);
