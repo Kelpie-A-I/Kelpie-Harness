@@ -4,7 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Kelpie;
 
-public sealed class Ollama(HttpClient client, string model, Uri? endpoint = null, string? key = null) : ILanguageModel
+public sealed class Ollama(HttpClient client, string model, Uri? endpoint = null, string? key = null) : ILanguageModel, IJsonResultModel
 {
     private static object Encode(Message message) => message switch
     {
@@ -22,7 +22,7 @@ public sealed class Ollama(HttpClient client, string model, Uri? endpoint = null
         },
         Assistant answer => new { role = "assistant", content = answer.Text },
         Result result => new { role = "tool", tool_name = result.Tool,
-            content = JsonSerializer.Serialize(new { result.Success, result.Text }) },
+            content = Functions.ResultContent(result) },
         _ => throw new InvalidDataException()
     };
 

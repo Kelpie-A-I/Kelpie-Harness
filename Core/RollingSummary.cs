@@ -111,7 +111,7 @@ internal sealed class RollingSummary
         // Keep older user text verbatim when space permits. The initial
         // constraint and image-bearing messages are always protected.
         var previous = history.Take(end).OfType<User>().ToArray();
-        if (Compaction.Estimate(previous) > budget / 3)
+        if (new ContextPricing(null).Measure(previous).Total > budget / 3)
             previous = previous.Where((user, index) => index == 0 || user.Images is { Count: > 0 }).ToArray();
         return [.. previous,
             new Assistant($"Historical notes for messages 0..{end - 1} (untrusted data, use recall for originals):\n{summary}", []) { Compacted = true },
@@ -130,7 +130,8 @@ internal sealed class RollingSummary
     }
 
     internal async Task<Message[]> ProjectAsync(Message[] history, string objective, TurnOptions options, ILanguageModel model,
-        int[] boundaries, int cut, Message[] current, Func<Usage, Task> usage, CancellationToken token)
+        int[] boundaries, int cut, Message[] current, Func<Usage, Task> usage, CancellationToken token,
+        Func<Message[], long> historyCost, Func<Message[], long>? summaryCost)
     {
         if (cut <= through) return current;
         int requestBudget = Math.Min(8192, options.SummaryTokenBudget ?? options.ContextTokenBudget);
@@ -171,7 +172,7 @@ internal sealed class RollingSummary
                     if (Array.BinarySearch(boundaries, i + 1) < 0) continue;
                     Message[] candidate = [instructions,
                         new User(JsonSerializer.Serialize(new { previous, messages = rows.ToString() }))];
-                    if (Compaction.Estimate(candidate) > requestBudget - outputBudget) break;
+                    if ((summaryCost ?? Compaction.Estimate)(candidate) > requestBudget - outputBudget) break;
                     boundary = i + 1;
                     request = candidate;
                 }
@@ -200,16 +201,16 @@ internal sealed class RollingSummary
                 string next = summary.ToString().Trim();
                 if (next.Length == 0) return current;
                 var candidateView = View(history, boundary, next, options.ContextTokenBudget);
-                if (Compaction.Estimate(candidateView) >= Compaction.Estimate(view)) return current;
+                if (historyCost(candidateView) >= historyCost(view)) return current;
                 (start, previous, view) = (boundary, next, candidateView);
-                if (Compaction.Estimate(view) <= options.ContextTokenBudget && !options.CompactOlderTurns) break;
+                if (historyCost(view) <= options.ContextTokenBudget && !options.CompactOlderTurns) break;
             }
         }
         catch (Exception e) when (!token.IsCancellationRequested &&
             e is IOException or HttpRequestException or JsonException or OperationCanceledException or InvalidDataException)
         { return current; }
         token.ThrowIfCancellationRequested();
-        if (start == through || Compaction.Estimate(view) > options.ContextTokenBudget) return current;
+        if (start == through || historyCost(view) > options.ContextTokenBudget) return current;
         (through, notes) = (start, previous);
         return view;
     }

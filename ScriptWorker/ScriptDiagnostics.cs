@@ -34,6 +34,7 @@ internal static class ScriptDiagnostics
             "CS8917" => ValueRequired(compilation, model, expression, "The delegate type could not be inferred."),
             "CS0103" => "Name is unavailable in this script. Check the spelling and the permitted catalog; use Text(DescribeTool(name)) for a tool contract.",
             "CS1061" or "CS0117" => Member(compilation, model, expression),
+            "CS1955" => "This member is not callable. Properties such as ValueKind, Length, AllTools and Namespaces are read without parentheses; call methods such as GetString() with parentheses.",
             "CS1002" => "Expected a semicolon.",
             "CS1026" => "Expected a closing parenthesis.",
             "CS1513" => "Expected a closing brace.",
@@ -122,11 +123,21 @@ internal static class ScriptDiagnostics
 
     private static string Member(CSharpCompilation compilation, SemanticModel? model, ExpressionSyntax? expression)
     {
-        string? type = null;
-        if (model != null && expression?.AncestorsAndSelf().OfType<MemberAccessExpressionSyntax>().FirstOrDefault() is { } member)
-            type = KnownType(compilation, model.GetTypeInfo(member.Expression).Type);
-        return "Requested member is not available" + (type == null ? "" : $" on {type}") +
-            ". Check the declared helper signature and actual return type; do not treat JsonElement as an object with arbitrary properties.";
+        const string general = "Check the declared helper signature and actual return type.";
+        if (model == null || expression?.AncestorsAndSelf().OfType<MemberAccessExpressionSyntax>().FirstOrDefault() is not { } member)
+            return "Requested member is not available. " + general;
+        var receiver = model.GetTypeInfo(member.Expression).Type;
+        string? type = KnownType(compilation, receiver);
+        string hint = type switch
+        {
+            "JsonElement" => "Inspect ValueKind. For an object use TryGetProperty, for an array use EnumerateArray() or GetArrayLength(), and for a string use GetString(). JSON fields are not C# members.",
+            "Nullable<JsonElement>" => "Check and unwrap the nullable value first (if (value is JsonElement item)); inspect item.ValueKind before reading fields.",
+            "string" => "This is already text. Use Length without parentheses; parse as JSON only if the text actually contains JSON.",
+            _ when type?.StartsWith("Task<", StringComparison.Ordinal) == true => "Await the call first, then use members of the result, not of the task.",
+            _ when receiver is IArrayTypeSymbol => "Use the array's Length property; inspect an element before using its members.",
+            _ => general
+        };
+        return "Requested member is not available" + (type == null ? "" : $" on {type}") + ". " + hint;
     }
 
     private static string? KnownType(CSharpCompilation compilation, ITypeSymbol? type, int depth = 0)

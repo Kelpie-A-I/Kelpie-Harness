@@ -3,12 +3,18 @@ namespace Kelpie;
 internal static class CodeModeHelp
 {
     internal const string InvalidArgumentsSource = "invalid_code_arguments";
-    internal const string InvalidArguments = "Code Mode arguments were rejected before execution. Send exactly one JSON property code containing a C# async method body string. No script or brokered operation ran.";
+    internal const string InvalidArguments = "Code Mode arguments were rejected before execution. Send exactly one JSON property code containing a nonempty C# async method body string, not a nested tool call or a Markdown block. No script or brokered operation ran for this call.";
 
     internal const string ReadExample = """
         var inputs = new System.Collections.Generic.List<string>();
         foreach (var key in new[] { "first", "second" }) inputs.Add(await Tools.Read(key));
         return inputs.ConvertAll(text => text.Length);
+        """;
+    internal const string ObjectExample = """
+        JsonElement row = await Tools.Call(name, new { limit = 2, active = true });
+        if (row.ValueKind == JsonValueKind.Object && row.TryGetProperty("rows", out var rows) && rows.ValueKind == JsonValueKind.Array)
+            return rows.GetArrayLength();
+        throw new InvalidOperationException("Unexpected output shape");
         """;
     internal const string ChoiceExample = """
         if (!Decisions.Available || !Decisions.Capabilities.Contains("classify")) return "?";
@@ -33,12 +39,13 @@ internal static class CodeModeHelp
 
     internal static string Describe(DecisionEngine? engine, IReadOnlyDictionary<string, string>? catalog = null, bool hasMcp = false, IEnumerable<ScriptToolInfo>? contracts = null)
     {
-        string tools = "Call codemode with exactly one JSON property code (string): a C# async method body, no Markdown. " +
+        string tools = "Call codemode with exactly one JSON property code (string): a C# async method body, no Markdown, class or second argument envelope. " +
             "Await each broker call. For text, string s = await Tools.CallText(name, args); JSON objects/arrays/scalars become JSON text. " +
-            "For structured data, Tools.Call(name, args) returns Task<JsonElement>, not Task<string>. After await, inspect ValueKind; use GetString() for a string, TryGetProperty on an object. " +
-            "Use Text(value) or Store(key, value) as statements: they return void. Return values directly, e.g. return new { count = rows.Length }; for a string or array use Length, for a LINQ sequence use Count(). " +
-            "SearchTools(query), ListTools(ns?), DescribeTool(name), DescribeNamespace(name), AllTools, Namespaces and Load<T>(key) are local catalog/state operations. " +
-            "No direct host filesystem or network. A failed script may already have effects; verify their results before repeating writes or external actions. " +
+            "For structured data, Tools.Call(name, args) returns Task<JsonElement>, not Task<string>. Its value is not dynamic or a Success/Error wrapper. ValueKind is a property; GetString() reads a JSON string, EnumerateArray() iterates a JSON array. " +
+            "Example only: replace name, arguments and output fields with the advertised contract (here: integer limit, boolean active, array rows):\n" + ObjectExample + "\n" +
+            "Use Text(value) or Store(key, value) as statements: they return void. Return values directly. For a C# string or array use Length (no parentheses); for a LINQ sequence use Count(). " +
+            "Catalog lookups are local, not awaited: AllTools and Namespaces are properties, ListTools(ns?) returns JsonElement[], SearchTools(query) and DescribeNamespace(name) return sequences, DescribeTool(name) returns JsonElement?. Load<T>(key) reads script state. " +
+            "No direct host filesystem or network. A failed broker call throws; a mutation may already have happened. Verify its result with a separate authorized read-only check before repeating writes or external actions; if unverified, report uncertainty, do not resend it. " +
             "For collections, read each input once, process all items and return the requested format. If uncertain, return the relevant source, not a placeholder. Example (replace keys):\n" + ReadExample;
         var helpers = ScriptToolContracts.HelperSignatures(catalog).ToArray();
         if (helpers.Length > 0) tools += "\nWorkspace helpers: " + string.Join("; ", helpers) + ".";

@@ -35,11 +35,13 @@ internal sealed class Compaction(ToolArchive? archive)
     });
 
     public async Task<Message[]> ProjectAsync(Message[] history, string objective, TurnOptions options,
-        IContextSelector? selector, ILanguageModel model, Func<Usage, Task> usage, CancellationToken token)
+        IContextSelector? selector, ILanguageModel model, Func<Usage, Task> usage, CancellationToken token,
+        Func<Message[], long>? historyCost = null, Func<Message[], long>? summaryCost = null)
     {
         bool allowSummary = options.DecisionPolicy?.Context?.AllowGenerativeSummary != false;
         var current = allowSummary ? Rolling.Current(history, model, options.ContextTokenBudget) : history;
-        long size = Estimate(current);
+        historyCost ??= Estimate;
+        long size = historyCost(current);
         if (size <= options.ContextTokenBudget && options.ContextTurns == null) return current;
         var boundaries = ContextWindow.Boundaries(history);
         // Keep the turn window pinned while the newest turn in history is still mid-tool-loop.
@@ -58,13 +60,13 @@ internal sealed class Compaction(ToolArchive? archive)
             (options.ExtractContext || options.DecisionPolicy?.Context?.Strategy is "decision" or "hybrid"))
         {
             var retained = await ApplyDecisionsAsync(history, objective, options, selector, cut, token);
-            long retainedSize = Estimate(retained);
+            long retainedSize = historyCost(retained);
             if (retainedSize < size && retainedSize <= options.ContextTokenBudget)
                 return retained;
         }
         if (!allowSummary) return current;
         return await Rolling.ProjectAsync(history, objective,
-            options with { CompactOlderTurns = size <= options.ContextTokenBudget }, model, boundaries, cut, current, usage, token);
+            options with { CompactOlderTurns = size <= options.ContextTokenBudget }, model, boundaries, cut, current, usage, token, historyCost, summaryCost);
     }
 
     private async Task<Message[]> ApplyDecisionsAsync(Message[] history, string objective, TurnOptions options,

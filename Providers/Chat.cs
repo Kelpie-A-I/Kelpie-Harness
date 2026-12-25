@@ -9,7 +9,7 @@ namespace Kelpie.Providers;
 public sealed class Chat(HttpClient client, Uri endpoint, string model, string? key = null,
     Func<CancellationToken, Task<string>>? resolveKey = null, bool useCacheId = false,
     string? budgetField = null, bool includeUsage = false, bool commandCode = false,
-    bool acceptForcedStop = false) : ILanguageModel, IToolChoiceProvider
+    bool acceptForcedStop = false) : ILanguageModel, IJsonArgumentModel, IToolChoiceProvider
 {
     public bool SupportsToolChoice => !commandCode && !endpoint.IsLoopback;
     private static object Encode(Message message) => message switch
@@ -28,12 +28,12 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             tool_calls = answer.Calls.Select(call => new
             {
                 id = call.Id, type = "function",
-                function = new { name = call.Name, arguments = JsonSerializer.Serialize(Functions.Encode(call)) }
+                function = new { name = call.Name, arguments = Functions.ArgumentContent(call) }
             })
         },
         Assistant answer => new { role = "assistant", content = answer.Text },
         Result result => new { role = "tool", tool_call_id = result.Id,
-            content = JsonSerializer.Serialize(new { result.Success, result.Text }) },
+            content = Functions.ResultContent(result) },
         _ => throw new InvalidDataException()
     };
 
@@ -59,7 +59,9 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
         {
             using var json = JsonDocument.Parse(arguments);
             var parsed = Functions.Parse(call.Id ?? Guid.NewGuid().ToString("N"), call.Name, json.RootElement);
-            return recoverable && string.IsNullOrWhiteSpace(parsed.Resource) ? Rejection() : new Request(parsed);
+            if (parsed.Name == "codemode" && string.IsNullOrWhiteSpace(parsed.Resource))
+                throw new InvalidDataException("Empty Code Mode body.");
+            return new Request(parsed);
         }
         catch (Exception error) when (recoverable && error is JsonException or InvalidDataException)
         {
@@ -126,6 +128,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
         string? finish = null;
         Usage? reportedUsage = null;
         bool canonical = true;
+        var inputAgreement = new InputAgreement();
         while (await reader.ReadLineAsync(token) is { } line)
         {
             if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
@@ -133,7 +136,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             if (data == "[DONE]")
             {
                 if (finish == "length" && calls.Count == 0) throw new ContextOverflowException("Generation reached its limit.");
-                bool recoverable = canonical && finish == "tool_calls" && calls.Count == 1 && calls.TryGetValue(0, out var candidate) &&
+                bool canonicalCode = canonical && calls.Count == 1 && calls.TryGetValue(0, out var candidate) &&
                     !candidate.IdentityChanged && candidate.SawFunctionType && candidate.Name == "codemode" &&
                     candidate.Id is { Length: > 0 and <= 256 } candidateId &&
                     candidateId.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.') &&
@@ -147,10 +150,12 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
                     payload.ContainsKey("tool_choice") && instructions?.ToolChoice is string forced &&
                     forced != "none" && instructions.Tools?.ContainsKey(forced) == true &&
                     calls.Count == 1 && calls.TryGetValue(0, out var single) &&
-                    single.Name == forced && !string.IsNullOrWhiteSpace(single.Id))
+                    single.Name == forced && !string.IsNullOrWhiteSpace(single.Id) &&
+                    (forced != "codemode" || canonicalCode))
                     finish = "tool_calls";
                 if (finish is not ("stop" or "tool_calls") || calls.Count > 0 && finish != "tool_calls")
                     throw new InvalidDataException("Incomplete generation.");
+                bool recoverable = finish == "tool_calls" && canonicalCode;
                 if (reportedUsage != null) yield return reportedUsage;
                 foreach (var call in calls.Values)
                     yield return ParseTerminalCall(call, recoverable);
@@ -174,7 +179,7 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
                         ? CacheUsage.Read(usage, inputTokens, knownOutput, "prompt_tokens_details")
                         : (reportedUsage ?? new(-1, -1)) with { OutputTokens = knownOutput };
                     long? knownText = textTokens ?? (outputTokens < 0 ? reportedUsage?.StreamedTextTokens : null);
-                    reportedUsage = latest with { StreamedTextTokens = knownText <= knownOutput ? knownText : null };
+                    reportedUsage = inputAgreement.Check(latest with { StreamedTextTokens = knownText <= knownOutput ? knownText : null });
                     reportUsage(reportedUsage);
                 }
             }

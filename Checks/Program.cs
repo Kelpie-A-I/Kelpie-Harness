@@ -69,6 +69,7 @@ if (args is ["--credential-vault"]) { await CredentialVaultChecks.Run(Check); aw
 if (args is ["--credential-request-native"]) { await VaultRequestChecks.Native(Check); return; }
 if (args is ["--subagent-deadlines"]) { await SubagentChecks.Deadlines(Check); return; }
 if (args is ["--task-observability"]) { await TaskObservationChecks.Run(Check); return; }
+if (args is ["--context-calibration"]) { await ContextCalibrationChecks.Run(Check); return; }
 if (args is ["--context-usage"]) { await ContextUsageChecks.Run(Check); return; }
 if (args is ["--context-recovery"]) { await ContextRecoveryChecks.Run(Check); return; }
 if (args is ["--code-mode-compiler-matrix"]) { await CodeModeCompilerMatrix.Run(Check, true); return; }
@@ -148,6 +149,7 @@ await ToolScreeningChecks.Run(Check);
 await DecisionChecks.Run(Check, false);
 await Integration.Run(Check);
 await WindowChecks.Run(Check);
+await ContextCalibrationChecks.Run(Check);
 await ContextUsageChecks.Run(Check);
 await SubagentChecks.Run(Check);
 await SubagentChecks.Deadlines(Check);

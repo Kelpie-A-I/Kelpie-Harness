@@ -126,6 +126,13 @@ internal static class CodeModeTypedChecks
             return new { files.Length, grep, list, edit = edited.GetString(), write = written.GetString() };
             """);
         check(corrected.Success, "Real compiler accepts explicit awaited types, JSON accessors and typed helpers from the generated guidance");
+        var objectGuide = await Compile("const string name = \"fixture\";\n" + CodeModeHelp.ObjectExample);
+        var defaultGuide = CodeModeHelp.Describe(null);
+        check(objectGuide.Success && defaultGuide.Contains(CodeModeHelp.ObjectExample, StringComparison.Ordinal) &&
+            defaultGuide.Contains("AllTools and Namespaces are properties", StringComparison.Ordinal) &&
+            defaultGuide.Contains("DescribeTool(name) returns JsonElement?", StringComparison.Ordinal) &&
+            defaultGuide.Contains("do not resend", StringComparison.Ordinal),
+            "The first-call guide includes a compiling schema example and distinguishes local metadata, result types and uncertain effects");
     }
 
     internal static async Task Native(Action<bool, string> check, CancellationToken token)

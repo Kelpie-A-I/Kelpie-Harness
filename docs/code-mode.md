@@ -19,6 +19,16 @@ and a rejection marker, not the raw malformed arguments. Future provider
 requests encode the empty string and the truthful failure. The original
 argument byte count still contributes to estimated token budget enforcement.
 
+For a Chat profile that explicitly accepts a forced-function `stop`, the
+same rules apply after that finish reason is normalized. The request must have
+actually sent a forced choice matching the single returned, advertised
+function. Code Mode checks the canonical envelope and stable, positive function
+identity before accepting even a syntactically valid body. An ambiguous stop
+does not dispatch, fabricate a tool result or trigger a retry. Any reported
+provider usage is still retained.
+A blank body in an otherwise canonical call yields a failed receipt, not a
+usable first script.
+
 No worker, broker, approval, replay journal, or pending-effect checkpoint
 runs for that rejected call. The model can submit a new corrected call within
 the existing call, turn, token and approval ceilings. A mixed batch, unstable
@@ -28,7 +38,7 @@ a corrected request must use a new ID. This does not retry any tool automaticall
 
 Compiler diagnostics include the compiler code, physical script line and column
 when available, known BCL source/target types, and fixed correction guidance.
-When Roslyn can identify a method group, a void expression, an untyped null, or a JSON value, the hint addresses that expression. Diagnostics never rewrite the script or infer a missing action.
+When Roslyn can identify a method group, a void expression, an untyped null, or a JSON value, the hint addresses that expression. For missing members it distinguishes an unawaited task, JSON, nullable JSON, text and arrays without quoting the requested identifier. Non-callable members get a property-versus-method hint. Diagnostics never rewrite the script or infer a missing action.
 They do not echo raw diagnostic arguments, user-defined identifiers or mapped
 filenames. Fix compile errors before dispatch; a failed compile never starts
 brokered operations. A runtime, deadline, protocol or aggregate store rejection includes a bounded
@@ -47,6 +57,11 @@ worker/approval acceptance on a properly isolated host. These are scripted
 provider fixtures, not evidence of improved real LLM-generated scripts.
 Repeat the paired live benchmark separately with authorized credentials and
 a working native sandbox before claiming a model-quality improvement.
+For first-script quality, compare identical tasks and formulations on both
+revisions without repairs or execution. Report protocol exceptions, rejected
+arguments, missing/multiple calls and compiler rejections separately; an
+actionable rejection is not a first-script success. Only a separate isolated
+execution test can verify the requested effect or its absence.
 
 ## Example
 
@@ -80,6 +95,14 @@ the broker. Missing schemas mean an unknown shape, not a generated return type.
 `Tools.Read`, `Grep` and `Ls` await to strings, and `Find` awaits to
 `string[]`. File mutation helpers await to a JSON string receipt; simply
 await them when the return value is not needed.
+
+Catalog queries do not invoke a remote tool. `AllTools` and `Namespaces`
+are properties. `DescribeTool(name)` returns `JsonElement?`; use
+`if (DescribeTool(name) is JsonElement metadata)` before inspecting its
+fields. Only use a tool's advertised name and input schema. An awaited
+broker failure throws, not a JSON object with a universal `Success` member.
+If a mutation's acknowledgement is missing, verify with an authorized
+read-only operation or report an unknown outcome. Do not resend the mutation.
 
 ```csharp
 string source = await Tools.Read("note");

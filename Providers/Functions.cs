@@ -2,6 +2,25 @@ using System.Text.Json;
 
 namespace Kelpie;
 
+internal interface IFunctionSchemaModel : IContextToolSchema
+{
+    long IContextToolSchema.Framing(Instructions guide) => Functions.Framing(guide);
+}
+
+internal interface IJsonResultModel : IFunctionSchemaModel
+{
+    string IContextToolSchema.ResultContent(Result result) => Functions.ResultContent(result);
+}
+
+internal interface IJsonArgumentModel : IJsonResultModel
+{
+    string IContextToolSchema.ArgumentContent(ReadCall call)
+    {
+        try { return Functions.ArgumentContent(call); }
+        catch (JsonException) { return call.Resource; }
+    }
+}
+
 internal static class Functions
 {
     public static object[] Definitions(IReadOnlyList<Message> history)
@@ -40,6 +59,8 @@ internal static class Functions
             {
                 type = x is "timeout?" or "limit?" or "offset?" ? "integer" : "string"
             });
+            if (pair.Key == "codemode")
+                properties["code"] = new { type = "string", description = "C# statements for this task inside an async method. Encode them once as a JSON string; no Markdown or outer tool-call object." };
             return (object)new
             {
                 type = "function", function = new
@@ -51,6 +72,24 @@ internal static class Functions
             };
         }).ToArray();
     }
+
+    internal static long Framing(Instructions guide)
+    {
+        long tokens = 0;
+        foreach (var definition in Definitions([guide]))
+        {
+            var function = JsonSerializer.SerializeToElement(definition).GetProperty("function");
+            if (guide.Tools == null)
+                tokens += ContextPricing.Text(function.GetProperty("name").GetString()) +
+                    ContextPricing.Text(function.GetProperty("description").GetString());
+            tokens += 8 + ContextPricing.Text(function.GetProperty("parameters").GetRawText());
+        }
+        return tokens;
+    }
+
+    internal static string ResultContent(Result result) => JsonSerializer.Serialize(new { result.Success, result.Text });
+
+    internal static string ArgumentContent(ReadCall call) => JsonSerializer.Serialize(Encode(call));
 
     public static object Encode(ReadCall call) => call.Name switch
     {
