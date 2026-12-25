@@ -77,7 +77,7 @@ public sealed partial class Session
         if (startsLeft == 0) tools.Remove("subagent");
         if (background == 0) tools.Remove("subagent_start");
         else if (tools.TryGetValue("subagent_start", out var startHelp))
-            tools["subagent_start"] = startHelp + $" At most {background} new background ticket(s) this turn; reserve one later call per ticket.";
+            tools["subagent_start"] = startHelp + $" At most {background} new background ticket(s) this turn; reserve one later call per ticket. Collect old tickets before starting new ones in the same batch.";
         if (tickets == 0) tools.Remove("subagent_wait");
         if (reports.IsEmpty) tools.Remove("subagent_report");
         int malformed = 0, rejected = 0;

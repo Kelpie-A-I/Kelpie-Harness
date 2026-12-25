@@ -204,7 +204,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 options.MaxSubagents > 0 && call.Resource == "{}")
                 result = new(call.Id, true, ProfileList(options));
             else if (call.Name == "subagent_start" && nativeCollectionSlots is int free && free <= jobs.Count)
-                result = new(call.Id, false, "No capacity to collect another background ticket in this run. No child was started.")
+                result = new(call.Id, false, "No capacity to collect another background ticket. No child was started. Collect open tickets first; only a successful earlier wait releases their reserved call.")
                     { FailureSource = "subagent_collection_limit" };
             else if (call.Name is "subagent" or "subagent_start")
                 result = await DelegateAsync(call, options, token, admitAfter, admitted);
