@@ -59,7 +59,9 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
         {
             using var json = JsonDocument.Parse(arguments);
             var parsed = Functions.Parse(call.Id ?? Guid.NewGuid().ToString("N"), call.Name, json.RootElement);
-            return recoverable && string.IsNullOrWhiteSpace(parsed.Resource) ? Rejection() : new Request(parsed);
+            if (parsed.Name == "codemode" && string.IsNullOrWhiteSpace(parsed.Resource))
+                throw new InvalidDataException("Empty Code Mode body.");
+            return new Request(parsed);
         }
         catch (Exception error) when (recoverable && error is JsonException or InvalidDataException)
         {
@@ -133,12 +135,6 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
             if (data == "[DONE]")
             {
                 if (finish == "length" && calls.Count == 0) throw new ContextOverflowException("Generation reached its limit.");
-                bool recoverable = canonical && finish == "tool_calls" && calls.Count == 1 && calls.TryGetValue(0, out var candidate) &&
-                    !candidate.IdentityChanged && candidate.SawFunctionType && candidate.Name == "codemode" &&
-                    candidate.Id is { Length: > 0 and <= 256 } candidateId &&
-                    candidateId.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.') &&
-                    instructions?.Tools?.ContainsKey("codemode") == true &&
-                    instructions.ToolChoice is null or "codemode";
                 // Some providers close a forced function stream with stop. Only accept this
                 // when explicitly opted in by the provider capability, and only for one
                 // explicitly requested, advertised function. Arguments still go through
@@ -151,6 +147,12 @@ public sealed class Chat(HttpClient client, Uri endpoint, string model, string? 
                     finish = "tool_calls";
                 if (finish is not ("stop" or "tool_calls") || calls.Count > 0 && finish != "tool_calls")
                     throw new InvalidDataException("Incomplete generation.");
+                bool recoverable = canonical && finish == "tool_calls" && calls.Count == 1 && calls.TryGetValue(0, out var candidate) &&
+                    !candidate.IdentityChanged && candidate.SawFunctionType && candidate.Name == "codemode" &&
+                    candidate.Id is { Length: > 0 and <= 256 } candidateId &&
+                    candidateId.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.') &&
+                    instructions?.Tools?.ContainsKey("codemode") == true &&
+                    instructions.ToolChoice is null or "codemode";
                 if (reportedUsage != null) yield return reportedUsage;
                 foreach (var call in calls.Values)
                     yield return ParseTerminalCall(call, recoverable);

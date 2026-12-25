@@ -33,6 +33,9 @@ class Inference(BaseHTTPRequestHandler):
             assert 0 < count <= 131072
             body = self.rfile.read(count)
         request = json.loads(body)
+        if self.path == "/script-chat":
+            self.script_chat(request)
+            return
         if self.path == "/mcp":
             method = request["method"]
             if method == "notifications/initialized":
@@ -96,6 +99,34 @@ class Inference(BaseHTTPRequestHandler):
             body.update(prompt_eval_count=13, eval_count=5)
         self.reply(body, stream=True)
 
+    def script_chat(self, request):
+        messages = request["messages"]
+        assert SECRET not in json.dumps(messages)
+        if messages[-1]["role"] == "user":
+            function, = [t["function"] for t in request["tools"] if t["function"]["name"] == "codemode"]
+            assert "JSON array" in function["description"] and "do not resend" in function["description"]
+            schema = function["parameters"]
+            assert schema["required"] == ["code"] and schema["additionalProperties"] is False
+            assert "C# statements" in schema["properties"]["code"]["description"]
+            delta = {"tool_calls": [{"index": 0, "id": "script-fixture", "type": "function",
+                                     "function": {"name": "codemode", "arguments": json.dumps({"script": SECRET})}}]}
+            finish = "tool_calls"
+        else:
+            call, = messages[-2]["tool_calls"]
+            assert call["id"] == messages[-1]["tool_call_id"] == "script-fixture"
+            assert json.loads(call["function"]["arguments"]) == {"code": ""}
+            receipt = json.loads(messages[-1]["content"])
+            assert receipt["Success"] is False and "No script or brokered operation ran for this call" in receipt["Text"]
+            delta, finish = {"content": "inspected failure"}, "stop"
+        frames = [{"choices": [{"delta": delta, "finish_reason": finish}]},
+                  {"choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 3}}]
+        body = ("".join("data: " + json.dumps(frame) + "\n" for frame in frames) + "data: [DONE]\n").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def stream(self, first, final):
         before, after = [json.dumps(value).encode() + b"\n" for value in (first, final)]
         self.send_response(200)
@@ -120,6 +151,10 @@ class Inference(BaseHTTPRequestHandler):
 class Observability(Smoke):
     def __init__(self, dotnet, host, directory, address):
         super().__init__(dotnet, host, directory, address + "/api/chat")
+        profiles = directory / "models.json"
+        models = json.loads(profiles.read_text())
+        models["script-contract"] = {"Provider": "custom", "Model": "script-contract", "Endpoint": address + "/script-chat"}
+        profiles.write_text(json.dumps(models))
         definitions = directory / "decisions.json"
         definitions.write_text(json.dumps({"advisor": {
             "provider": "custom", "model": "fixture-decision", "endpoint": address + "/decisions"
@@ -152,6 +187,18 @@ class Observability(Smoke):
     def run(self):
         self.start()
         try:
+            script_session = "/sessions/" + self.call("POST", "/sessions/", 200, {"project": "script-contract"})["id"]
+            assert self.send(script_session, "Inspect an invalid Code Mode call", model="script-contract", codeMode="Only",
+                             maxTurns=2, maxCalls=1) == "inspected failure"
+            task, = self.call("GET", script_session + "/tasks?project=script-contract", 200)["tasks"]
+            trace = self.call("GET", script_session + "/tasks/" + task["id"] + "?project=script-contract", 200)
+            receipt, = [e for e in trace["events"] if e["kind"] == "tool_result"]
+            inferences = [e for e in trace["events"] if e.get("inference")]
+            assert task["status"] == "completed" and [e["status"] for e in inferences] == ["failed", "completed"]
+            assert receipt["status"] == "failed" and receipt["span"]["source"] == "invalid_code_arguments"
+            assert receipt["span"]["parentId"] == inferences[0]["span"]["id"] and receipt["span"]["durationMs"] >= 0
+            assert not any(e.get("span") and e["span"]["parentId"] == receipt["span"]["id"] for e in trace["events"])
+            assert SECRET not in json.dumps(trace) and trace["usage"][0]["requests"] == 2
             session_id = self.call("POST", "/sessions/", 200, {"project": "review", "decisionModel": "advisor"})["id"]
             session = "/sessions/" + session_id
             context_usage = session + "/context-usage?project=review"

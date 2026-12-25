@@ -40,6 +40,8 @@ internal static class Functions
             {
                 type = x is "timeout?" or "limit?" or "offset?" ? "integer" : "string"
             });
+            if (pair.Key == "codemode")
+                properties["code"] = new { type = "string", description = "C# statements for this task inside an async method. Encode them once as a JSON string; no Markdown or outer tool-call object." };
             return (object)new
             {
                 type = "function", function = new
