@@ -1,81 +1,60 @@
-name: Platform checks
+name: Supplemental macOS validation
 on:
   push:
     branches: ['ci/verify-develop-d196d403-20261225']
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
-  core:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+  validate:
+    runs-on: macos-15
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out Standalone Vault
+        id: co_vault
+        uses: actions/checkout@v4
         with:
+          ref: 7a8178f4172648bdb20b9b4285e9e301f046123f
+          path: vault
           persist-credentials: false
+      - name: Check out Integrated batch
+        id: co_batch
+        uses: actions/checkout@v4
+        with:
           ref: 3dae1619b7c91b8f7d2663b956ecd25c88b07013
-      - name: Verify exact integration snapshot
-        shell: bash
-        run: |
-          test "$(git rev-parse HEAD)" = "3dae1619b7c91b8f7d2663b956ecd25c88b07013"
-          test "$(git rev-parse 'HEAD^{tree}')" = "d196d403e68798e5a18b0f823d9151e3cfcd2806"
+          path: batch
+          persist-credentials: false
       - uses: actions/setup-dotnet@v4
+        id: dotnet
         with:
           dotnet-version: '10.0.x'
-      - run: dotnet build -c Release -warnaserror
-      - run: dotnet run --no-build -c Release --project Checks -- --portable
-      - name: Verify authenticated task trace contract
-        if: runner.os == 'Linux'
-        run: python3 -B Checks/task_observability_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
-      - name: Verify authenticated local overlay control
-        if: runner.os == 'Linux'
-        run: python3 -B Checks/overlay_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
-      - name: Verify scoped credential use over local TLS
-        if: runner.os == 'Linux'
-        run: python3 -B Checks/credential_vault_host.py "$(command -v dotnet)" Host/bin/Release/net10.0/Host.dll
-      - name: Exercise Linux isolation
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap util-linux
-          if ! bwrap --unshare-user --ro-bind / / /usr/bin/true; then
-            # Permit namespaces for bubblewrap on the CI host without changing the global AppArmor setting.
-            sudo apparmor_parser -r <<'PROFILE'
-          abi <abi/4.0>,
-          include <tunables/global>
-          profile kelpie-ci-bwrap /usr/bin/bwrap flags=(unconfined) {
-            userns,
-          }
-          PROFILE
-          fi
-          bwrap --unshare-user --ro-bind / / /usr/bin/true
-          dotnet run --no-build -c Release --project Checks
-      - name: Benchmark native Code Mode fixtures
-        if: runner.os == 'Linux'
+      - name: Standalone Vault on macOS 15 ARM64
+        id: test_vault
+        timeout-minutes: 15
         shell: bash
-        timeout-minutes: 4
-        run: dotnet run --no-build -c Release --project Checks -- --offline-bench-native
-      - name: Exercise desktop isolation
-        if: runner.os != 'Linux'
-        run: dotnet run --no-build -c Release --project Checks -- --native
-      - name: Exercise WSL 2 isolation
-        if: runner.os == 'Windows'
-        timeout-minutes: 8
-        shell: pwsh
-        env:
-          KELPIE_RUNNER: wsl
-          KELPIE_WSL_DISTRO: Ubuntu-24.04
+        working-directory: vault
         run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          wsl.exe --install --distribution Ubuntu-24.04 --no-launch --web-download
-          wsl.exe -d Ubuntu-24.04 -u root --exec bash .github/workflows/setup-wsl.sh
-          wsl.exe --terminate Ubuntu-24.04
-          Start-Sleep -Seconds 5
-          wsl.exe -d Ubuntu-24.04 --exec id
-          dotnet run --no-build -c Release --project Checks -- --wsl
+          set -euo pipefail
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          sw_vers
+          test "$(git rev-parse HEAD)" = "7a8178f4172648bdb20b9b4285e9e301f046123f"
+          test "$(git rev-parse 'HEAD^{tree}')" = "d497fe04a00b5e6e4a8b4e30c9e9d11e9dd9cb3e"
+          dotnet build -c Release -warnaserror
+          dotnet run --no-build -c Release --project Checks -- --portable
+          dotnet run --no-build -c Release --project Checks -- --native
+      - name: Integrated batch on macOS 15 ARM64
+        id: test_batch
+        if: ${{ !cancelled() && steps.co_batch.outcome == 'success' && steps.dotnet.outcome == 'success' }}
+        timeout-minutes: 15
+        shell: bash
+        working-directory: batch
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          sw_vers
+          test "$(git rev-parse HEAD)" = "3dae1619b7c91b8f7d2663b956ecd25c88b07013"
+          test "$(git rev-parse 'HEAD^{tree}')" = "d196d403e68798e5a18b0f823d9151e3cfcd2806"
+          dotnet build -c Release -warnaserror
+          dotnet run --no-build -c Release --project Checks -- --portable
+          dotnet run --no-build -c Release --project Checks -- --native
