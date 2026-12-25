@@ -8,7 +8,7 @@ using Kelpie.Runtime;
 internal static class CodeModeReliabilityChecks
 {
     private const string SecretFixture = "malformed-payload-do-not-retain-8b23";
-    private const string Script = """return (await Tools.Call("mcp__fixture_effect", new {})).ToString();""";
+    private const string Script = """return await Tools.CallText("mcp__fixture_effect", new {});""";
     private static string Bad => JsonSerializer.Serialize(new { script = SecretFixture });
     private static string Valid => JsonSerializer.Serialize(new { code = Script });
 
@@ -308,6 +308,7 @@ internal static class CodeModeReliabilityChecks
         check(!rejected.Success && observed == 0 && attempted == 0,
             "A rejection marker cannot become an executable broker replay even with nonempty code");
         await CodeModeTypedChecks.Run(check);
+        await CodeModeCompilerMatrix.Run(check, false);
     }
 
     internal static async Task Native(Action<bool, string> check, CancellationToken token)
@@ -383,8 +384,8 @@ internal static class CodeModeReliabilityChecks
             return PrivateTypedRecoveryFixture;
             """;
         const string corrected = """
-            JsonElement value = await Tools.Call("mcp__fixture_effect", new {});
-            return value.ValueKind == JsonValueKind.String ? value.GetString() : value.ToString();
+            string value = await Tools.CallText("mcp__fixture_effect", new {});
+            return value;
             """;
         int effects = 0;
         bool compileReceipt = false, correctedReceipt = false;

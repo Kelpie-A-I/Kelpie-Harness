@@ -57,6 +57,7 @@ internal static class CodeModeTypedChecks
             var full = (await Guide(false)).Tools!["codemode"];
             var restricted = (await Guide(true)).Tools!["codemode"];
             check(full.Contains("Task<JsonElement>, not Task<string>", StringComparison.Ordinal) &&
+                full.Contains("await Tools.CallText(name, args)", StringComparison.Ordinal) && full.Contains("return void", StringComparison.Ordinal) &&
                 full.Contains("ValueKind", StringComparison.Ordinal) && full.Contains("GetString()", StringComparison.Ordinal) &&
                 full.Contains("Task<string> Tools.Read", StringComparison.Ordinal) &&
                 full.Contains("Task<JsonElement> Tools.Edit", StringComparison.Ordinal) &&
@@ -140,9 +141,25 @@ internal static class CodeModeTypedChecks
             """), token, readOnly: true);
         check(result.Success && bool.TryParse(result.Text, out bool valid) && valid,
             "Native worker discovery reports only permitted tool contracts and actual JSON/text broker values");
+        string[] raw = ["plain text", JsonSerializer.Serialize("escaped\ntext"), "{}", "[1,true]", "27", "false", "null", JsonSerializer.Serialize("")];
+        string[] expected = ["plain text", "escaped\ntext", "{}", "[1,true]", "27", "false", "null", ""];
+        int calls = 0;
+        var grants = new Dictionary<string, ReadGrant>
+        {
+            ["mcp/fixture/typed"] = new(_ => Task.FromResult(raw[calls++]), false)
+        };
+        var fixture = new Workspace(grants);
+        var projected = await fixture.ExecuteAsync(new("typed-text", "codemode", """
+            var values = new List<string>();
+            for (int i = 0; i < 8; i++) values.Add(await Tools.CallText("mcp__fixture_typed"));
+            return values;
+            """), token, readOnly: true);
+        check(projected.Success && calls == expected.Length &&
+            JsonSerializer.Deserialize<string[]>(projected.Text)?.SequenceEqual(expected) == true,
+            "Native text projection preserves JSON strings, objects, arrays, numbers, booleans and null with one broker call each");
     }
 
-    private static async Task<(bool Success, string Diagnostic)> Compile(string body)
+    internal static async Task<(bool Success, string Diagnostic)> Compile(string body)
     {
         var runtime = new DirectoryInfo(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory());
         var dotnet = Path.Combine(runtime.Parent!.Parent!.Parent!.FullName, OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet");
