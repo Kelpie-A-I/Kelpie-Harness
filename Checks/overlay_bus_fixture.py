@@ -20,6 +20,9 @@ def service(directory):
         assert daemon("RequestName", "(su)", (name, 4), "(u)") == 1
     methods = {"Version": ("", "u"), "Open": ("usss", "su"), "Bind": ("sus", "s"), "MapWindow": ("ssuu", "bii"),
                "Update": ("sussdd", "s"), "Close": ("s", "")}
+    motion = (directory / "motion").exists()
+    if motion:
+        methods.update(MotionVersion=("", "u"), Motion=("susssddddu", "ss"))
     pid, path = os.getpid(), "/org/kelpie/Fixture"
     window = "w-" + bus.get_unique_name()[1:] + "-" + path[1:].replace("/", "-")
     events = directory / "events"
@@ -44,7 +47,10 @@ def service(directory):
                 raise ValueError()
             if method == "Version":
                 result = (1,)
+            elif method == "MotionVersion":
+                result = (2,)
             elif method == "Open":
+                assert args[0] == (2 if motion else 1)
                 next_lease += 1
                 lease = "lease" + str(next_lease)
                 leases[lease] = {"seq": 0, "role": args[3]}
@@ -57,7 +63,32 @@ def service(directory):
             elif method == "MapWindow":
                 ok = args[1:] == ("fixturepin", 320, 200) and not (directory / "no-map").exists()
                 result = (ok, -5 if ok else 0, -4 if ok else 0)
+            elif method == "Motion":
+                lease, seq, state, phase, pin, x, y, w, h, aim = args
+                row = leases[lease]
+                assert seq > row["seq"]
+                row["seq"] = seq
+                if phase == "aim":
+                    assert (pin, x, y, w, h, aim) == ("fixturepin", 25, 26, 20, 10, 0)
+                    row["anchor"], row["aim"] = True, seq
+                    result = ("cursor", "arrived")
+                else:
+                    assert (pin, x, y, w, h) == ("", 0, 0, 0, 0)
+                    if phase == "delivered":
+                        assert aim and row.pop("aim", None) == aim
+                        result = ("cursor", "pulsed")
+                    elif phase == "hold" and not aim:
+                        result = ("cursor", "held") if row.get("anchor") else ("indicator", "no_anchor")
+                    elif phase == "clear" and not aim:
+                        row["anchor"] = False
+                        row.pop("aim", None)
+                        result = ("indicator", "cleared")
+                    else:
+                        raise ValueError()
+                log(["phase", row["role"], phase, result[1]])
+                log(["visual", row["role"], state, result[0]])
             elif method == "Update":
+                assert not motion
                 lease, seq, state, pin, x, y = args
                 assert seq > leases[lease]["seq"]
                 leases[lease]["seq"] = seq

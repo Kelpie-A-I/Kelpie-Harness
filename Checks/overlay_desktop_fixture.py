@@ -31,7 +31,7 @@ def agent(config):
     elif command == "click":
         with out.open("a") as sink:
             sink.write(json.dumps(["input"]) + "\n")
-        data = {"delivered": True}
+        data = {"action": "click", "disposition": {"delivery": "delivered_unverified", "retry": "unsafe"}}
     else:
         return 1
     print(json.dumps({"version": "2.7", "ok": True, "command": command, "data": data}))

@@ -64,6 +64,7 @@ internal static class OverlayChecks
     internal static async Task Run(Action<bool, string> check)
     {
         await SealedExecution(check);
+        await OverlayMotionChecks.Run(check);
         var wire = new Wire();
         var cli = new AutonomousDesktopChecks.DesktopFixture { SupportsCursor = true, LocalGeometry = true };
         var other = new AutonomousDesktopChecks.DesktopFixture { SupportsCursor = true, LocalGeometry = true };

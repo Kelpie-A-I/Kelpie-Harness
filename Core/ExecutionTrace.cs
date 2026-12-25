@@ -16,12 +16,16 @@ internal sealed record ExecutionTrace(Guid? Id = null, Guid? ParentId = null, lo
         return new ReportScope(previous);
     }
 
-    internal static Task ReportOverlayAsync(string outcome, long started)
+    internal static Task ReportOverlayAsync(string outcome, long started, string? stage = null, string? reason = null)
     {
         if (Current == null || Reports.Value == null || outcome is not ("cursor" or "indicator" or "unavailable" or "throttled" or "superseded"))
             return Task.CompletedTask;
+        string? source = stage is "aim" or "target" or "bind" or "map" or "clear" &&
+            reason is "arrived" or "cleared" or "window_unverified" or "source_mismatch" or "bounds_unavailable" or
+            "source_unverified" or "mapping_unverified" or "no_anchor" or "not_focused" or "geometry_changed" or
+            "pin_invalid" or "not_visible" or "interrupted" or "throttled" or "unavailable" ? $"{stage}:{reason}" : null;
         var trace = new ExecutionTrace(Guid.NewGuid(), Current, started, System.Diagnostics.Stopwatch.GetTimestamp(),
-            outcome, Name: "overlay");
+            outcome, Name: "overlay", Source: source);
         return Reports.Value(new("overlay_presentation") { Trace = trace });
     }
 

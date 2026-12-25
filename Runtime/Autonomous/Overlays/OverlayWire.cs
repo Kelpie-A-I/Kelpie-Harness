@@ -42,6 +42,7 @@ internal sealed class OverlayWire(OverlayRendererOptions options) : IOverlayWire
                     failedAt = 0;
                 }
                 if (token.IsCancellationRequested) throw new CallerCancelled(token);
+                if (request is ["motion", _, _, _, "aim", ..]) deadline.CancelAfter(TimeSpan.FromMilliseconds(850));
                 var result = await Exchange(process, request, deadline.Token);
                 if (result.GetArrayLength() == 2 && result[0].ValueKind == JsonValueKind.String && result[0].GetString() == "error" &&
                     result[1].ValueKind == JsonValueKind.String && result[1].GetString() == "Disconnected")

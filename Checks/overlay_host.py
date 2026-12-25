@@ -67,6 +67,8 @@ def manual_assertions():
         ({}, 0),
         ({"overlay": {"events": [event]}}, 2),
         ({"overlay": {"events": [dict(event, result="indicator")]}}, 1),
+        ({"overlay": {"events": [dict(event, stage="hold", reason="held")]}}, 1),
+        ({"overlay": {"events": [dict(event, stage="delivered", reason="pulsed")]}}, 1),
         ({"overlay": {"events": [dict(event, role="desktop")]}}, 1)
     ]:
         try:
@@ -77,7 +79,7 @@ def manual_assertions():
     print("PASS manual acceptance requires a newly mapped cursor for the expected role")
 
 
-def main(dotnet, host, test_bus):
+def main(dotnet, host, test_bus, motion=False):
     manual_assertions()
     here = Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory(prefix="kelpie-overlay-check-") as tmp, ExitStack() as stack:
@@ -88,6 +90,8 @@ def main(dotnet, host, test_bus):
         config = {"HOME": str(root), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "DBUS_SESSION_BUS_ADDRESS": address,
                   "XDG_SESSION_TYPE": "wayland", "XDG_CURRENT_DESKTOP": "GNOME", "XDG_RUNTIME_DIR": str(root)}
         if test_bus:
+            if motion:
+                (root / "motion").touch()
             bus_config = root / "bus.conf"
             bus_config.write_text('<busconfig><type>session</type><listen>' + escape(address) + '</listen>' +
                                   '<auth>EXTERNAL</auth><policy context="default"><allow own="*"/><allow send_destination="*"/>' +
@@ -134,6 +138,12 @@ def main(dotnet, host, test_bus):
             action(True)
             assert ["visual", "desktop", "working", "cursor"] in lines() and lines().count(["input"]) == 1
             print("PASS exact target, mapped geometry and approved input cross the Host transport exactly once")
+            if motion:
+                until(lambda: ["phase", "desktop", "hold", "held"] in lines(), "passive hold")
+                rows = lines()
+                assert rows.index(["phase", "desktop", "aim", "arrived"]) < rows.index(["input"]) < rows.index(["phase", "desktop", "delivered", "pulsed"])
+                assert rows.count(["phase", "desktop", "delivered", "pulsed"]) == 1
+                print("PASS motion v2 arrival precedes one input, one receipt-backed pulse and passive hold")
             (root / "no-map").touch()
             action(True)
             assert ["visual", "desktop", "working", "indicator"] in lines() and lines().count(["input"]) == 2
@@ -141,6 +151,9 @@ def main(dotnet, host, test_bus):
             call(token, "POST", path + "/signal", {"signal": "Pause"})
             until(lambda: ["visual", "sky", "paused", "indicator"] in lines(), "pause badge")
             status = call(token, "GET", path)
+            if motion:
+                assert any(e.get("stage") == "map" and e.get("reason") == "mapping_unverified" for e in status["overlay"]["events"])
+                assert lines().count(["phase", "desktop", "delivered", "pulsed"]) == 1
             public = json.dumps(status["overlay"])
             assert "Synthetic Workshop" not in public and "fixturepin" not in public and source["window"] not in public
             call(token, "POST", path + "/signal", {"signal": "Stop"})
@@ -149,4 +162,4 @@ def main(dotnet, host, test_bus):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), "--bus" in sys.argv[3:])
+    main(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), "--bus" in sys.argv[3:] or "--motion" in sys.argv[3:], "--motion" in sys.argv[3:])

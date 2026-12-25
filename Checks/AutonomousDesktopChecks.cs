@@ -248,6 +248,8 @@ internal static class AutonomousDesktopChecks
         public bool RequiresWaylandRenderer { get; init; }
         internal bool? WaylandRenderer { get; init; }
         internal bool LocalGeometry { get; init; }
+        internal string? Delivery { get; set; } = "delivered_unverified";
+        internal bool RejectAfterInput { get; set; }
         internal bool AmbiguousTitle { get; set; }
         internal double VisualX { get; set; } = 36;
         internal string BoundsSpace { get; set; } = "window";
@@ -335,7 +337,8 @@ internal static class AutonomousDesktopChecks
                 case "focus":
                     ActionScopes.Add((scope, position == 2 ? arguments[1] : null));
                     Actions.Add((arguments[position..], input));
-                    return Replied(command, new { delivered = true });
+                    if (RejectAfterInput) throw new IOException("Synthetic action reply lost.");
+                    return Replied(command, new { action = command, disposition = new { delivery = Delivery, retry = "unsafe" } });
                 default:
                     throw new InvalidDataException("Unanticipated agent-desktop command.");
             }

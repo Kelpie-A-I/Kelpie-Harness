@@ -20,25 +20,27 @@ internal sealed record OverlayRect(double X, double Y, double Width, double Heig
 }
 
 internal sealed record OverlayTarget(int Pid, string Window, string Title, OverlayRect Bounds);
-public sealed record OverlayEvent(long Sequence, long ElapsedMs, string Role, string State, string Result, int Actor = 0);
+public sealed record OverlayEvent(long Sequence, long ElapsedMs, string Role, string State, string Result, int Actor = 0,
+    string? Stage = null, string? Reason = null);
 public sealed record OverlayStatus(string Backend, int Version, OverlayEvent[] Events);
 
 internal sealed class OverlayJournal(string backend, TimeProvider clock)
 {
     private readonly Queue<OverlayEvent> entries = new();
-    private readonly Dictionary<(string Role, int Actor), (string State, string Result)> last = [];
+    private readonly Dictionary<(string Role, int Actor), (string State, string Result, string? Stage, string? Reason)> last = [];
     private readonly long started = clock.GetTimestamp();
     private long next;
 
-    internal void Add(string role, string state, string outcome, int actor)
+    internal void Add(string role, string state, string outcome, int actor, string? stage = null, string? reason = null)
     {
         lock (entries)
         {
-            if (last.TryGetValue((role, actor), out var previous) && previous == (state, outcome)) return;
-            last[(role, actor)] = (state, outcome);
+            if (stage is null or "hold" or "clear" && last.TryGetValue((role, actor), out var previous) &&
+                previous == (state, outcome, stage, reason)) return;
+            last[(role, actor)] = (state, outcome, stage, reason);
             if (outcome == "retired" || state == "off") last.Remove((role, actor));
             if (entries.Count == 48) entries.Dequeue();
-            entries.Enqueue(new(++next, (long)clock.GetElapsedTime(started).TotalMilliseconds, role, state, outcome, actor));
+            entries.Enqueue(new(++next, (long)clock.GetElapsedTime(started).TotalMilliseconds, role, state, outcome, actor, stage, reason));
         }
     }
 
@@ -48,7 +50,7 @@ internal sealed class OverlayJournal(string backend, TimeProvider clock)
     }
 }
 
-internal sealed class OverlayPresentation
+internal sealed partial class OverlayPresentation
 {
     private static readonly string[] SkyStates = ["active", "listening", "working", "speaking", "paused"];
     private static readonly string[] DesktopStates = ["planning", "working", "waiting", "checking"];
@@ -67,7 +69,7 @@ internal sealed class OverlayPresentation
     private double x, y;
     private long aimed, sent;
     private uint sequence;
-    private int worker;
+    private bool worker, requested;
     private bool retired, started;
     private long stateVersion, pinEpoch, epoch;
 
@@ -117,7 +119,9 @@ internal sealed class OverlayPresentation
     {
         lock (sync)
         {
-            if (!started || retired || Interlocked.Exchange(ref worker, 1) != 0) return;
+            if (!started || retired) return;
+            if (worker) { requested = true; return; }
+            worker = true;
         }
         if (ExecutionContext.IsFlowSuppressed()) _ = Tick();
         else using (ExecutionContext.SuppressFlow()) _ = Tick();
@@ -125,43 +129,70 @@ internal sealed class OverlayPresentation
 
     private async Task Tick()
     {
-        try { await Task.Yield(); await PresentAsync(null, false, lifetime.Token); }
-        finally { Volatile.Write(ref worker, 0); }
+        await Task.Yield();
+        while (true)
+        {
+            await PresentAsync(null, false, lifetime.Token);
+            lock (sync)
+            {
+                if (retired || !requested) { worker = false; return; }
+                requested = false;
+            }
+        }
     }
 
-    internal async Task<string> AimAsync(OverlayTarget? target, CancellationToken token)
+    internal async Task<OverlayAim> AimAsync(OverlayTarget? target, string? missing, CancellationToken token)
     {
         Start();
-        return await PresentAsync(target, true, token);
+        return await PresentAsync(target, true, token, missing);
     }
 
-    private async Task<string> PresentAsync(OverlayTarget? target, bool action, CancellationToken token)
+    private async Task<OverlayAim> PresentAsync(OverlayTarget? target, bool action, CancellationToken token, string? missing = null)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.Token);
         stop.CancelAfter(TimeSpan.FromMilliseconds(1800));
         bool entered = false;
         string state;
-        long version;
-        lock (sync) { state = desired; version = stateVersion; }
+        long version, requestedEpoch;
+        lock (sync) { state = desired; version = stateVersion; requestedEpoch = epoch; }
         try
         {
             await gate.WaitAsync(stop.Token);
             entered = true;
-            lock (sync) if (retired || stateVersion != version) return "superseded";
+            lock (sync)
+            {
+                if (retired || epoch != requestedEpoch || action && desired == "paused") return new("superseded", Revoked: true);
+                if (!action && stateVersion != version) return new("superseded");
+                state = desired;
+                version = stateVersion;
+            }
             if (lease == null)
             {
                 var opened = await Call(["open", session, actor, role], stop.Token);
-                lease = Handle(opened);
+                int fields = opened.GetArrayLength();
+                motion = fields == 3 && Number(opened[2], 2, 2, out _);
+                if (fields != 2 && !motion) throw new IOException();
+                lease = Handle(opened, fields);
                 if (lease == null) throw new IOException();
-                journal.Add(role, state, "opened", actorNumber);
+                journal.Add(role, state, "opened", actorNumber, "open", motion ? "motion_v2" : "legacy_v1");
                 sequence = 0;
                 sent = 0;
+                receipt = null;
+                clearPending = false;
+                clearedEpoch = requestedEpoch;
             }
             stop.Token.ThrowIfCancellationRequested();
+            if (motion) return await PresentMotionAsync(target, action, missing, state, requestedEpoch, stop.Token);
+            string? stage = null, reason = null;
             if (action)
             {
-                if (target != null && state != "paused") await BindAsync(target, stop.Token);
-                else pin = null;
+                if (target != null && state != "paused")
+                    (stage, reason) = await BindAsync(target, stop.Token);
+                else
+                {
+                    pin = null;
+                    (stage, reason) = ("target", missing is "window_unverified" or "source_mismatch" ? missing : "bounds_unavailable");
+                }
             }
             lock (sync) if (pinEpoch != epoch) pin = null;
             if (state == "paused" || pin != null && clock.GetElapsedTime(aimed) > TimeSpan.FromMilliseconds(1600))
@@ -171,7 +202,7 @@ internal sealed class OverlayPresentation
                 var remaining = TimeSpan.FromMilliseconds(48) - Stopwatch.GetElapsedTime(sent);
                 if (remaining > TimeSpan.Zero) await Task.Delay(remaining, stop.Token);
             }
-            lock (sync) if (retired || stateVersion != version) return "superseded";
+            lock (sync) if (retired || stateVersion != version) return new("superseded");
             var result = await Call(["update", lease!, ++sequence, state, pin ?? "", pin == null ? 0 : x, pin == null ? 0 : y], stop.Token);
             sent = Stopwatch.GetTimestamp();
             stop.Token.ThrowIfCancellationRequested();
@@ -179,19 +210,24 @@ internal sealed class OverlayPresentation
             if (outcome is not ("indicator" or "cursor" or "throttled") || outcome == "cursor" && pin == null)
                 throw new IOException();
             if (outcome != "cursor") pin = null;
-            lock (sync) if (!retired && stateVersion == version) journal.Add(role, state, outcome, actorNumber);
-            return outcome;
+            lock (sync) if (!retired && stateVersion == version) journal.Add(role, state, outcome, actorNumber, stage, reason);
+            return new(outcome, stage, reason);
         }
         catch (Exception error) when (Recoverable(error))
         {
-            if (entered) pin = null;
-            lock (sync) if (!retired && stateVersion == version) journal.Add(role, state, "unavailable", actorNumber);
-            return "unavailable";
+            if (entered)
+            {
+                pin = null;
+                if (motion && lease != null) await RecoverMotionAsync();
+            }
+            var reason = error is OperationCanceledException ? "interrupted" : "unavailable";
+            lock (sync) if (!retired && stateVersion == version) journal.Add(role, state, "unavailable", actorNumber, action ? "aim" : "hold", reason);
+            return new("unavailable", action ? "aim" : "hold", reason, Revoked: action && !Current(requestedEpoch));
         }
         finally { if (entered) gate.Release(); }
     }
 
-    private async Task BindAsync(OverlayTarget target, CancellationToken token)
+    private async Task<(string?, string?)> BindAsync(OverlayTarget target, CancellationToken token)
     {
         long observedEpoch;
         lock (sync) observedEpoch = epoch;
@@ -202,18 +238,19 @@ internal sealed class OverlayPresentation
         {
             var bound = await Call(["bind", lease!, target.Pid, target.Title], token);
             handle = Handle(bound);
-            if (handle == null) return;
+            if (handle == null) return ("bind", "pin_invalid");
         }
         var mapped = await Call(["map", lease!, handle, target.Pid, target.Window], token);
         if (mapped.GetArrayLength() != 5 || !Number(mapped[1], 1, 65535, out int width) ||
             !Number(mapped[2], 1, 65535, out int height) || !Number(mapped[3], -65535, 65535, out int dx) ||
-            !Number(mapped[4], -65535, 65535, out int dy)) return;
+            !Number(mapped[4], -65535, 65535, out int dy)) return ("map", "mapping_unverified");
         var rect = target.Bounds;
-        if (rect.X + rect.Width > width || rect.Y + rect.Height > height) return;
+        if (rect.X + rect.Width > width || rect.Y + rect.Height > height) return ("map", "geometry_changed");
         var nx = rect.X + rect.Width / 2 + dx;
         var ny = rect.Y + rect.Height / 2 + dy;
-        if (!(nx >= 0 && ny >= 0 && nx < 65535 && ny < 65535)) return;
+        if (!(nx >= 0 && ny >= 0 && nx < 65535 && ny < 65535)) return ("map", "geometry_changed");
         (pin, x, y, aimed, pinEpoch, subject) = (handle, nx, ny, clock.GetTimestamp(), observedEpoch, identity);
+        return (null, null);
     }
 
     private async Task<JsonElement> Call(object[] request, CancellationToken token)
@@ -225,8 +262,8 @@ internal sealed class OverlayPresentation
         throw new IOException("The local overlay operation was unavailable.");
     }
 
-    private static string? Handle(JsonElement reply) =>
-        reply.GetArrayLength() == 2 && reply[1].ValueKind == JsonValueKind.String && reply[1].GetString() is { Length: > 0 and <= 128 } s &&
+    private static string? Handle(JsonElement reply, int fields = 2) =>
+        reply.GetArrayLength() == fields && reply[1].ValueKind == JsonValueKind.String && reply[1].GetString() is { Length: > 0 and <= 128 } s &&
         s.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') ? s : null;
 
     private static bool Number(JsonElement item, int min, int max, out int value)

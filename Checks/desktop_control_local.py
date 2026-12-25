@@ -123,7 +123,8 @@ def run_host(dotnet, assembly, directory, targets, config):
 def require_cursor(status, role, watermark):
     events = (status.get("overlay") or {}).get("events", [])
     if not any(event.get("role") == role and event.get("sequence", 0) > watermark and event.get("result") == "cursor"
-               and event.get("state") == "working" for event in events):
+               and event.get("state") == "working" and (not event.get("stage") or
+                   (event.get("stage"), event.get("reason")) == ("aim", "arrived")) for event in events):
         raise RuntimeError("No verified cursor for this approved action; an absent, stale or indicator-only overlay is not a pass.")
 
 

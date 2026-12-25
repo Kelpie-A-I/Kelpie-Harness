@@ -104,6 +104,8 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
         ArgumentNullException.ThrowIfNull(action);
         using var stop = Link(token);
         await gate.WaitAsync(stop.Token);
+        OverlayAim? aim = null;
+        bool consumed = false, completed = false, delivered = false;
         try
         {
             if (latest is not { } view || action.Revision != view.Revision ||
@@ -119,6 +121,7 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
                 throw new ArgumentException("This desktop action does not accept text.", nameof(action));
 
             latest = null;
+            consumed = true;
             await VerifyWindowAsync(stop.Token);
             await MatchReferenceAsync(view, entry, stop.Token);
             string? cursorScope = null;
@@ -138,9 +141,16 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
             {
                 OverlayTarget? target = current.ExactTitle is { } title && title == fresh.SourceTitle &&
                     fresh.Bounds is { } bounds ? new(binding.ProcessId, binding.WindowId, title, bounds) : null;
-                await OverlayActionAsync(overlay, target, stop.Token);
+                string? missing = target != null ? null : current.ExactTitle == null ? "window_unverified" :
+                    current.ExactTitle != fresh.SourceTitle ? "source_mismatch" : "bounds_unavailable";
+                long started = System.Diagnostics.Stopwatch.GetTimestamp();
+                aim = await overlay.AimAsync(target, missing, stop.Token);
+                await Kelpie.ExecutionTrace.ReportOverlayAsync(aim.Outcome, started, aim.Stage, aim.Reason);
                 stop.Token.ThrowIfCancellationRequested();
-                await VerifyWindowAsync(stop.Token);
+                if (aim.Revoked) throw new OperationCanceledException("The authorized presentation was retired.", stop.Token);
+                var after = await VerifyWindowAsync(stop.Token);
+                if (aim.Sequence != 0 && after.ExactTitle != current.ExactTitle)
+                    throw new InvalidOperationException("The visual target changed before the authorized action.");
                 await MatchReferenceAsync(current, fresh, stop.Token);
             }
 
@@ -158,10 +168,18 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
             using var outcome = await RunAsync(command, arguments, action.Text, stop.Token,
                 current.Session, cursorScope != null ? cursor!.AgentId : null);
             stop.Token.ThrowIfCancellationRequested();
+            completed = true;
+            delivered = action.Verb == ControlVerb.Activate && ClickDelivery(outcome.RootElement.GetProperty("data"));
         }
         finally
         {
-            gate.Release();
+            try
+            {
+                if (aim is { Sequence: not 0 })
+                    await overlay!.CompleteMotionAsync(aim, delivered, !completed || action.Verb == ControlVerb.Activate && !delivered, stop.Token);
+                else if (!completed && consumed && overlay != null) await overlay.InvalidateTargetAsync();
+            }
+            finally { gate.Release(); }
         }
     }
 
@@ -208,11 +226,11 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
         return CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, token);
     }
 
-    private static async Task OverlayActionAsync(OverlayPresentation overlay, OverlayTarget? target, CancellationToken token)
+    internal static bool ClickDelivery(JsonElement data)
     {
-        long started = System.Diagnostics.Stopwatch.GetTimestamp();
-        var outcome = await overlay.AimAsync(target, token);
-        await Kelpie.ExecutionTrace.ReportOverlayAsync(outcome, started);
+        var disposition = Get(data, "disposition");
+        return ReadString(data, "action") == "click" && ReadString(disposition, "retry") == "unsafe" &&
+            ReadString(disposition, "delivery") is "delivered_verified" or "delivered_unverified";
     }
 
     private async Task<View> RefreshAsync(string scope, CancellationToken token, bool includeGeometry = false)

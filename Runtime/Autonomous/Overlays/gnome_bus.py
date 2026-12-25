@@ -23,9 +23,9 @@ def connection(address):
     return bus
 
 
-def invoke(bus, name, path, interface, method, sig, args, reply):
+def invoke(bus, name, path, interface, method, sig, args, reply, timeout=350):
     return bus.call_sync(name, path, interface, method, GLib.Variant(sig, tuple(args)),
-                         GLib.VariantType.new(reply), FLAGS, 350, None).unpack()
+                         GLib.VariantType.new(reply), FLAGS, timeout, None).unpack()
 
 
 class DesktopBus:
@@ -39,9 +39,18 @@ class DesktopBus:
         version, = self.call("Version", "()", [], "(u)")
         if version != 1:
             raise ValueError()
+        try:
+            motion, = self.call("MotionVersion", "()", [], "(u)")
+            if motion != 2:
+                raise ValueError()
+            self.version = 2
+        except GLib.Error as error:
+            if Gio.DBusError.get_remote_error(error) != "org.freedesktop.DBus.Error.UnknownMethod":
+                raise
+            self.version = 1
 
-    def call(self, method, sig, args, reply):
-        return invoke(self.bus, self.shell, PATH, IFACE, method, sig, args, reply)
+    def call(self, method, sig, args, reply, timeout=350):
+        return invoke(self.bus, self.shell, PATH, IFACE, method, sig, args, reply, timeout)
 
     def size(self, pid, window):
         match = re.fullmatch(r"w-([0-9]+\.[0-9]+)-([a-zA-Z0-9_]+(?:-[a-zA-Z0-9_]+)*)", window)
@@ -66,19 +75,25 @@ class DesktopBus:
             case ["hello"]:
                 return [1, "kelpie-overlay-v1"]
             case ["open", session, agent, kind]:
-                lease, _ = self.call("Open", "(usss)", [1, session, agent, kind], "(su)")
-                return [lease]
+                lease, _ = self.call("Open", "(usss)", [self.version, session, agent, kind], "(su)")
+                return [lease, 2] if self.version == 2 else [lease]
             case ["bind", lease, pid, title]:
                 return self.call("Bind", "(sus)", [lease, pid, title], "(s)")
             case ["map", lease, pin, pid, window]:
                 try:
                     w, h = self.size(pid, window)
+                except (ValueError, GLib.Error):
+                    return ["source_unverified"] if self.version == 2 else []
+                try:
                     mapped, dx, dy = self.call("MapWindow", "(ssuu)", [lease, pin, w, h], "(bii)")
                     if mapped:
                         return [w, h, dx, dy]
                 except (ValueError, GLib.Error):
                     pass
-                return []
+                return ["mapping_unverified"] if self.version == 2 else []
+            case ["motion", lease, seq, state, phase, pin, x, y, w, h, aim_seq] if self.version == 2:
+                return self.call("Motion", "(susssddddu)", [lease, seq, state, phase, pin, x, y, w, h, aim_seq],
+                                 "(ss)", 750 if phase == "aim" else 350)
             case ["update", lease, seq, state, pin, x, y]:
                 return self.call("Update", "(sussdd)", [lease, seq, state, pin, x, y], "(s)")
             case ["close", lease]:
