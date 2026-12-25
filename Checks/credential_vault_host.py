@@ -103,7 +103,14 @@ class Upstream(BaseHTTPRequestHandler):
                 message = {"content": "", "tool_calls": [{"function": {"name": "subagent", "arguments": {"profile": "explorer", "task": "Inspect the fixture."}}}]}
             if prompt.startswith("Request fresh") or prompt.startswith("Request bundle"):
                 tools = [m for m in messages[last + 1:] if m["role"] == "tool"]
-                fields = ["Login", "Senha", "Chave de API"] if prompt.startswith("Request bundle") else ["Chave de API"]
+                if prompt.startswith("Request bundle"):
+                    fields = {
+                        "Request bundle one.": ["Chave de API"],
+                        "Request bundle two.": ["Login", "Senha"],
+                        "Request bundle four.": ["Login", "Senha", "Chave de API", "Second factor"],
+                    }.get(prompt, ["Login", "Senha", "Chave de API"])
+                else:
+                    fields = ["Chave de API"]
                 if not tools:
                     assert any(t["function"]["name"] == "request_credential" and
                                t["function"]["parameters"]["properties"]["fields"]["type"] == "array"
@@ -479,6 +486,43 @@ class Contract:
             cancel_run.result(timeout=12)
             self.request("PUT", cancel_addr, 403, self.admin, values, cancel_scope)
             assert len(self.request("GET", vault, 200, self.admin)) == before + 1
+            media_forms = (("one", 1, "application/json; charset=utf-8"),
+                           ("two", 2, 'application/json; CHARSET="UTF-8"'),
+                           ("three", 3, "Application/JSON; Charset=UtF-8"),
+                           ("four", 4, 'application/json; charset="utf-8"'))
+            invalid_media = ("text/json; charset=utf-8", "application/problem+json",
+                             "application/json; charset=utf-16", "application/json; charset=iso-8859-1",
+                             "application/json; charset=utf-8; charset=utf-8",
+                             "application/json; charset=ascii; charset=utf-8",
+                             "application/json; version=1", 'application/json; charset="utf-8')
+            for word, count, mime in media_forms:
+                media_sid, media_run, entry, media_url, media_scope = start_enrollment(pool, f"Request bundle {word}.")
+                assert len(entry["fields"]) == count
+                body = {label: secrets.token_hex(20) for label in entry["fields"]}
+                self.server.forbidden.extend(body.values())
+                before_ids = {row["id"] for row in self.request("GET", vault, 200, self.admin)}
+                for unsupported in invalid_media:
+                    self.request("PUT", media_url, 415, self.admin, body, media_scope | {"Content-Type": unsupported})
+                self.request("PUT", media_url, 401, self.session, body, media_scope | {"Content-Type": mime})
+                self.request("PUT", media_url, 403, self.admin, body,
+                             media_scope | {"Content-Type": mime, "Origin": "https://other.invalid"})
+                self.request("PUT", media_url, 413, self.admin, b" " * 100001, media_scope | {"Content-Type": mime})
+                assert {row["id"] for row in self.request("GET", vault, 200, self.admin)} == before_ids
+                assert enrolled(media_sid)["id"] == entry["id"] and not media_run.done()
+                accepted = self.request("PUT", media_url, 201, self.admin, body, media_scope | {"Content-Type": mime})
+                assert set(accepted) == {"credentialReference"} and media_run.result(timeout=12) == "request accepted"
+                records = self.request("GET", vault, 200, self.admin)
+                assert {row["id"] for row in records} == before_ids | {accepted["credentialReference"]}
+                assert next(row for row in records if row["id"] == accepted["credentialReference"])["fields"] == entry["fields"]
+                task_id = self.request("GET", f"/sessions/{media_sid}/tasks?project=sample", 200, self.session)["tasks"][0]["id"]
+                trace = self.request("GET", f"/sessions/{media_sid}/tasks/{task_id}?project=sample", 200, self.session)["events"]
+                assert sum(e["kind"] == "credential_requested" for e in trace) == 1
+                assert [e["status"] for e in trace if e["kind"] == "credential_resolved"] == ["authorized"]
+                projected = json.dumps(trace)
+                assert all(item not in projected for item in [accepted["credentialReference"], entry["endpoint"], *entry["fields"]])
+                self.request("PUT", media_url, 403, self.admin, body, media_scope | {"Content-Type": mime})
+            print("PASS Host accepts UTF-8 JSON private enrollment for one to four fields and rejects unsupported media without mutation")
+
         print("PASS authenticated Host: agent credential enrollment, private single and multi-field submission, deny, cancel, replay, actor/project/endpoint scope")
         rotated = secrets.token_hex(21)
         self.server.forbidden.append(rotated)
