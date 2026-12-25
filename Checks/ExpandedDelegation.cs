@@ -111,7 +111,9 @@ internal static class ExpandedDelegation
         }};
         var session=new Session(models,new Workspace(grants),hooks:hooks,subagentProfiles:()=>Profiles);
         int spans=0,peak=0;object sync=new();
+        var observation=new DelegationObservation();
         using var watch=session.Subscribe(a=>{
+            observation.Observe(a);
             if(a.SubagentId is Guid id)
             {
                 if(a.Kind=="subagent_start"&&a.Call!=null)
@@ -131,9 +133,9 @@ internal static class ExpandedDelegation
         var o=new TurnOptions("savant",Skills:[],Reasoning:"low",ReadOnly:true,CodeMode:CodeExposure.Off,MaxTurns:4,MaxCalls:6,
             ParallelReads:true,MaxSubagents:jobs.Length,SubagentModels:["savant"],SharedTokenBudget:65000,SubagentTimeoutSeconds:90)
             {DecisionPolicy=new(Routing:"off",RouteReasoning:false,MaxRequests:0)};
-        string answer="",err="";
+        string answer="",err="",protocolFailure="";
         try{answer=string.Concat(await session.RunAsync(prompt,o,t).ToArrayAsync(t));}
-        catch(Exception e) when(!t.IsCancellationRequested){err=e.GetType().Name;}
+        catch(Exception e) when(!t.IsCancellationRequested){err=e.GetType().Name;protocolFailure=DelegationObservation.Failure(e);}
         var reports=session.History.OfType<Result>().Where(r=>r.Tool=="subagent"&&r.Success).ToArray();
         var verified=new HashSet<int>();
         foreach(var row in reports)
@@ -156,6 +158,6 @@ internal static class ExpandedDelegation
         bool strict=functional&&receipts&&firstBatch&&exactReads&&starts.Count==jobs.Length&&answer.Trim()==string.Join(' ',values);
         return(strict,new{group,parent,transport,expectedChildren=jobs.Length,taskShapes=jobs.Select(j=>j.Shape),strict,functional,firstBatch,ownership=scoped,exactReads,correctFinal,collected=verified.Count,starts=starts.Count,
             terminal=ends.Count,active=session.ActiveSubagents.Count,peakChildSpans=peak,peakPhysicalLoopbackChild=wire?.ParentPeak(parent),
-            readAttempts=attempts.Count,grantedEffects=effects.Count,expectedDenied=jobs.Count(j=>!j.Granted),meter.Calls,meter.Receipts,meter.Unknown,receiptReconciled=receipts,err});
+            delegation=observation.Snapshot(),returnedReports=reports.Length,protocolFailure,readAttempts=attempts.Count,grantedEffects=effects.Count,expectedDenied=jobs.Count(j=>!j.Granted),meter.Calls,meter.Receipts,meter.Unknown,receiptReconciled=receipts,err});
     }
 }

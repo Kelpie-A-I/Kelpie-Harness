@@ -189,7 +189,8 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
             else if (deferredMcp)
                 result = new(call.Id, false, "MCP tools are deferred to codemode. Call them inside codemode via Tools.Call (use DescribeNamespace, SearchTools, or DescribeTool).");
             else if (options.EvaluationOnly || blocked || hooks?.BeforeTool != null && !await hooks.BeforeTool(call, token))
-                result = new(call.Id, false, "Tool disabled by session policy.");
+                result = new(call.Id, false, "Tool disabled by session policy.")
+                { FailureSource = call.Name is "subagent" or "subagent_start" ? "subagent_policy" : null };
             else if (call.Name is "subagent_send" or "subagent_inbox")
                 result = team?.Exchange(identity, call) ?? new(call.Id, false, "Messaging disabled.");
             else if (call.Name == "subagent_status" && options.MaxSubagents > 0 && call.Resource == "{}")
@@ -528,19 +529,21 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                 List<ReadCall> calls = [];
                 await EmitAsync(new("message_start", Message: new Assistant("", [])));
                 var todos = workspace.Todos.Snapshot;
+                var turnGuide = DelegationGuide(guidance, options, options.MaxCalls - ids.Count);
                 bool toolsExhausted = ids.Count >= options.MaxCalls;
-                var turnGuide = toolsExhausted ? guidance with
-                {
-                    Tools = new Dictionary<string, string>(), ToolChoice = null, SuggestedRoute = null,
-                    Text = guidance.Text + "\nThe tool-call limit for this run has been reached. Respond from the available evidence; say which work is incomplete. Do not request another tool."
-                } : guidance;
+                if (toolsExhausted)
+                    turnGuide = turnGuide with
+                    {
+                        Tools = new Dictionary<string, string>(), ToolChoice = null, SuggestedRoute = null,
+                        Text = turnGuide.Text + "\nThe tool-call limit for this run has been reached. Respond from the available evidence; say which work is incomplete. Do not request another tool."
+                    };
                 if (pricing.Measure([turnGuide, .. pending]).Total > requestLimit)
                     throw await PreflightBlockedAsync("request_overhead");
                 bool isDirect = false;
                 if (!toolsExhausted && engine?.Routes == true && policy.Routing is "adaptive" or "shadow" && iterations < options.MaxTurns &&
                     (input != null || pending.OfType<User>().Any()))
                 {
-                    var route = await router.Select(engine, guidance, pending.OfType<User>().LastOrDefault()?.Text ?? prompt,
+                    var route = await router.Select(engine, turnGuide, pending.OfType<User>().LastOrDefault()?.Text ?? prompt,
                         workspace, skills, history, canForce && guidance.ThinkingTokens == null,
                         canReplay && hooks?.PrepareRequest == null && guidance.ThinkingTokens == null,
                         options.MaxCalls - ids.Count, profile.Cache.Rates, cache.Metrics().GetValueOrDefault(name)?.Rate ?? 0,
@@ -552,9 +555,9 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
                         calls.Add(direct);
                         isDirect = true;
                     }
-                    if (route.Mode == RoutingMode.Hint) turnGuide = guidance with { SuggestedRoute = route.Tool };
+                    if (route.Mode == RoutingMode.Hint) turnGuide = turnGuide with { SuggestedRoute = route.Tool };
                     if (route.Mode is RoutingMode.Forced or RoutingMode.None)
-                        turnGuide = guidance with { ToolChoice = route.Tool };
+                        turnGuide = turnGuide with { ToolChoice = route.Tool };
                 }
 
                 if (!toolsExhausted && subagentProfiles != null && options.MaxSubagents > 0 && !options.EvaluationOnly)
@@ -677,7 +680,7 @@ public sealed partial class Session(ModelCatalog models, Workspace workspace, ID
 
                 if (calls.Any(call => call.RejectedCodeArgumentBytes == null)) ToolBatchStarting?.Invoke(Snapshot());
                 if (options.ParallelReads && calls.Count > 1 && (calls.All(workspace.CanRunInParallel) ||
-                    !options.AllowSubagentWrites && calls.All(c => c.Name == "subagent")))
+                    UseReadOnlyDelegationPool(options) && calls.All(c => c.Name == "subagent")))
                 {
                     bool orderedSubagents = calls.All(c => c.Name == "subagent");
                     Task? previousAdmit = null;

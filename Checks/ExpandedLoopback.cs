@@ -15,8 +15,11 @@ internal sealed class ExpandedLoopback : IAsyncDisposable
     private readonly Dictionary<string,int> peakByParent=[];
     private int starts,ends,active,peak;
     private readonly Uri address;
-    internal ExpandedLoopback()
+    private readonly int alignChildren;
+    private readonly TaskCompletionSource<bool> aligned = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal ExpandedLoopback(int alignChildren = 0)
     {
+        this.alignChildren = alignChildren;
         server.Start(128);address=new Uri($"http://127.0.0.1:{((IPEndPoint)server.LocalEndpoint).Port}/");accept=Accept();
     }
     private async Task Accept()
@@ -37,6 +40,12 @@ internal sealed class ExpandedLoopback : IAsyncDisposable
                 var pieces=first[1].Trim('/').Split('/');if(pieces.Length!=2)throw new InvalidDataException();
                 parent=pieces[1]=="root"?null:pieces[0];
                 lock(sync){entered=true;starts++;if(parent!=null){peak=Math.Max(peak,++active);owners[parent]=owners.GetValueOrDefault(parent)+1;peakByParent[parent]=Math.Max(peakByParent.GetValueOrDefault(parent),owners[parent]);}}
+                if (parent != null && alignChildren > 1)
+                {
+                    lock(sync) if (active >= alignChildren) aligned.TrySetResult(true);
+                    try { await aligned.Task.WaitAsync(TimeSpan.FromSeconds(2), done.Token); }
+                    catch (TimeoutException) { aligned.TrySetResult(false); }
+                }
                 await Task.Delay(4+pieces[0].Length%4,done.Token);
                 lock(sync){entered=false;ends++;if(parent!=null){active--;owners[parent]--;}}
                 await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"u8.ToArray(),done.Token);

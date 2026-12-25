@@ -22,6 +22,8 @@ public sealed partial class Session
     private readonly ConcurrentDictionary<Guid, ChildCancellation> children = new();
     private readonly SemaphoreSlim readers = new(3);
     private readonly SemaphoreSlim serial = new(1);
+    private static bool UseReadOnlyDelegationPool(TurnOptions options) =>
+        !options.AllowSubagentWrites || options.ReadOnly && options.ParallelReads;
     private readonly List<DelegateState> retained = [];
     public IReadOnlyList<Guid> RetainedSubagents { get { lock (retained) return retained.Select(x => x.Id).ToArray(); } }
     private DelegateState[]? Retained() { lock (retained) return retained.Count == 0 ? null : retained.ToArray(); }
@@ -56,17 +58,22 @@ public sealed partial class Session
     private async Task<Result> DelegateAsync(ReadCall call, TurnOptions options, CancellationToken parent,
         Task? admitAfter = null, TaskCompletionSource? admitted = null)
     {
-        Result Fail(string reason) => new(call.Id, false, reason);
-        if (options.MaxSubagents == 0 || options.EvaluationOnly) return Fail("Delegation disabled.");
+        Result Fail(string reason, string source = "subagent_arguments") => new(call.Id, false, reason) { FailureSource = source };
+        if (options.MaxSubagents == 0 || options.EvaluationOnly) return Fail("Delegation disabled.", "subagent_policy");
         if (call.Resource.Length > 65536) return Fail("Task too large.");
-        using var payload = JsonDocument.Parse(call.Resource);
+        JsonDocument parsed;
+        try { parsed = JsonDocument.Parse(call.Resource); }
+        catch (JsonException) { return Fail("Expected one delegation object per call."); }
+        using var payload = parsed;
         var root = payload.RootElement;
         if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("task", out var task) ||
             task.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(task.GetString()) ||
-            task.GetString()!.Length > 12000) return Fail("Expected a non-empty task of at most 12000 characters.");
+            task.GetString()!.Length > 12000) return Fail("Expected one assignment per call, with a non-empty task of at most 12000 characters. No child was started.");
         var fields = root.EnumerateObject().Select(x => x.Name).ToArray();
         if (fields.Distinct().Count() != fields.Length || fields.Any(x => x is not ("task" or "role" or "model" or "resume" or "profile")))
             return Fail("Unknown or duplicate delegation field.");
+        if (root.EnumerateObject().Any(field => field.Value.ValueKind != JsonValueKind.String))
+            return Fail("Delegation fields must be strings. Omit unused optional fields. No child was started.");
         Completed? resume = null;
         if (root.TryGetProperty("resume", out var previous))
         {
@@ -74,8 +81,8 @@ public sealed partial class Session
             if (!reports.TryGetValue(priorId, out resume))
             {
                 var saved = options.RetainSubagents ? Retained()?.FirstOrDefault(x => x.Id == priorId) : null;
-                if (saved == null) return Fail("Unknown completed subagent.");
-                if (saved.WorktreeId != null) return Fail("Review the isolated worktree before starting another worker.");
+                if (saved == null) return Fail("Unknown completed subagent.", "subagent_resume");
+                if (saved.WorktreeId != null) return Fail("Review the isolated worktree before starting another worker.", "subagent_resume");
                 resume = new(saved.Role, saved.Model, saved.State, true, null, null, saved.ProfileId, saved.ProfileRevision);
             }
         }
@@ -86,14 +93,14 @@ public sealed partial class Session
             root.TryGetProperty("role", out _) && requestedRole == null ||
             root.TryGetProperty("profile", out _) && requestedProfile == null ||
             requestedProfile != null && requestedRole != null)
-            return Fail("Specify a profile ID or a legacy role.");
+            return Fail("Specify a profile ID or a legacy role.", "subagent_arguments");
         string? selected, role, instruction;
         bool allowWrites, requireSource;
         var catalog = subagentProfiles?.Invoke();
         SubagentProfile? profile = null;
         if (catalog != null)
         {
-            if (!catalog.Enabled) return Fail("Delegation disabled.");
+            if (!catalog.Enabled) return Fail("Delegation disabled.", "subagent_policy");
             if (requestedProfile != null)
                 profile = catalog.Find(requestedProfile);
             else if (requestedRole != null)
@@ -105,14 +112,14 @@ public sealed partial class Session
 
             if (profile is { Enabled: false } || requestedProfile != null && profile == null ||
                 resume?.ProfileId != null && profile == null)
-                return Fail("Subagent profile unavailable.");
+                return Fail("Subagent profile unavailable.", "subagent_profile");
             if (profile != null)
             {
                 selected = AuthorizedProfileModel(profile, options);
                 if (selected == null || requestedModel != null && requestedModel != selected)
-                    return Fail("The profile's model is unavailable or cannot be overridden.");
+                    return Fail("The profile's model is unavailable or cannot be overridden.", "subagent_model");
                 if (resume?.ProfileId != null && (resume.ProfileId != profile.Id || resume.ProfileRevision != profile.Revision))
-                    return Fail("The subagent profile changed; start a fresh task.");
+                    return Fail("The subagent profile changed; start a fresh task.", "subagent_profile");
                 role = profile.LegacyRole ?? profile.Id;
                 instruction = profile.Instructions;
                 allowWrites = profile.AllowWrites;
@@ -122,14 +129,14 @@ public sealed partial class Session
             {
                 role = requestedRole ?? resume?.Role;
                 instruction = role == null ? null : options.SubagentRoles?.GetValueOrDefault(role);
-                if (instruction == null) return Fail("Subagent profile unavailable.");
+                if (instruction == null) return Fail("Subagent profile unavailable.", "subagent_profile");
                 selected = LegacyModel(requestedModel, resume, options);
                 allowWrites = requireSource = false;
             }
         }
         else
         {
-            if (requestedProfile != null || resume?.ProfileId != null) return Fail("Subagent profile unavailable.");
+            if (requestedProfile != null || resume?.ProfileId != null) return Fail("Subagent profile unavailable.", "subagent_profile");
             selected = LegacyModel(requestedModel, resume, options);
             role = requestedRole ?? resume?.Role ?? "explore";
             var legacy = SubagentTemplate.FindLegacy(role);
@@ -137,10 +144,10 @@ public sealed partial class Session
             allowWrites = legacy?.AllowWrites == true;
             requireSource = legacy?.RequireSource == true;
         }
-        if (instruction == null) return Fail("Unknown subagent role.");
-        if (selected == null) return Fail("Subagent model unavailable.");
+        if (instruction == null) return Fail("Unknown subagent role.", "subagent_profile");
+        if (selected == null) return Fail("Subagent model unavailable.", "subagent_model");
         if (resume != null && (resume.Role != role || resume.Model != selected))
-            return Fail("A resumed agent must keep its role and model.");
+            return Fail("A resumed agent must keep its role and model.", "subagent_resume");
         var owner = coordinator ?? this;
         bool allowedSlot;
         try
@@ -152,7 +159,7 @@ public sealed partial class Session
         {
             admitted?.TrySetResult();
         }
-        if (!allowedSlot) return Fail("Delegation limit reached.");
+        if (!allowedSlot) return Fail("Delegation limit reached.", "subagent_limit");
 
         var id = Guid.NewGuid();
         var assignment = task.GetString()!;
@@ -182,7 +189,7 @@ public sealed partial class Session
         using var timer = deadline?.Token.UnsafeRegister(static value =>
             ((ChildCancellation)value!).Signal(ChildStopReason.TimedOut), stop) ?? default;
         var owner = coordinator ?? this;
-        var gate = options.AllowSubagentWrites ? serial : readers;
+        var gate = UseReadOnlyDelegationPool(options) ? readers : serial;
         var previous = currentChild.Value;
         var trace = new ExecutionTrace(id, ExecutionTrace.Current, ParentSubagent: previous,
             Profile: profile?.Id ?? (role is "explore" or "review" or "worker" ? role : null), ModelKey: selected);

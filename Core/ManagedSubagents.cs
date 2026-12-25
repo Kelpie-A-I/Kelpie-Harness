@@ -6,7 +6,7 @@ public sealed partial class Session
 {
     private const string ProfileHelp =
         "Delegate {task, profile, resume?} to a temporary agent. Use an eligible profile ID; supply all relevant task context. " +
-        "The profile determines the model and cannot grant permissions.";
+        "Use profile without role or model overrides. The profile determines the model and cannot grant permissions.";
 
     private string? AuthorizedProfileModel(SubagentProfile profile, TurnOptions options)
     {

@@ -32,6 +32,8 @@ internal static class DelegationAdmissionChecks
 
     internal static async Task Run(Action<bool, string> check)
     {
+        await DelegationRecoveryChecks.Run(check);
+        await DelegationPoolChecks.Run(check);
         foreach (string middle in new[] { "invalid", "veto" })
         {
             var delayed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
