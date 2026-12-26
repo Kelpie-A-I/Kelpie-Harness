@@ -12,7 +12,7 @@ def agent(config):
     args = sys.argv[1:]
     scope = args[0].split("=", 1)[1]
     command = args[1]
-    title = "Synthetic Workshop"
+    title = source.get("title", "Synthetic Workshop")
     if command == "list-windows":
         data = [{"id": window, "app_name": "Workshop", "pid": pid, "process_instance": "fixture", "title": title, "accessible": True}]
     elif command == "snapshot":

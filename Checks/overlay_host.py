@@ -102,7 +102,7 @@ def main(dotnet, host, test_bus, motion=False):
             until(lambda: (root / "service").exists() and fixture.poll() is None, "local renderer fixture")
             selected = {"backend": "gnome"}
         else:
-            (root / "service").write_text(json.dumps({"pid": 47, "window": "window-fixture", "events": str(root / "events")}))
+            (root / "service").write_text(json.dumps({"pid": 47, "window": "window-fixture", "otherWindow": "window-other", "events": str(root / "events")}))
             renderer = root / "fixture-renderer"
             renderer.write_text("#!/usr/bin/python3 -I\n" + (here / "overlay_companion_fixture.py").read_text() +
                                 "\nsys.exit(run(" + repr(str(root / "service")) + "))\n")
@@ -115,50 +115,107 @@ def main(dotnet, host, test_bus, motion=False):
         cli.chmod(0o700)
         desktop = {"executable": str(cli), "application": "Workshop", "windowId": source["window"], "processId": source["pid"],
                    "processInstance": "fixture", "overlay": selected}
-        targets = [{"id": "test", "owner": "tester", "kind": "PersonalDesktop", "allowActions": True, "desktop": desktop}]
+        other_service = root / "other-service"
+        other_service.write_text(json.dumps(dict(source, window=source["otherWindow"], title="Synthetic Workshop Other")))
+        other_cli = root / "other-cli"
+        other_cli.write_text("#!/usr/bin/python3 -I\n" + (here / "overlay_desktop_fixture.py").read_text() +
+                             "\nsys.exit(agent(" + repr(str(other_service)) + "))\n")
+        other_cli.chmod(0o700)
+        targets = [{"id": "test", "owner": "tester", "kind": "PersonalDesktop", "allowActions": True, "desktop": desktop},
+                   {"id": "second", "owner": "other-owner", "kind": "PersonalDesktop", "allowActions": True,
+                    "desktop": dict(desktop, executable=str(other_cli), windowId=source["otherWindow"])}]
         with run_host(dotnet, host, root, targets, config) as token:
-            payload = {"target": "test", "owner": "tester", "consent": True, "sky": True, "allowActions": True}
-            call(None, "POST", "/sessions/control", payload, 401)
-            lease = call(token, "POST", "/sessions/control", payload, 201)
-            path = "/sessions/control/" + lease["id"]
+            base = {"target": "test", "owner": "tester", "consent": True, "allowActions": True}
+            call(None, "POST", "/sessions/control", base, 401)
 
             def lines():
                 log = root / "events"
                 return [json.loads(line) for line in log.read_text().splitlines()] if log.is_file() else []
 
-            until(lambda: ["visual", "sky", "active", "indicator"] in lines(), "active renderer connection")
-            print("PASS authenticated Host starts Sky over", "private D-Bus/GIO" if test_bus else "pinned local companion stdio")
-            def action(approved):
-                view = call(token, "POST", path + "/observe")
-                request = {"view": view["id"], "elementId": view["elements"][0]["id"], "verb": "Activate"}
-                ticket = call(token, "POST", path + "/propose", request)
+            def open_role(role, target="test", owner="tester"):
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    lease = call(token, "POST", "/sessions/control", dict(base, target=target, owner=owner, sky=role == "sky"), (201, 409))
+                    if lease:
+                        return "/sessions/control/" + lease["id"]
+                    time.sleep(.02)
+                raise AssertionError("A stopped prior mode did not drain.")
+
+            def action(path, role, approved):
+                if role == "sky":
+                    ticket = call(token, "POST", path + "/intent", {"text": "click Accept"})["proposal"]
+                else:
+                    view = call(token, "POST", path + "/observe")
+                    request = {"view": view["id"], "elementId": view["elements"][0]["id"], "verb": "Activate"}
+                    ticket = call(token, "POST", path + "/propose", request)
                 assert call(token, "POST", path + "/confirm", {"id": ticket["id"], "approved": approved})["executed"] is approved
-            action(False)
-            assert ["input"] not in lines()
-            action(True)
-            assert ["visual", "desktop", "working", "cursor"] in lines() and lines().count(["input"]) == 1
-            print("PASS exact target, mapped geometry and approved input cross the Host transport exactly once")
+
+            def verify_role(role, path, offset):
+                other = "sky" if role == "desktop" else "desktop"
+                def local_rows():
+                    return lines()[offset:]
+
+                action(path, role, False)
+                assert ["input"] not in local_rows()
+                action(path, role, True)
+                until(lambda: ["visual", role, "working", "cursor"] in local_rows(), "verified presentation")
+                assert local_rows().count(["input"]) == 1
+                assert not any(row[0] in ("visual", "open") and row[1] == other for row in local_rows())
+                if motion:
+                    until(lambda: ["phase", role, "hold", "held"] in local_rows(), "passive hold")
+                    rows = local_rows()
+                    assert rows.index(["phase", role, "aim", "arrived"]) < rows.index(["input"]) < rows.index(["phase", role, "delivered", "pulsed"])
+                    assert rows.count(["phase", role, "delivered", "pulsed"]) == 1
+                (root / "no-map").touch()
+                action(path, role, True)
+                assert ["visual", role, "working", "indicator"] in local_rows() and local_rows().count(["input"]) == 2
+                (root / "no-map").unlink()
+                call(token, "POST", path + "/signal", {"signal": "Pause"})
+                if role == "sky":
+                    until(lambda: ["visual", "sky", "paused", "indicator"] in local_rows(), "pause indicator")
+                status = call(token, "GET", path)
+                if motion:
+                    assert any(e.get("stage") == "map" and e.get("reason") == "mapping_unverified" for e in status["overlay"]["events"])
+                    assert local_rows().count(["phase", role, "delivered", "pulsed"]) == 1
+                assert {e["role"] for e in status["overlay"]["events"]} == {role}
+                public = json.dumps(status["overlay"])
+                assert "Synthetic Workshop" not in public and "fixturepin" not in public and source["window"] not in public
+                call(token, "POST", path + "/signal", {"signal": "Stop"})
+                until(lambda: ["close", role] in local_rows(), "cleanup")
+                print("PASS", role, "separate authenticated mode; mapped action, fallback, pause, cleanup, redaction and delivery")
+
+            desktop_path = open_role("desktop")
+            call(token, "POST", "/sessions/control", dict(base, sky=True, showCursor=False), 409)
+            call(token, "POST", desktop_path + "/sky", {"attached": True, "consent": True}, 409)
+            verify_role("desktop", desktop_path, 0)
+
+            multi_offset = len(lines())
+            a = open_role("desktop")
+            b = open_role("desktop", "second", "other-owner")
+            for path in (a, b):
+                action(path, "desktop", True)
+            both = lines()[multi_offset:]
+            assert both.count(["open", "desktop"]) == both.count(["input"]) == 2
+            assert both.count(["visual", "desktop", "working", "cursor"]) >= 2
+            assert not any(row[:2] in (["open", "sky"], ["close", "desktop"]) for row in both)
             if motion:
-                until(lambda: ["phase", "desktop", "hold", "held"] in lines(), "passive hold")
-                rows = lines()
-                assert rows.index(["phase", "desktop", "aim", "arrived"]) < rows.index(["input"]) < rows.index(["phase", "desktop", "delivered", "pulsed"])
-                assert rows.count(["phase", "desktop", "delivered", "pulsed"]) == 1
-                print("PASS motion v2 arrival precedes one input, one receipt-backed pulse and passive hold")
-            (root / "no-map").touch()
-            action(True)
-            assert ["visual", "desktop", "working", "indicator"] in lines() and lines().count(["input"]) == 2
-            print("PASS unsupported placement degrades to an indicator without changing action delivery")
-            call(token, "POST", path + "/signal", {"signal": "Pause"})
-            until(lambda: ["visual", "sky", "paused", "indicator"] in lines(), "pause badge")
-            status = call(token, "GET", path)
-            if motion:
-                assert any(e.get("stage") == "map" and e.get("reason") == "mapping_unverified" for e in status["overlay"]["events"])
-                assert lines().count(["phase", "desktop", "delivered", "pulsed"]) == 1
-            public = json.dumps(status["overlay"])
-            assert "Synthetic Workshop" not in public and "fixturepin" not in public and source["window"] not in public
-            call(token, "POST", path + "/signal", {"signal": "Stop"})
-            until(lambda: ["close", "sky"] in lines() and ["close", "desktop"] in lines(), "cleanup")
-            print("PASS pause, stop, worker teardown and redacted status through authenticated HTTP")
+                assert both.count(["phase", "desktop", "aim", "arrived"]) == 2
+                assert both.count(["phase", "desktop", "delivered", "pulsed"]) == 2
+                until(lambda: lines()[multi_offset:].count(["phase", "desktop", "hold", "held"]) >= 2, "two passive desktop markers")
+            call(token, "POST", "/sessions/control", dict(base, sky=True), 409)
+            for path in (a, b):
+                call(token, "POST", path + "/signal", {"signal": "Stop"})
+            until(lambda: lines()[multi_offset:].count(["close", "desktop"]) == 2, "both desktop markers removed")
+            print("PASS two concurrent Desktop overlay leases, no Sky, one delivery per agent")
+            offset = len(lines())
+            sky_path = open_role("sky")
+            until(lambda: ["visual", "sky", "active", "indicator"] in lines()[offset:], "active Sky renderer")
+            call(token, "POST", "/sessions/control", dict(base, sky=False, showCursor=False), 409)
+            call(token, "POST", "/sessions/control", dict(base, target="second", owner="other-owner", sky=False), 409)
+            call(token, "POST", sky_path + "/observe", expected=409)
+            call(token, "POST", sky_path + "/sky", {"attached": False}, 409)
+            verify_role("sky", sky_path, offset)
+            print("PASS no mixed-role visual sessions; explicit Stop precedes the next mode")
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ class Matrix:
     def run(self):
         self.http()
         self.handshakes()
+        self.voice_boundary()
         self.voice_frames()
         self.voice_reviews()
         self.voice_provider()
@@ -130,6 +131,10 @@ class Matrix:
             host.call("POST", browser + "/sky", 409, {"attached": True, "consent": True})
         with self.case("http/desktop-sky-missing-consent"):
             host.call("POST", desktop + "/sky", 400, {"attached": True})
+        with self.case("http/desktop-no-mode-switch"):
+            host.call("POST", desktop + "/sky", 409, {"attached": True, "consent": True})
+            assert not host.call("POST", desktop + "/sky", obj={"attached": False})["skyAttached"]
+            host.call("GET", desktop + "/sky/maps", 409)
         with self.case("http/readonly-no-intent"):
             host.call("POST", observer + "/action-intent", 409, {"text": "click Agent draft"})
         for path in (browser, desktop, observer):
@@ -138,7 +143,7 @@ class Matrix:
     @contextmanager
     def voice_lease(self, sky=True, action=True):
         host = self.host
-        path = ROOT + "/" + host.start("virtual", "alpha", allowActions=action, sky=sky)["id"]
+        path = ROOT + "/" + host.start_after_drain("virtual", "alpha", allowActions=action, sky=sky)["id"]
         try:
             yield path, path + "/sky/voice"
         finally:
@@ -219,6 +224,29 @@ class Matrix:
         with self.voice_lease(action=False) as (_, endpoint):
             with self.case("voice-hello/read-only-lease"), Client(endpoint, host.secret, 409):
                 pass
+
+    def voice_boundary(self):
+        host, peer = self.host, self.host.peer
+        with self.case("voice-state/http-confirmation-excluded"), self.voice_lease() as (path, endpoint):
+            before = self.audit_count()
+            pending = host.call("POST", path + "/intent", obj={"text": "clica em Save draft"})["proposal"]
+            with Client(endpoint, host.secret, 409):
+                pass
+            assert not host.confirm(path, pending, False)["executed"]
+            assert self.audit_count() == before
+            with self.voice(endpoint) as client:
+                host.confirm(path, pending, True, 409)
+                assert self.audit_count() == before
+                host.call("POST", path + "/intent", 409, {"text": "clica em Save draft"})
+                client.microphone(peer, "clica em Save draft")
+                readback = client.listen(True)
+                host.call("POST", path + "/confirm", 409, {"id": readback["receipt"], "approved": True})
+                host.call("POST", path + "/confirm", 409, {"id": readback["receipt"], "approved": False})
+                assert self.audit_count() == before
+                client.played(readback)
+                client.microphone(peer, answer(readback))
+                assert client.until("delivered")["count"] == 1
+                assert self.audit_count() == before + 1
 
     def voice_frames(self):
         def wire(client, *packets):
@@ -380,14 +408,16 @@ class Matrix:
                 client.microphone(peer, answer(fresh))
                 assert "Não confirmei" in client.listen(False)["text"]
                 assert self.audit_count() == before
-        for mode, expected in [("pause", "Paused"), ("assumir", "Manual"), ("para", "Stopped"), ("detach", "Active"), ("local-stop", "Stopped")]:
+        for mode, expected in [("pause", "Paused"), ("assumir", "Manual"), ("para", "Stopped"), ("disconnect", "Active"), ("local-stop", "Stopped")]:
             with self.case(f"voice-state/{mode}"), self.voice_lease() as (path, endpoint), self.voice(endpoint) as client:
                 before = self.audit_count()
                 client.microphone(peer, "clica em Save draft")
                 pending = client.listen(True)
                 client.played(pending)
-                if mode == "detach":
-                    host.call("POST", path + "/sky", obj={"attached": False})
+                if mode == "disconnect":
+                    host.call("POST", path + "/sky", 409, {"attached": False})
+                    assert host.call("POST", path + "/sky", obj={"attached": True, "consent": True})["skyAttached"]
+                    client.close()
                 elif mode == "local-stop":
                     client.send({"type": "stop"})
                 else:
@@ -397,9 +427,7 @@ class Matrix:
                     sleep(.01)
                 assert host.call("GET", path)["phase"] == expected
                 if expected != "Stopped":
-                    if mode == "detach":
-                        assert host.call("POST", path + "/sky", obj={"attached": True, "consent": True})["skyAttached"]
-                    else:
+                    if mode != "disconnect":
                         host.phase(path, "Resume", "active")
                     client.close()
                     with self.voice(endpoint) as again:

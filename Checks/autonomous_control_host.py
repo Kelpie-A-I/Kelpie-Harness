@@ -259,7 +259,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
         self.wfile.write(header + data)
 
 
-def desktop_fixture(directory):
+def desktop_fixture(directory, window="window-21"):
     if os.name == "nt":
         return None
     cli = directory / "fixture-desktop"
@@ -363,7 +363,7 @@ elif command == "click":
 else:
     raise AssertionError(command)
 print(json.dumps({"ok": True, "version": "2.7", "command": command, "data": data}))
-""", encoding="utf-8")
+""".replace("window-21", window), encoding="utf-8")
     cli.chmod(0o700)
     return cli, audit, cursor_audit
 
@@ -388,9 +388,19 @@ class HostSmoke:
             targets.append({"id": "virtual", "owner": "alpha", "kind": "DedicatedVm", "allowActions": True,
                             "decisionProvider": "fixture-advisor", "desktop": {"executable": str(self.desktop[0]), "application": "Synthetic Notes",
                                         "windowId": "window-21", "processId": 47, "processInstance": "generation-a"}})
+            alternate = directory / "same-seat-other-window"
+            alternate.mkdir()
+            self.other_desktop = desktop_fixture(alternate, "window-22")
+            for target, owner, fixture, window in [
+                ("personal-one", "alpha", self.desktop, "window-21"),
+                ("personal-two", "beta", self.other_desktop, "window-22")]:
+                targets.append({"id": target, "owner": owner, "kind": "PersonalDesktop", "allowActions": True,
+                                "desktop": {"executable": str(fixture[0]), "application": "Synthetic Notes",
+                                            "windowId": window, "processId": 47, "processInstance": "generation-a"}})
         if wayland and self.desktop:
-            targets[-1]["allowScreenshot"] = True
-            targets[-1]["desktop"]["captureLibrary"] = str(directory / "not-installed-exact-capture.so")
+            virtual = next(t for t in targets if t["id"] == "virtual")
+            virtual["allowScreenshot"] = True
+            virtual["desktop"]["captureLibrary"] = str(directory / "not-installed-exact-capture.so")
         config, models = directory / "targets.json", directory / "models.json"
         decisions = directory / "decisions.json"
         decisions.write_text(json.dumps({
@@ -469,6 +479,18 @@ class HostSmoke:
     def start(self, target, owner, expected=201, **kwargs):
         return self.call("POST", ROOT, expected, {"target": target, "owner": owner, "consent": True, **kwargs})
 
+    def start_after_drain(self, target, owner, **kwargs):
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            lease = self.start(target, owner, (201, 409), **kwargs)
+            if isinstance(lease, dict):
+                return lease
+            sleep(.025)
+        raise AssertionError("The previous control mode did not drain.")
+
+    def observe_sky(self, path):
+        return self.call("GET", path + "/sky/maps", first_line=True)
+
     def phase(self, path, signal, expected):
         state = self.call("POST", path + "/signal", obj={"signal": signal})
         assert state["phase"].lower() == expected, state
@@ -490,8 +512,8 @@ class HostSmoke:
         self.call("POST", ROOT, 401, {"target": "code", "owner": "alpha", "consent": True}, authorized=False)
         alpha = self.call("GET", ROOT + "/targets?owner=alpha")
         beta = self.call("GET", ROOT + "/targets?owner=beta")
-        assert {x["id"] for x in alpha} == ({"code", "virtual"} if self.desktop else {"code"})
-        assert [x["id"] for x in beta] == ["browser"], beta
+        assert {x["id"] for x in alpha} == ({"code", "virtual", "personal-one"} if self.desktop else {"code"})
+        assert {x["id"] for x in beta} == ({"browser", "personal-two"} if self.desktop else {"browser"}), beta
         self.call("POST", ROOT, 400, {"target": "code", "owner": "alpha", "consent": False})
         self.start("code", "beta", 409)
         self.start("browser", "beta", 409, allowActions=True)
@@ -596,7 +618,7 @@ class HostSmoke:
                 assert proposal["status"] == "selection" and proposal["source"] == expected, proposal
                 review = proposal["proposal"]
                 assert review["elementName"] == name
-                view = self.observe(path)
+                view = self.observe_sky(path) if route == "intent" else self.observe(path)
                 target, = [element for element in view["elements"] if element["id"] == review["command"]["elementId"]]
                 assert target["focused"] == (expected == "decision_model"), proposal
                 decision_usage = proposal["usage"]["decisions"]
@@ -643,6 +665,63 @@ class HostSmoke:
                   {"kind": "send", "text": "Check that the fork has no native control tools.", "options": options})
 
 
+    def exclusive_modes(self):
+        desktop = {"allowActions": True, "showCursor": False}
+        one = ROOT + "/" + self.start_after_drain("personal-one", "alpha", **desktop)["id"]
+        two = ROOT + "/" + self.start("personal-two", "beta", **desktop)["id"]
+        _, audit, _ = self.desktop
+        _, other_audit, _ = self.other_desktop
+        def effects():
+            return tuple(len(a.read_text().splitlines()) if a.exists() else 0 for a in (audit, other_audit))
+        before = effects()
+        for target, owner in (("personal-one", "alpha"), ("personal-two", "beta")):
+            self.start(target, owner, 409, sky=True, showCursor=False, allowActions=True)
+        self.call("POST", one + "/sky", 409, {"attached": True, "consent": True})
+        self.call("POST", two + "/intent", 409, {"text": "clica em Save draft"})
+        self.call("GET", two + "/sky/maps", 409)
+        assert effects() == before
+        first = self.propose(one, self.observe(one), "Save draft")
+        second = self.propose(two, self.observe(two), "Save draft")
+        assert self.confirm(one, first, True)["executed"]
+        assert self.confirm(two, second, True)["executed"]
+        assert effects() == (before[0] + 1, before[1] + 1)
+        self.phase(one, "Stop", "stopped")
+        self.start("personal-one", "alpha", 409, sky=True, showCursor=False, allowActions=True)
+        self.phase(two, "Stop", "stopped")
+        sky = ROOT + "/" + self.start_after_drain("personal-one", "alpha", sky=True, **desktop)["id"]
+        baseline = effects()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            rejects = [pool.submit(self.start, target, owner, 409, allowActions=True, showCursor=visible, sky=role)
+                       for target, owner, visible, role in
+                       (("personal-one", "alpha", True, False), ("personal-two", "beta", False, False),
+                        ("personal-one", "alpha", False, True), ("personal-two", "beta", True, True))]
+            for rejected in rejects:
+                rejected.result(timeout=5)
+        self.call("POST", sky + "/sky", 409, {"attached": False})
+        assert self.call("POST", sky + "/sky", obj={"attached": True, "consent": True})["skyAttached"]
+        view = self.observe_sky(sky)
+        self.observe(sky, 409)
+        self.call("POST", sky + "/propose", 409, {"view": view["id"],
+                  "elementId": view["elements"][0]["id"], "verb": "Activate"})
+        self.call("POST", sky + "/action-intent", 409, {"text": "click Save draft"})
+        self.call("POST", sky + "/screenshot", 409, {"consent": True})
+        assert effects() == baseline
+        self.phase(sky, "Pause", "paused")
+        self.start("personal-two", "beta", 409, **desktop)
+        self.phase(sky, "Resume", "active")
+        self.phase(sky, "Takeover", "manual")
+        self.start("personal-two", "beta", 409, **desktop)
+        self.phase(sky, "Resume", "active")
+        review = self.call("POST", sky + "/intent", obj={"text": "clica em Save draft"})["proposal"]
+        assert self.confirm(sky, review, True)["executed"]
+        assert effects() == (baseline[0] + 1, baseline[1])
+        self.phase(sky, "Stop", "stopped")
+        next_desktop = ROOT + "/" + self.start_after_drain("personal-two", "beta", **desktop)["id"]
+        self.confirm(next_desktop, review, True, 409)
+        self.phase(next_desktop, "Stop", "stopped")
+        assert effects() == (baseline[0] + 1, baseline[1])
+        print("PASS same-seat desktop agents can coexist; Sky is exclusive across owners and windows, including hidden cursors and paused/manual states")
+
     def wayland(self):
         _, audit, cursor_audit = self.desktop
         targets = self.call("GET", ROOT + "/targets?owner=alpha")
@@ -678,14 +757,22 @@ class HostSmoke:
         self.call("POST", path + "/action-intent", 409,
                   {"text": "Inspect this fixture screenshot", "model": "fixture", "shareScreenshotWithModel": True})
         self.call("POST", path + "/sky", 400, {"attached": True, "consent": False})
-        assert self.call("POST", path + "/sky", 200, {"attached": True, "consent": True})["skyAttached"]
-        streamed = self.call("GET", path + "/sky/maps", first_line=True)
-        assert [item["name"] for item in streamed["elements"]] == [name]
+        self.call("POST", path + "/sky", 409, {"attached": True, "consent": True})
         assert not self.call("POST", path + "/sky", 200, {"attached": False})["skyAttached"]
-        assert [item["name"] for item in self.observe(path)["elements"]] == [name]
+        self.call("GET", path + "/sky/maps", 409)
         self.intent_paths(path, name, "action-intent")
         self.call("POST", path + "/intent", 409, {"text": "Click Save draft"})
+        self.phase(path, "Stop", "stopped")
+        deadline = monotonic() + 4
+        while monotonic() < deadline and "end" not in cursor_audit.read_text().splitlines():
+            sleep(.02)
+        assert cursor_audit.read_text().splitlines() == ["start", "profile", "click", "end"]
+        path = ROOT + "/" + self.start_after_drain("virtual", "alpha", allowActions=True, sky=True)["id"]
+        self.observe(path, 409)
+        self.call("POST", path + "/action-intent", 409, {"text": "click Save draft"})
+        self.call("POST", path + "/sky", 409, {"attached": False})
         assert self.call("POST", path + "/sky", 200, {"attached": True, "consent": True})["skyAttached"]
+        assert [item["name"] for item in self.observe_sky(path)["elements"]] == [name]
         self.intent_paths(path, name, "intent")
         proposal = self.call("POST", path + "/intent", 200,
                              {"text": "Use the draft-saving control", "model": "fixture"})
@@ -716,7 +803,7 @@ class HostSmoke:
         while monotonic() < deadline and "end" not in cursor_audit.read_text().splitlines():
             sleep(.02)
         assert cursor_audit.read_text().splitlines() == ["start", "profile", "click", "end"]
-        hidden = ROOT + "/" + self.start("virtual", "alpha", allowActions=True, showCursor=False)["id"]
+        hidden = ROOT + "/" + self.start_after_drain("virtual", "alpha", allowActions=True, showCursor=False)["id"]
         hidden_review = self.propose(hidden, self.observe(hidden), name)
         self.confirm(hidden, hidden_review, True)
         self.phase(hidden, "Stop", "stopped")
@@ -740,6 +827,7 @@ def main():
                     print("PASS authenticated Host browser isolation, LLM-only and advisory intents, stale/concurrent rejection, one-shot approval, capture, and native grants")
                     if smoke.desktop:
                         smoke.sky()
+                        smoke.exclusive_modes()
                         print("PASS authenticated Host synthetic desktop and Sky intents (LLM-only, advisory, abstention, outage) and immediate Portuguese stop")
                     else:
                         print("SKIP synthetic desktop and Sky: executable Python fixture requires a Unix shebang")

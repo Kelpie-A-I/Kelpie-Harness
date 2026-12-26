@@ -25,6 +25,8 @@ def service(directory):
         methods.update(MotionVersion=("", "u"), Motion=("susssddddu", "ss"))
     pid, path = os.getpid(), "/org/kelpie/Fixture"
     window = "w-" + bus.get_unique_name()[1:] + "-" + path[1:].replace("/", "-")
+    second_path = path + "Other"
+    other_window = "w-" + bus.get_unique_name()[1:] + "-" + second_path[1:].replace("/", "-")
     events = directory / "events"
     leases = {}
     next_lease = 0
@@ -40,7 +42,7 @@ def service(directory):
             if object_path == "/org/a11y/bus" and method == "GetAddress":
                 inv.return_value(GLib.Variant("(s)", (address,)))
                 return
-            if object_path == path and method == "GetExtents" and args == (1,):
+            if object_path in (path, second_path) and method == "GetExtents" and args == (1,):
                 inv.return_value(GLib.Variant("((iiii))", ((0, 0, 320, 200),)))
                 return
             if method != "Version" and sender != daemon("GetNameOwner", "(s)", ("io.github.KelpieAI.Harness",), "(s)"):
@@ -59,7 +61,7 @@ def service(directory):
             elif args[0] not in leases:
                 raise ValueError()
             elif method == "Bind":
-                result = ("fixturepin" if args[1:] == (pid, "Synthetic Workshop") else "",)
+                result = ("fixturepin" if args[1] == pid and args[2] in ("Synthetic Workshop", "Synthetic Workshop Other") else "",)
             elif method == "MapWindow":
                 ok = args[1:] == ("fixturepin", 320, 200) and not (directory / "no-map").exists()
                 result = (ok, -5 if ok else 0, -4 if ok else 0)
@@ -118,8 +120,9 @@ def service(directory):
 
     register("/io/github/KelpieAI/Overlay1", "io.github.KelpieAI.Overlay1", methods)
     register("/org/a11y/bus", "org.a11y.Bus", {"GetAddress": ("", "s")})
-    register(path, "org.a11y.atspi.Component", {"GetExtents": ("u", ["(iiii)"])})
-    (directory / "service").write_text(json.dumps({"pid": pid, "window": window, "events": str(events)}))
+    for fixture_path in (path, second_path):
+        register(fixture_path, "org.a11y.atspi.Component", {"GetExtents": ("u", ["(iiii)"])})
+    (directory / "service").write_text(json.dumps({"pid": pid, "window": window, "otherWindow": other_window, "events": str(events)}))
     GLib.MainLoop().run()
 
 

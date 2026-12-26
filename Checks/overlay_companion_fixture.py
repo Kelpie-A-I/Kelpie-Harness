@@ -20,9 +20,9 @@ def run(data):
             leases[lease] = (args[2], 0)
             log, answer = ["open", args[2]], [lease]
         elif op == "bind":
-            answer = ["fixturepin" if args[1:] == [config["pid"], "Synthetic Workshop"] else ""]
+            answer = ["fixturepin" if args[1] == config["pid"] and args[2] in ("Synthetic Workshop", "Synthetic Workshop Other") else ""]
         elif op == "map":
-            answer = [320, 200, -5, -4] if args[1:] == ["fixturepin", config["pid"], config["window"]] and not (events.parent / "no-map").exists() else []
+            answer = [320, 200, -5, -4] if args[1:3] == ["fixturepin", config["pid"]] and args[3] in (config["window"], config["otherWindow"]) and not (events.parent / "no-map").exists() else []
         elif op == "update":
             lease, seq, state, pin, x, y = args
             role, previous = leases[lease]

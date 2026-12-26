@@ -41,7 +41,7 @@ def child_environment():
     return {key: os.environ[key] for key in permitted if os.environ.get(key)}
 
 
-def call(token, method, path, payload=None, expected=200):
+def call(token, method, path, payload=None, expected=200, first_line=False):
     with_connection = HTTPConnection(HOST, PORT, timeout=12)
     try:
         headers = {"Content-Type": "application/json"}
@@ -49,8 +49,9 @@ def call(token, method, path, payload=None, expected=200):
             headers["Authorization"] = f"Bearer {token}"
         with_connection.request(method, path, json.dumps(payload) if payload is not None else None, headers)
         response = with_connection.getresponse()
-        body = response.read()
-        if response.status != expected:
+        body = response.readline() if first_line else response.read()
+        accepted = (expected,) if isinstance(expected, int) else expected
+        if response.status not in accepted:
             info = ""
             try:
                 safe = json.loads(body)
@@ -59,7 +60,7 @@ def call(token, method, path, payload=None, expected=200):
             except (ValueError, UnicodeError):
                 pass
             raise RuntimeError(f"{method} {path} returned HTTP {response.status}, expected {expected}{info}")
-        return json.loads(body) if body and expected < 400 else None
+        return json.loads(body) if body and response.status < 400 else None
     finally:
         with_connection.close()
 
@@ -140,6 +141,8 @@ def run_lease(token, sky, visible_cursor, expect_cursor=False):
         return call(token, "POST", path + "/signal", {"signal": command})["phase"]
 
     def observe():
+        if sky:
+            return call(token, "GET", path + "/sky/maps", first_line=True)
         return call(token, "POST", path + "/observe")
 
     def review(view, element):
@@ -203,7 +206,7 @@ def main():
     cli.add_argument("--app", required=True, help="Exact app_name from Agent Desktop's window inventory")
     cli.add_argument("--dotnet", default=shutil.which("dotnet"))
     cli.add_argument("--host", default="Host/bin/Release/net10.0/Host.dll")
-    cli.add_argument("--sky", action="store_true", help="In addition to binding, test Sky's literal text intent and native cursor identity")
+    cli.add_argument("--sky", action="store_true", help="Test Sky transcript intent instead of Desktop controls; does not test a microphone")
     cli.add_argument("--gnome-overlay", action="store_true", help="Select the local Kelpie renderer for this window")
     cli.add_argument("--expect-mapped-cursor", action="store_true", help="Require the renderer to acknowledge a verified target")
     cli.add_argument("--hide-cursor", action="store_true", help="Disable virtual cursor presentation")

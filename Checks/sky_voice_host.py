@@ -295,7 +295,7 @@ def answer(speech):
 
 
 def exercise(host, directory):
-    path = ROOT + "/" + host.start("virtual", "alpha", allowActions=True, sky=True)["id"]
+    path = ROOT + "/" + host.start_after_drain("virtual", "alpha", allowActions=True, sky=True)["id"]
     endpoint = path + "/sky/voice"
     _, audit, cursor = host.desktop
     peer = host.peer
@@ -375,7 +375,7 @@ def exercise(host, directory):
 
 
 def prepared_voice(host, directory):
-    path = ROOT + "/" + host.start("virtual", "alpha", allowActions=True, sky=True)["id"]
+    path = ROOT + "/" + host.start_after_drain("virtual", "alpha", allowActions=True, sky=True)["id"]
     _, audit, cursor = host.desktop
     peer = host.peer
     start = {"type": "start", "provider": "local", "model": "fixture", "shareAudioWithProvider": True}
