@@ -125,7 +125,7 @@ public sealed class ControlLease
         get
         {
             CheckExpiry();
-            lock (sync) return phase == ControlPhase.Stopped && activeSurface == null && retiredVisuals.IsCompleted;
+            lock (sync) return phase == ControlPhase.Stopped && activeSurface == null && !voiceAttached && retiredVisuals.IsCompleted;
         }
     }
 

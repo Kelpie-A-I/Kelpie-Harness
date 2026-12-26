@@ -25,9 +25,10 @@ internal static class SkyVoiceApi
         try { attachment = lease.AttachVoice(); }
         catch (ControlUnavailableException) { context.Response.StatusCode = 409; return; }
         using (attachment)
-        using (var socket = await context.WebSockets.AcceptWebSocketAsync())
-        using (var session = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, attachment.Ended))
         {
+            using var socket = await AcceptBoundedAsync(context, attachment.Ended);
+            if (socket == null) return;
+            using var session = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, attachment.Ended);
             session.CancelAfter(TimeSpan.FromMinutes(10));
             var close = WebSocketCloseStatus.NormalClosure;
             try
@@ -69,6 +70,24 @@ internal static class SkyVoiceApi
                 }
             }
         }
+    }
+
+    private static async Task<WebSocket?> AcceptBoundedAsync(HttpContext context, CancellationToken token)
+    {
+        var pending = context.WebSockets.AcceptWebSocketAsync();
+        try { return await pending.WaitAsync(TimeSpan.FromSeconds(5), token); }
+        catch (Exception error) when (error is TimeoutException or OperationCanceledException)
+        {
+            context.Abort();
+            _ = DisposeLateAsync(pending);
+            return null;
+        }
+    }
+
+    private static async Task DisposeLateAsync(Task<WebSocket> pending)
+    {
+        try { using var socket = await pending; socket.Abort(); }
+        catch (Exception error) when (error is IOException or InvalidOperationException or OperationCanceledException or WebSocketException) { }
     }
 
     private static bool ModelKey(string? key) => key is { Length: > 0 and <= 128 } && !key.Any(char.IsControl);

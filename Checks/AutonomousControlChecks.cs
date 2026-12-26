@@ -444,6 +444,21 @@ internal static class AutonomousControlChecks
             check((await Task.WhenAll(a, b)).Count(x => x) == 1 && one.Actions.Length == 0 && two.Actions.Length == 0,
                 $"Atomic opposite-mode admission race {i + 1}");
         }
+        await using (var sameSeat = new ControlRegistry([
+            new("voice", "one", ControlTargetKind.PersonalDesktop, "voice-window", new Adapter(), true, AllowVoice: true),
+            new("desktop", "two", ControlTargetKind.PersonalDesktop, "desktop-window", new Adapter(), true)]))
+        {
+            var voiceLease = sameSeat.Open(new("voice", "one", true, true, Sky: true));
+            using var channel = voiceLease.AttachVoice();
+            voiceLease.Signal(ControlSignal.Stop);
+            check(channel.Ended.IsCancellationRequested &&
+                Reject(() => sameSeat.Open(new("desktop", "two", true, true))) &&
+                Reject(() => sameSeat.Open(new("voice", "one", true, true, Sky: true))),
+                "A stopped Sky lease still reserves the seat until the old voice channel drains");
+            channel.Dispose();
+            check(sameSeat.Open(new("desktop", "two", true, true)).Status.Mode == "desktop",
+                "Retiring the cancelled voice attachment admits another mode without waiting for a model");
+        }
         await using var separate = new ControlRegistry([
             new("one", "owner", ControlTargetKind.PersonalDesktop, "one", new Adapter(), true, DesktopSeat: "fixture-one"),
             new("two", "owner", ControlTargetKind.DedicatedVm, "two", new Adapter(), true, DesktopSeat: "fixture-two"),

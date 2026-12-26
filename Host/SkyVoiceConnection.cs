@@ -40,6 +40,8 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
     internal async Task RunAsync()
     {
         var token = session.Token;
+        var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var stop = visual.Ended.Register(() => ended.TrySetCanceled(visual.Ended));
         var send = SendAsync(token);
         var expire = ExpireAsync(token);
         var receive = ReceiveAsync(token);
@@ -47,15 +49,16 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
         {
             Publish(new(0, new { type = "ready", sampleRate = OpenAiLiveVoice.SampleRate, encoding = "pcm16le",
                 channels = 1, voiceNotice = "A voz do Kelpie é gerada por IA." }, true));
-            var finished = await Task.WhenAny(send, expire, receive);
+            var finished = await Task.WhenAny(send, expire, receive, ended.Task);
             await finished;
         }
         finally
         {
-            await session.CancelAsync();
+            await ObserveEndAsync(session.CancelAsync());
             lock (sync) ClearTicket();
             output.Writer.TryComplete();
             await ObserveEndAsync(send, expire, receive);
+            if (!send.IsCompleted || !receive.IsCompleted) socket.Abort();
             await ObserveEndAsync(work.ToArray());
             foreach (var turn in turns) turn.Lifetime.Dispose();
         }
@@ -362,6 +365,7 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
     {
         await foreach (var message in output.Reader.ReadAllAsync(token))
         {
+            visual.Ended.ThrowIfCancellationRequested();
             lock (sync)
             {
                 if (!message.Persistent && (!Current(message.Turn) || message.Audio && active?.Muted == true)) continue;
@@ -370,6 +374,7 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
                     ticket = current with { AudioEnqueued = true };
             }
             byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(message.Body, SkyVoiceApi.Wire);
+            visual.Ended.ThrowIfCancellationRequested();
             await socket.SendAsync(bytes.AsMemory(), WebSocketMessageType.Text, true, token);
         }
     }
@@ -391,6 +396,6 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
     {
         try { await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(2)); }
         catch (Exception e) when (e is IOException or WebSocketException or JsonException or
-            OperationCanceledException or InvalidOperationException or ArgumentException or TimeoutException or InvalidDataException) { }
+            OperationCanceledException or InvalidOperationException or ArgumentException or TimeoutException or InvalidDataException or AggregateException) { }
     }
 }
