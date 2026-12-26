@@ -388,11 +388,14 @@ class HostSmoke:
             targets.append({"id": "virtual", "owner": "alpha", "kind": "DedicatedVm", "allowActions": True,
                             "decisionProvider": "fixture-advisor", "desktop": {"executable": str(self.desktop[0]), "application": "Synthetic Notes",
                                         "windowId": "window-21", "processId": 47, "processInstance": "generation-a"}})
+            personal = directory / "same-seat-first-window"
+            personal.mkdir()
+            self.personal_desktop = desktop_fixture(personal, "window-23")
             alternate = directory / "same-seat-other-window"
             alternate.mkdir()
             self.other_desktop = desktop_fixture(alternate, "window-22")
             for target, owner, fixture, window in [
-                ("personal-one", "alpha", self.desktop, "window-21"),
+                ("personal-one", "alpha", self.personal_desktop, "window-23"),
                 ("personal-two", "beta", self.other_desktop, "window-22")]:
                 targets.append({"id": target, "owner": owner, "kind": "PersonalDesktop", "allowActions": True,
                                 "desktop": {"executable": str(fixture[0]), "application": "Synthetic Notes",
@@ -669,7 +672,7 @@ class HostSmoke:
         desktop = {"allowActions": True, "showCursor": False}
         one = ROOT + "/" + self.start_after_drain("personal-one", "alpha", **desktop)["id"]
         two = ROOT + "/" + self.start("personal-two", "beta", **desktop)["id"]
-        _, audit, _ = self.desktop
+        _, audit, _ = self.personal_desktop
         _, other_audit, _ = self.other_desktop
         def effects():
             return tuple(len(a.read_text().splitlines()) if a.exists() else 0 for a in (audit, other_audit))

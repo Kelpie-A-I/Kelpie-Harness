@@ -501,7 +501,7 @@ def main():
             host = HostSmoke(dotnet, assembly, directory, fixture)
             config = directory / "targets.json"
             targets = json.loads(config.read_text())
-            targets[-1]["allowVoice"] = True
+            next(target for target in targets if target["id"] == "virtual")["allowVoice"] = True
             config.write_text(json.dumps(targets))
             (directory / "desktop-sequence").touch()
             host.env["KELPIE_SKY_LOCAL_VOICE"] = f"http://127.0.0.1:{fixture.server_port}"
