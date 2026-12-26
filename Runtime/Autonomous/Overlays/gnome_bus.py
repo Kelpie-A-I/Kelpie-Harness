@@ -117,7 +117,7 @@ def main():
             code = name.rsplit(".", 1)[-1]
             if code in {"NameHasNoOwner", "ServiceUnknown", "Disconnected"}:
                 code = "Disconnected"
-            result = ["error", code if code in {"Disconnected", "NotOwner", "UnknownLease", "Unavailable", "AtCapacity", "SkyAlreadyOpen"} else "Unavailable"]
+            result = ["error", code if code in {"Disconnected", "NotOwner", "UnknownLease", "Unavailable", "AtCapacity", "SkyAlreadyOpen", "RoleConflict"} else "Unavailable"]
         except (ValueError, TypeError, OverflowError):
             result = ["error", "Unavailable"]
         print(json.dumps(result, separators=(",", ":")), flush=True)

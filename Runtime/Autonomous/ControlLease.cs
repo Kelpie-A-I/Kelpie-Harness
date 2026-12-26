@@ -41,7 +41,9 @@ public sealed class ControlLease
     private CancellationTokenSource current = new();
     private CancellationTokenSource sky = new();
     private ControlPhase phase = ControlPhase.Active;
+    private readonly bool skyMode;
     private bool skyAttached;
+    private long? pendingVoiceIdentity;
     private long version;
     private long skyVersion;
     private Scene? scene;
@@ -66,13 +68,13 @@ public sealed class ControlLease
         desktop = options.AllowActions && options.ShowCursor ? target.Adapter as DesktopAdapter : null;
         browser = options.AllowActions && options.ShowCursor ? target.Adapter as CdpBrowserAdapter : null;
         browserCursor = browser == null ? null : new(info.Owner, info.Kind == ControlTargetKind.KelpieAgentBrowser ? "#0EA5E9" : "#2563EB");
-        cursor = desktop?.CreateCursor(info.Owner);
-        skyAttached = options.Sky;
+        skyMode = skyAttached = options.Sky;
+        cursor = skyMode ? null : desktop?.CreateCursor(info.Owner);
         overlayDesktop = options.ShowCursor && target.Adapter is DesktopAdapter { Overlay: not null } candidate ? candidate : null;
         if (overlayDesktop != null)
         {
             overlayJournal = new(overlayDesktop.OverlayBackend!, clock);
-            if (AllowsActions) desktopOverlay = NewOverlay(false);
+            if (!skyMode && AllowsActions) desktopOverlay = NewOverlay(false);
             if (skyAttached) skyOverlay = NewOverlay(true);
         }
         if (skyAttached) skyCursor = desktop?.CreateCursor(info.Owner, forSky: true);
@@ -86,6 +88,7 @@ public sealed class ControlLease
 
     private OverlayPresentation? ForActor(Guid? actor, bool create = false)
     {
+        if (skyMode) return null;
         if (!actor.HasValue) return desktopOverlay;
         if (actorOverlays.TryGetValue(actor.Value, out var existing)) return existing;
         if (!create || overlayDesktop == null || actorOverlays.Count >= 6) return null;
@@ -108,14 +111,29 @@ public sealed class ControlLease
     {
         if (overlay == null) return;
         var closing = overlay.RetireAsync();
-        retiredVisuals = retiredVisuals.IsCompleted ? closing : Task.WhenAll(retiredVisuals, closing);
+        TrackRetirement(closing);
         overlay = null;
     }
 
+    private void TrackRetirement(Task closing) =>
+        retiredVisuals = retiredVisuals.IsCompleted ? closing : Task.WhenAll(retiredVisuals, closing);
+
     internal Task DrainVisualsAsync() { lock (sync) return retiredVisuals; }
 
+    internal bool RetirementComplete
+    {
+        get
+        {
+            CheckExpiry();
+            lock (sync) return phase == ControlPhase.Stopped && activeSurface == null && retiredVisuals.IsCompleted;
+        }
+    }
+
+    internal string? DesktopSeat => IsDesktop ? target.DesktopSeat ?? "local" : null;
+    internal bool IsSkyMode => skyMode;
+
     private ControlStatus Snapshot() => new(Id, ControlRegistry.Copy(info), phase, skyAttached, AllowsActions, AllowsScreenshot, ExpiresAt)
-        { Overlay = overlayJournal?.Read() };
+        { Overlay = overlayJournal?.Read(), Mode = skyMode ? "sky" : IsDesktop ? "desktop" : "browser" };
 
     public Guid Id { get; } = Guid.NewGuid();
     public string Owner => info.Owner;
@@ -153,7 +171,7 @@ public sealed class ControlLease
             _ => throw new ArgumentException("Invalid control signal.")
         };
         CancellationTokenSource? previous = null, previousSky = null;
-        DesktopCursorSession? retired = null, retiredSky = null;
+        DesktopCursorSession? retired, retiredSky;
         ControlStatus status;
         lock (sync)
         {
@@ -174,7 +192,7 @@ public sealed class ControlLease
                     activeSurface?.Cancel();
                     Retire(ref desktopOverlay);
                     RetireActors();
-                    if (phase == ControlPhase.Active && AllowsActions) desktopOverlay = NewOverlay(false);
+                    if (phase == ControlPhase.Active && !skyMode && AllowsActions) desktopOverlay = NewOverlay(false);
                     if (skyAttached && phase is ControlPhase.Paused or ControlPhase.Active)
                     {
                         skyOverlay ??= NewOverlay(true);
@@ -185,7 +203,9 @@ public sealed class ControlLease
                     retiredSky = skyCursor;
                     retired?.Retire();
                     retiredSky?.Retire();
-                    cursor = phase == ControlPhase.Active ? desktop?.CreateCursor(info.Owner) : null;
+                    if (retired != null) TrackRetirement(desktop!.EndCursorAsync(retired));
+                    if (retiredSky != null) TrackRetirement(desktop!.EndCursorAsync(retiredSky));
+                    cursor = phase == ControlPhase.Active && !skyMode ? desktop?.CreateCursor(info.Owner) : null;
                     skyCursor = phase == ControlPhase.Active && skyAttached
                         ? desktop?.CreateCursor(info.Owner, forSky: true) : null;
                 }
@@ -194,8 +214,6 @@ public sealed class ControlLease
         }
         if (previous != null) Cancel(previous);
         if (previousSky != null) Cancel(previousSky);
-        if (retired != null) _ = desktop!.EndCursorAsync(retired);
-        if (retiredSky != null) _ = desktop!.EndCursorAsync(retiredSky);
         if (browser != null && status.Phase != ControlPhase.Active) _ = browser.RetireCursorAsync(CancellationToken.None);
         if (status.Phase == ControlPhase.Stopped) expiryTimer.Dispose();
         return status;
@@ -204,35 +222,12 @@ public sealed class ControlLease
     public ControlStatus SetSky(bool attached)
     {
         CheckExpiry();
-        CancellationTokenSource? previous = null;
-        DesktopCursorSession? retired = null;
         lock (sync)
         {
-            if (!IsDesktop || phase == ControlPhase.Stopped)
-                throw new ControlUnavailableException("Sky needs an explicitly attached desktop or VM session.");
-            if (skyAttached != attached)
-            {
-                skyAttached = attached;
-                previous = sky;
-                sky = new();
-                skyVersion++;
-                if (pendingSky) pending = null;
-                if (activeSurface is { ForSky: true }) activeSurface.Cancel();
-                Retire(ref skyOverlay);
-                if (attached && phase is ControlPhase.Active or ControlPhase.Paused)
-                {
-                    skyOverlay = NewOverlay(true);
-                    if (phase == ControlPhase.Paused) skyOverlay?.State("paused");
-                }
-                retired = skyCursor;
-                retired?.Retire();
-                skyCursor = attached && phase == ControlPhase.Active
-                    ? desktop?.CreateCursor(info.Owner, forSky: true) : null;
-            }
+            if (!IsDesktop || phase == ControlPhase.Stopped || attached != skyMode)
+                throw new ControlUnavailableException("The control mode is fixed. Stop this session before opening another mode.");
+            return Snapshot();
         }
-        if (previous != null) Cancel(previous);
-        if (retired != null) _ = desktop!.EndCursorAsync(retired);
-        return Status;
     }
 
     public SkyVoiceAttachment AttachVoice()
@@ -241,11 +236,11 @@ public sealed class ControlLease
         lock (sync)
         {
             Active(sky: true);
-            if (!info.CanUseVoice || !AllowsActions || voiceAttached)
+            if (!info.CanUseVoice || !AllowsActions || voiceAttached || pending != null || actionInProgress || Volatile.Read(ref interpreting) != 0)
                 throw new ControlUnavailableException("Voice needs an authorized active Sky session and a free audio channel.");
             voiceAttached = true;
             var identity = ++voiceIdentity;
-            return new SkyVoiceAttachment(sky.Token, state =>
+            return new SkyVoiceAttachment(identity, sky.Token, state =>
             {
                 lock (sync) if (voiceAttached && voiceIdentity == identity && skyAttached && phase == ControlPhase.Active) skyOverlay?.State(state);
             }, () =>
@@ -254,6 +249,7 @@ public sealed class ControlLease
                 {
                     if (voiceIdentity != identity) return;
                     voiceAttached = false;
+                    if (pendingVoiceIdentity == identity) pending = null;
                     if (voiceIdentity == identity && skyAttached && phase == ControlPhase.Active) skyOverlay?.State("active");
                 }
             });
@@ -306,10 +302,18 @@ public sealed class ControlLease
 
     private Epoch Current(bool forSky) => forSky ? new(version, current.Token, skyVersion, sky.Token) : new(version, current.Token);
 
-    private void Active(bool sky = false)
+    private void Active(bool? sky = null)
     {
-        if (phase != ControlPhase.Active || sky && !skyAttached || clock.GetUtcNow() >= ExpiresAt)
+        if (phase != ControlPhase.Active || sky == true && !skyAttached || clock.GetUtcNow() >= ExpiresAt)
             throw new ControlUnavailableException("Control is paused, stopped, expired, or not attached.");
+        if (sky.HasValue && sky.Value != skyMode)
+            throw new ControlUnavailableException("The requested operation belongs to another control mode.");
+    }
+
+    private void VerifyVoice(long? identity)
+    {
+        if (identity.HasValue ? !voiceAttached || voiceIdentity != identity : voiceAttached)
+            throw new ControlUnavailableException("This Sky approval belongs to a different voice channel.");
     }
 
     private void Verify(Epoch epoch, bool sky = false)
@@ -457,17 +461,25 @@ public sealed class ControlLease
         lock (sync) return ProposeInner(request, false);
     }
 
-    private ControlReview ProposeInner(ControlRequest request, bool forSky)
+    private ControlReview ProposeInner(ControlRequest request, bool forSky, long? voice = null)
     {
         Active(forSky);
+        if (forSky) VerifyVoice(voice);
         if (pending != null) throw new ControlUnavailableException("A control action already awaits a decision.");
         var accepted = Validate(request);
         pendingSky = forSky;
+        pendingVoiceIdentity = voice;
         pending = new(Guid.NewGuid(), request, accepted.Element.Name);
         return pending;
     }
 
-    public async Task<bool> ConfirmAsync(Guid id, bool approved, CancellationToken token)
+    public Task<bool> ConfirmAsync(Guid id, bool approved, CancellationToken token) =>
+        ConfirmInnerAsync(id, approved, null, token);
+
+    internal Task<bool> ConfirmFromVoiceAsync(Guid id, bool approved, SkyVoiceAttachment attachment, CancellationToken token) =>
+        ConfirmInnerAsync(id, approved, attachment.Identity, token);
+
+    private async Task<bool> ConfirmInnerAsync(Guid id, bool approved, long? voice, CancellationToken token)
     {
         CheckExpiry();
         ControlRequest command;
@@ -478,6 +490,14 @@ public sealed class ControlLease
             Active();
             if (pending is not { } review || review.Id != id)
                 throw new ControlUnavailableException("The proposed action is absent or no longer current.");
+            if (pendingSky)
+            {
+                VerifyVoice(voice);
+                if (pendingVoiceIdentity != voice)
+                    throw new ControlUnavailableException("The confirmation does not match its voice channel.");
+            }
+            else if (voice.HasValue)
+                throw new ControlUnavailableException("This proposal does not belong to Sky.");
             pending = null;
             if (!approved) return false;
             command = review.Command;
@@ -596,13 +616,17 @@ public sealed class ControlLease
         Func<ControlView, CancellationToken, Task<(T Answer, ControlRequest? Command)>> resolve, CancellationToken token) =>
         PlanAsync(resolve, true, token);
 
+    internal Task<(T Answer, ControlReview? Proposal)> PlanSkyFromVoiceAsync<T>(
+        Func<ControlView, CancellationToken, Task<(T Answer, ControlRequest? Command)>> resolve, SkyVoiceAttachment attachment,
+        CancellationToken token) => PlanAsync(resolve, true, token, attachment.Identity);
+
     public Task<(T Answer, ControlReview? Proposal)> PlanSurfaceAsync<T>(
         Func<ControlView, CancellationToken, Task<(T Answer, ControlRequest? Command)>> resolve, CancellationToken token) =>
         PlanAsync(resolve, false, token);
 
     private async Task<(T Answer, ControlReview? Proposal)> PlanAsync<T>(
         Func<ControlView, CancellationToken, Task<(T Answer, ControlRequest? Command)>> resolve, bool forSky,
-        CancellationToken token)
+        CancellationToken token, long? voice = null)
     {
         if (Interlocked.CompareExchange(ref interpreting, 1, 0) != 0)
             throw new ControlUnavailableException("An action intent is already being interpreted.");
@@ -611,6 +635,7 @@ public sealed class ControlLease
             lock (sync)
             {
                 Active(forSky);
+                if (forSky) VerifyVoice(voice);
                 if (!AllowsActions || pending != null || actionInProgress)
                     throw new ControlUnavailableException("The session cannot accept a new action intent.");
             }
@@ -629,7 +654,7 @@ public sealed class ControlLease
                         if (phase == ControlPhase.Active) planning?.State(forSky ? "active" : "waiting");
                 }
             }, answer => (answer.Answer,
-                answer.Command == null ? null : ProposeInner(answer.Command, forSky)),
+                answer.Command == null ? null : ProposeInner(answer.Command, forSky, voice)),
                 static answer => answer.Command != null, forSky, token);
         }
         finally { Volatile.Write(ref interpreting, 0); }
@@ -663,8 +688,9 @@ public sealed class SkyVoiceAttachment : IDisposable
     private readonly Action<string> present;
     public CancellationToken Ended { get; }
 
-    internal SkyVoiceAttachment(CancellationToken ended, Action<string> present, Action close) =>
-        (Ended, this.present, detach) = (ended, present, close);
+    internal long Identity { get; }
+    internal SkyVoiceAttachment(long identity, CancellationToken ended, Action<string> present, Action close) =>
+        (Identity, Ended, this.present, detach) = (identity, ended, present, close);
 
     public void Present(string state)
     {

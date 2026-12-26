@@ -25,7 +25,7 @@ public interface IControlAdapter
 public sealed record ControlTarget(string Id, string Owner, ControlTargetKind Kind, string SurfaceKey,
     IControlAdapter Adapter, bool AllowActions = false, bool AllowScreenshot = false, string? DecisionProvider = null,
     ControlVerb[]? ActionScope = null, bool ScreenObservations = false, string? ObservationDecisionProvider = null,
-    bool AllowVoice = false);
+    bool AllowVoice = false, string? DesktopSeat = null);
 
 public sealed record ControlTargetInfo(string Id, string Owner, ControlTargetKind Kind,
     ControlVerb[] Actions, bool CanCapture, bool CanUseVoice = false);
@@ -48,6 +48,7 @@ public sealed record ControlReview(Guid Id, ControlRequest Command, string Eleme
 public sealed record ControlStatus(Guid Id, ControlTargetInfo Target, ControlPhase Phase,
     bool SkyAttached, bool AllowsActions, bool AllowsScreenshot, DateTimeOffset ExpiresAt)
 {
+    public string Mode { get; init; } = "agent";
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public OverlayStatus? Overlay { get; init; }
 }

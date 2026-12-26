@@ -116,3 +116,7 @@ It sends real PCM test frames to a loopback protocol fixture and exercises two
 approved desktop steps, no approval before playback, barge-in and cursor
 lifecycle. It does not measure live-provider recognition quality or validate
 a real mic, speaker, WebView, compositor, remote VM, or production network.
+
+### Mode boundaries
+
+Open a dedicated Sky lease with `sky: true` after the prior Agent Desktop lease has stopped and drained. A voice attachment belongs only to that Sky lease. Agent Desktop conversation tools, direct desktop proposals, and another Sky session cannot be attached on the same seat. Non-signal HTTP transcript proposals may be used by the trusted client/fixtures only when no voice channel is attached. While attached, only the originating voice channel may submit and commit spoken proposals; the HTTP confirmation route cannot consume them. Pause, takeover and stop remain available as immediate safety controls.

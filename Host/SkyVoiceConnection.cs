@@ -7,7 +7,7 @@ using Kelpie.Providers;
 using Kelpie.Runtime.Autonomous;
 
 internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, ILiveVoice voice, ILanguageModel model,
-    IBatchDecisionModel? advisor, DecisionPolicy policy, CancellationTokenSource session, SkyVoiceAttachment? visual = null)
+    IBatchDecisionModel? advisor, DecisionPolicy policy, CancellationTokenSource session, SkyVoiceAttachment visual)
 {
     private const int MaxTurns = 96, MaxGoalSteps = 6;
     private static readonly string[] Digits = ["zero", "um", "dois", "três", "quatro", "cinco", "seis", "sete", "oito", "nove"];
@@ -205,7 +205,7 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
             operation.CancelAfter(TimeSpan.FromSeconds(24));
             if (approval != null)
             {
-                if (!await lease.ConfirmAsync(approval.Review.Id, true, operation.Token)) return;
+                if (!await lease.ConfirmFromVoiceAsync(approval.Review.Id, true, visual, operation.Token)) return;
                 Publish(new(turn.Id, new { type = "delivered", turn = turn.Id, count = approval.After.Steps.Length }));
                 if (approval.More && approval.After.Steps.Length < MaxGoalSteps) await PlanAsync(turn, approval.After, operation.Token);
                 else await SpeakAsync(turn, approval.More
@@ -248,7 +248,7 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
     private async Task PlanAsync(Turn turn, Goal goal, CancellationToken token)
     {
         var draft = goal.Steps.Length == 0 ? turn.Preparation?.Draft : null;
-        var resolved = await lease.PlanSkyAsync(async (view, ct) =>
+        var resolved = await lease.PlanSkyFromVoiceAsync(async (view, ct) =>
         {
             bool reusedPreparation = draft?.Matches(goal.Text, view) == true;
             var answer = await ControlIntent.ResolveVoiceAsync(goal.Text, view, draft, model,
@@ -259,7 +259,7 @@ internal sealed class SkyVoiceConnection(WebSocket socket, ControlLease lease, I
                 !goal.Steps.Contains(new ControlGoalStep(element.Name, verb, answer.Text)))
                 command = new(view.Id, element.Id, verb, answer.Text);
             return ((Intent: answer, ReusedPreparation: reusedPreparation), command);
-        }, token);
+        }, visual, token);
 
         if (resolved.Proposal == null)
         {

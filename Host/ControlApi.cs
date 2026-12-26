@@ -89,7 +89,7 @@ internal static class ControlApi
     {
         if (string.IsNullOrWhiteSpace(intent.Text) || intent.Text.Length > ControlIntent.MaxInput)
             throw new ArgumentException("Expected a bounded text or transcribed instruction.");
-        if (forSky && !lease.Status.SkyAttached) throw new ControlUnavailableException("Sky is not attached to this session.");
+        if (forSky != lease.IsSkyMode) throw new ControlUnavailableException("The requested intent belongs to another control mode.");
         var command = forSky ? SignalForText(intent.Text) : null;
         if (command.HasValue) return Results.Ok(new { status = "control", control = lease.Signal(command.Value) });
         var profiles = config.Models(includeVault: false);

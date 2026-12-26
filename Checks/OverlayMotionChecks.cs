@@ -44,7 +44,8 @@ internal static class OverlayMotionChecks
     {
         private readonly Dictionary<string, Lane> lanes = [];
         internal readonly ConcurrentQueue<object[]> Frames = [];
-        internal TaskCompletionSource? EnterAim, ReleaseAim;
+        internal TaskCompletionSource? EnterAim, ReleaseAim, EnterHold, ReleaseHold;
+        internal string? OpenConflict;
         internal Action? OnArrival;
         internal string? Deny, Override;
         internal bool InvalidSource, NoMap, NoBind, Drop;
@@ -65,11 +66,17 @@ internal static class OverlayMotionChecks
                 EnterAim?.TrySetResult();
                 if (ReleaseAim != null) await ReleaseAim.Task.WaitAsync(token);
             }
+            if (Phase(f, "hold") && EnterHold != null && ReleaseHold != null)
+            {
+                EnterHold.TrySetResult();
+                await ReleaseHold.Task;
+            }
             lock (lanes)
             {
                 object[] reply;
                 if (Equals(f[0], "open"))
                 {
+                    if (OpenConflict != null) return JsonSerializer.SerializeToElement(new[] { "error", OpenConflict });
                     string id = (string)f[2];
                     lanes.Add(id, new());
                     reply = ["ok", id, 2];
@@ -171,6 +178,8 @@ internal static class OverlayMotionChecks
     internal static async Task Run(Action<bool, string> check)
     {
         await Reflow(check);
+        await SaturatedReflow(check);
+        await RendererConflict(check);
         await Lifecycle(check);
         await Boundaries(check);
         await Matrices(check);
@@ -211,10 +220,58 @@ internal static class OverlayMotionChecks
         }
     }
 
+    private static async Task SaturatedReflow(Action<bool, string> check)
+    {
+        await using var rig = new Rig();
+        rig.Cli.FrozenGeometry = true;
+        rig.Wire.OnArrival = () =>
+        {
+            rig.Cli.VisualX += 64;
+            rig.Wire.EnterHold = Signal();
+            rig.Wire.ReleaseHold = Signal();
+            rig.Cli.NextSnapshot = () =>
+            {
+                rig.Clock.Beat(1);
+                if (!rig.Wire.EnterHold.Task.Wait(TimeSpan.FromSeconds(2)))
+                    throw new Exception("Fixture heartbeat did not enter the wire.");
+            };
+        };
+        var run = rig.Act();
+        try
+        {
+            await run.WaitAsync(TimeSpan.FromSeconds(4));
+            check(rig.Cli.Actions.Count == 1 && rig.Wire.Pulses == 0 &&
+                rig.Journal.Read().Events.Any(e => e is { Stage: "target", Reason: "geometry_changed" }),
+                "A saturated visual lane records pending geometry invalidation without false pulse or replay");
+        }
+        finally { rig.Wire.ReleaseHold?.TrySetResult(); }
+        await Until(() => !rig.Wire.Anchored);
+        var aims = rig.Wire.Count("aim");
+        await rig.Beat(2);
+        check(!rig.Wire.Anchored && rig.Wire.Count("aim") == aims && rig.Cli.Actions.Count == 1,
+            "A drained heartbeat cannot restore an obsolete geometry anchor");
+    }
+
+    private static async Task RendererConflict(Action<bool, string> check)
+    {
+        foreach (bool sky in new[] { false, true })
+        foreach (string error in new[] { "RoleConflict", "SkyAlreadyOpen" })
+        {
+            await using var rig = new Rig(sky);
+            rig.Wire.OpenConflict = error;
+            bool refused = false;
+            try { await rig.Act(); }
+            catch (ControlUnavailableException) { refused = true; }
+            check(refused && rig.Cli.Actions.Count == 0 && rig.Wire.Count("aim") == 0 && rig.Wire.Pulses == 0 &&
+                rig.Journal.Read().Events.Any(e => e is { Stage: "open", Reason: "role_conflict" }),
+                $"Renderer mode conflict {sky}/{error} stops input without exposing native identifiers");
+        }
+    }
+
     private static async Task Lifecycle(Action<bool, string> check)
     {
         var wire = new Wire { EnterAim = Signal(), ReleaseAim = Signal() };
-        await using var a = new Rig(true, wire);
+        await using var a = new Rig(false, wire);
         await using var b = new Rig(false, wire);
         var traces = new List<Activity>();
         var parent = Guid.NewGuid();
@@ -247,12 +304,16 @@ internal static class OverlayMotionChecks
         await Until(() => a.Journal.Read().Events.Any(e => e is { Stage: "hold", Reason: "no_anchor" }));
         check(!wire.Anchored && wire.Count("aim") == 3 && a.Cli.Actions.Count == 2,
             "An invalidated renderer anchor cannot be resurrected by a heartbeat");
-        var before = wire.Count("clear");
-        a.Marker.State("paused");
-        a.Marker.State("active");
-        a.Clock.Beat(1);
-        await Until(() => wire.Count("clear") > before);
-        check(!wire.Anchored && wire.Pulses == 3, "A quick pause and resume clears evidence even if pause's heartbeat was superseded");
+        await using (var sky = new Rig(true))
+        {
+            await sky.Act();
+            var before = sky.Wire.Count("clear");
+            sky.Marker.State("paused");
+            sky.Marker.State("active");
+            sky.Clock.Beat(1);
+            await Until(() => sky.Wire.Count("clear") > before && !sky.Wire.Anchored);
+            check(sky.Wire.Pulses == 1, "A quick Sky pause and resume clears evidence even if the pause heartbeat was superseded");
+        }
         var opens = wire.Frames.Count(f => Equals(f[0], "open"));
         wire.Drop = true;
         await a.Beat(1);

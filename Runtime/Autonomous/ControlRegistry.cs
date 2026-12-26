@@ -7,6 +7,8 @@ public sealed class ControlRegistry : IAsyncDisposable
         internal readonly ControlTarget Target = target;
         internal readonly ControlTargetInfo Info = info;
         internal readonly SemaphoreSlim Surface = new(1);
+        internal readonly string? Seat = target.Kind is ControlTargetKind.PersonalDesktop or ControlTargetKind.DedicatedVm
+            ? target.DesktopSeat ?? "local" : null;
     }
 
     private readonly object sync = new();
@@ -30,6 +32,10 @@ public sealed class ControlRegistry : IAsyncDisposable
                 target.ObservationDecisionProvider != null &&
                 (!target.ScreenObservations || !Key(target.ObservationDecisionProvider, 128)))
                 throw new ArgumentException("Invalid control target.");
+            if (target.DesktopSeat != null && (!Key(target.DesktopSeat, 80) ||
+                target.Kind is not (ControlTargetKind.PersonalDesktop or ControlTargetKind.DedicatedVm) ||
+                target.Adapter is DesktopAdapter && target.DesktopSeat != "local"))
+                throw new ArgumentException("Invalid trusted desktop seat.");
             var actions = (target.ActionScope ?? target.Adapter.SupportedActions.ToArray()).Distinct().Order().ToArray();
             if (actions.Any(verb => !Enum.IsDefined(verb) || !target.Adapter.SupportedActions.Contains(verb)) || target.AllowActions && actions.Length == 0 ||
                 target.AllowScreenshot && !target.Adapter.CanCapture || target.AllowVoice &&
@@ -66,10 +72,12 @@ public sealed class ControlRegistry : IAsyncDisposable
         lock (sync)
         {
             if (retirement != null) throw new ControlUnavailableException("The control registry is closed.");
-            foreach (var pair in leases.Where(x => x.Value.Status.Phase == ControlPhase.Stopped).ToArray())
+            foreach (var pair in leases.Where(x => x.Value.RetirementComplete).ToArray())
                 leases.Remove(pair.Key);
             if (leases.Values.Any(x => x.Status.Target.Id == target.Target.Id))
-                throw new ControlUnavailableException("This target already has a live control session. Attach Sky to that session if needed.");
+                throw new ControlUnavailableException("This target still has a control session or is draining.");
+            if (target.Seat != null && leases.Values.Any(x => x.DesktopSeat == target.Seat && (request.Sky || x.IsSkyMode)))
+                throw new ControlUnavailableException("The desktop already has an incompatible control mode or is draining. Stop it before opening another mode.");
             var lease = new ControlLease(target.Target, target.Info, target.Surface, request, clock);
             leases.Add(lease.Id, lease);
             return lease;

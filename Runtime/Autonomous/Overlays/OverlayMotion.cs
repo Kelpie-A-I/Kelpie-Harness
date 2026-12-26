@@ -9,21 +9,23 @@ internal sealed record OverlayAim(string Outcome, string? Stage = null, string? 
 internal sealed partial class OverlayPresentation
 {
     private bool motion, clearPending;
-    private long clearedEpoch;
+    private long clearedEpoch, invalidated, clearedInvalidation;
     private OverlayAim? receipt;
+    private bool NeedsClear => clearPending || clearedInvalidation != Volatile.Read(ref invalidated);
 
     private async Task<OverlayAim> PresentMotionAsync(OverlayTarget? target, bool action, string? missing, string state,
         long expectedEpoch, CancellationToken token)
     {
-        if (clearPending || clearedEpoch != expectedEpoch || state == "paused")
+        if (NeedsClear || clearedEpoch != expectedEpoch || state == "paused")
         {
             var cleared = await ClearMotionAsync(state, expectedEpoch, token);
-            if (cleared.Reason != "cleared" || state == "paused" || !action) return Record(state, cleared);
+            if (NeedsClear || cleared.Reason != "cleared" || state == "paused" || !action) return Record(state, cleared);
         }
         if (!action)
         {
             var result = await MotionAsync("hold", state, token);
             if (result.Reason != "held") receipt = null;
+            if (NeedsClear) return Record(state, await ClearMotionAsync(state, expectedEpoch, token));
             return Record(state, result);
         }
         receipt = null;
@@ -75,7 +77,7 @@ internal sealed partial class OverlayPresentation
             if (!ReferenceEquals(receipt, aim) || !motion || aim.Lease != lease) return;
             receipt = null;
             lock (sync) state = desired;
-            if (uncertain || token.IsCancellationRequested || !Current(aim.Epoch))
+            if (uncertain || NeedsClear || token.IsCancellationRequested || !Current(aim.Epoch))
             {
                 await RecoverMotionAsync();
                 Record(state, new("indicator", "delivery", uncertain ? "input_unconfirmed" : "interrupted"));
@@ -97,17 +99,25 @@ internal sealed partial class OverlayPresentation
 
     internal async Task InvalidateTargetAsync(bool geometryChanged = false)
     {
+        Interlocked.Increment(ref invalidated);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         deadline.CancelAfter(TimeSpan.FromMilliseconds(900));
         try { await gate.WaitAsync(deadline.Token); }
-        catch (OperationCanceledException) { return; }
+        catch (OperationCanceledException)
+        {
+            lock (sync)
+                if (!retired) journal.Add(role, desired, "unavailable", actorNumber, "target",
+                    geometryChanged ? "geometry_changed" : "revalidation_failed");
+            Schedule();
+            return;
+        }
         try
         {
             if (motion && lease != null)
             {
                 await RecoverMotionAsync();
                 lock (sync)
-                    if (!retired) journal.Add(role, desired, geometryChanged && !clearPending ? "indicator" : "unavailable",
+                    if (!retired) journal.Add(role, desired, geometryChanged && !NeedsClear ? "indicator" : "unavailable",
                         actorNumber, "target", geometryChanged ? "geometry_changed" : "revalidation_failed");
             }
         }
@@ -157,10 +167,12 @@ internal sealed partial class OverlayPresentation
     {
         clearPending = true;
         receipt = null;
+        long requestedInvalidation = Volatile.Read(ref invalidated);
         var result = await MotionAsync("clear", state, token);
         if (result.Reason == "cleared")
         {
             clearedEpoch = expectedEpoch;
+            clearedInvalidation = requestedInvalidation;
             clearPending = false;
         }
         return result;

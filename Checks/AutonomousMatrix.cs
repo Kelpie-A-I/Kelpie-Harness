@@ -366,8 +366,8 @@ internal sealed partial class AutonomousMatrix
         var surface = new Surface();
         var clock = new ManualClock();
         await using var registry = new ControlRegistry([Target(kind, surface)], clock);
-        var lease = registry.Open(Open(sky: Desktop(kind)));
-        bool attached = Desktop(kind);
+        var lease = registry.Open(Open());
+        bool attached = false;
         var phase = ControlPhase.Active;
         int sent = 0;
         ControlReview? review = null;
@@ -414,8 +414,7 @@ internal sealed partial class AutonomousMatrix
                         lease.Signal(signal);
                         break;
                     case 7:
-                        if (Desktop(kind)) { attached = !attached; lease.SetSky(attached); }
-                        else Reject<ControlUnavailableException>(() => lease.SetSky(true));
+                        Reject<ControlUnavailableException>(() => lease.SetSky(true));
                         break;
                     case 8:
                         await RejectAsync<ControlUnavailableException>(() => lease.ConfirmAsync(Guid.Empty, true, default));

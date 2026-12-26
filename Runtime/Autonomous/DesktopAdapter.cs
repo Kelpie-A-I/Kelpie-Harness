@@ -147,6 +147,7 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
                 aim = await overlay.AimAsync(target, missing, stop.Token);
                 await Kelpie.ExecutionTrace.ReportOverlayAsync(aim.Outcome, started, aim.Stage, aim.Reason);
                 stop.Token.ThrowIfCancellationRequested();
+                if (aim.Reason == "role_conflict") throw new ControlUnavailableException("The desktop renderer reports another active control mode.");
                 if (aim.Revoked) throw new OperationCanceledException("The authorized presentation was retired.", stop.Token);
                 if (aim.Sequence == 0)
                 {

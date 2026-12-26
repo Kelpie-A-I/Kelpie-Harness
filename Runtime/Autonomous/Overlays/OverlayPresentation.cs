@@ -179,6 +179,7 @@ internal sealed partial class OverlayPresentation
                 sent = 0;
                 receipt = null;
                 clearPending = false;
+                clearedInvalidation = Volatile.Read(ref invalidated);
                 clearedEpoch = requestedEpoch;
             }
             stop.Token.ThrowIfCancellationRequested();
@@ -212,6 +213,11 @@ internal sealed partial class OverlayPresentation
             if (outcome != "cursor") pin = null;
             lock (sync) if (!retired && stateVersion == version) journal.Add(role, state, outcome, actorNumber, stage, reason);
             return new(outcome, stage, reason);
+        }
+        catch (RoleConflict)
+        {
+            lock (sync) if (!retired) journal.Add(role, state, "unavailable", actorNumber, "open", "role_conflict");
+            return new("unavailable", "open", "role_conflict", Revoked: action);
         }
         catch (Exception error) when (Recoverable(error))
         {
@@ -257,6 +263,8 @@ internal sealed partial class OverlayPresentation
     {
         var reply = await wire.CallAsync(request, token);
         if (reply.GetArrayLength() > 0 && reply[0].ValueKind == JsonValueKind.String && reply[0].GetString() == "ok") return reply;
+        if (request[0].Equals("open") && reply.GetArrayLength() == 2 && reply[1].ValueKind == JsonValueKind.String &&
+            reply[1].GetString() is "RoleConflict" or "SkyAlreadyOpen") throw new RoleConflict();
         if (reply.GetArrayLength() > 1 && reply[1].ValueKind == JsonValueKind.String && reply[1].GetString() == "UnknownLease")
             lease = null;
         throw new IOException("The local overlay operation was unavailable.");
@@ -300,6 +308,8 @@ internal sealed partial class OverlayPresentation
         catch (Exception error) when (Recoverable(error)) { journal.Add(role, "off", "unavailable", actorNumber); }
         finally { lease = pin = null; gate.Release(); }
     }
+
+    private sealed class RoleConflict : IOException { }
 
     private static bool Recoverable(Exception e) => e is IOException or InvalidDataException or InvalidOperationException or ArgumentException or
         TimeoutException or JsonException or OperationCanceledException or UnauthorizedAccessException or System.ComponentModel.Win32Exception;

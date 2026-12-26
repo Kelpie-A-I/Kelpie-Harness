@@ -19,6 +19,8 @@ public static class ControlGrants
 
     public static void Add(IDictionary<string, ReadGrant> grants, ControlLease lease)
     {
+        if (lease.IsSkyMode)
+            throw new ControlUnavailableException("Sky sessions cannot attach Agent Desktop conversation tools.");
         var visualActor = Guid.NewGuid();
         string origin = lease.IsDesktop ? "desktop" : "browser";
         grants.Add("control/observe", new(token => OnSurface(async () => JsonSerializer.Serialize(await lease.ObserveForGrantAsync(visualActor, token), Json)),

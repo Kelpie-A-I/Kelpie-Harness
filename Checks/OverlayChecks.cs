@@ -83,7 +83,8 @@ internal static class OverlayChecks
                 check(Seen(wire, state, false), "An attached voice session reports " + state + " without showing a fabricated target");
             }
         }
-        var declined = await Proposal(lease);
+        var declined = (await lease.PlanSkyAsync((view, _) => Task.FromResult((true,
+            (ControlRequest?)new ControlRequest(view.Id, view.Elements.First().Id, ControlVerb.Activate))), default)).Proposal!;
         await lease.ConfirmAsync(declined.Id, false, default);
         check(!wire.Calls.Any(a => Equals(a[0], "bind")) && cli.Actions.Count == 0, "Declined actions never bind an overlay target or dispatch input");
         var viaSky = await lease.PlanSkyAsync((view, _) =>
@@ -100,12 +101,18 @@ internal static class OverlayChecks
         var phaseCount = wire.Calls.Count;
         await Task.Delay(100);
         check(!wire.Calls.Skip(phaseCount).Any(a => Equals(a[0], "update") && !Equals(a[4], "")), "Pause and resume cannot restore a stale visual target");
+        check(!wire.Calls.Any(a => Equals(a[0], "open") && Equals(a[3], "desktop")), "Sky never opens an Agent Desktop renderer lease");
+        try { registry.Open(new("two", "second", true, true)); check(false, "Sky must exclude Agent Desktop"); }
+        catch (ControlUnavailableException) { check(true, "An active Sky lease excludes the opposite mode across windows and owners"); }
+        lease.Signal(ControlSignal.Stop);
+        await lease.DrainVisualsAsync();
+        var firstDesktop = registry.Open(new("one", "first", true, true));
         var second = registry.Open(new("two", "second", true, true));
-        await Click(lease);
+        await Click(firstDesktop);
         await Click(second);
         var roles = wire.Calls.Where(a => Equals(a[0], "open")).ToArray();
         check(roles.Count(a => Equals(a[3], "desktop")) == 2 && roles.Select(a => (string)a[2]).Distinct().Count() == roles.Length &&
-            cli.CursorCommands.IsEmpty && other.CursorCommands.IsEmpty, "Two authorized desktop agents and Sky use distinct visual identities without a duplicate native overlay");
+            cli.CursorCommands.IsEmpty && other.CursorCommands.IsEmpty, "After Sky drains, two authorized desktop agents use distinct visual identities");
         await second.PlanSurfaceAsync((_, _) => Task.FromResult<(bool, ControlRequest?)>((true, null)), default);
         var states = second.Status.Overlay!.Events.Select(e => e.State).ToHashSet();
         check(states.IsSupersetOf(["working", "checking", "waiting", "planning"]),
@@ -145,19 +152,21 @@ internal static class OverlayChecks
         var publicStatus = JsonSerializer.Serialize(second.Status.Overlay);
         check(!publicStatus.Contains("Drafts") && !publicStatus.Contains("lease1") && !publicStatus.Contains("window-21") && !publicStatus.Contains("34.0"),
             "The bounded lease journal omits titles, native handles, coordinates and wire payloads");
-        lease.Signal(ControlSignal.Takeover);
+        firstDesktop.Signal(ControlSignal.Takeover);
         second.Signal(ControlSignal.Stop);
-        await Task.WhenAll(lease.DrainVisualsAsync(), second.DrainVisualsAsync());
+        await Task.WhenAll(firstDesktop.DrainVisualsAsync(), second.DrainVisualsAsync());
         var after = wire.Calls.Count;
         await Task.Delay(1100);
         check(wire.Calls.Count == after && wire.Calls.Count(a => Equals(a[0], "close")) >= 3,
             "Stop and manual takeover retire every agent lease and stop its keepalive");
-        lease.Signal(ControlSignal.Stop);
+        firstDesktop.Signal(ControlSignal.Stop);
         var disabledCli = new AutonomousDesktopChecks.DesktopFixture { SupportsCursor = true, LocalGeometry = true };
         await using var opt = new ControlRegistry([new("opt", "first", ControlTargetKind.PersonalDesktop, "opt", Adapter(disabledCli, wire), true)]);
         var hidden = opt.Open(new("opt", "first", true, true, Sky: true, ShowCursor: false));
         int hiddenCalls = wire.Calls.Count;
-        await Click(hidden);
+        var hiddenIntent = await hidden.PlanSkyAsync((view, _) => Task.FromResult((true,
+            (ControlRequest?)new ControlRequest(view.Id, view.Elements.First().Id, ControlVerb.Activate))), default);
+        await hidden.ConfirmAsync(hiddenIntent.Proposal!.Id, true, default);
         check(wire.Calls.Count == hiddenCalls && hidden.Status.Overlay == null && disabledCli.CursorCommands.IsEmpty && disabledCli.AllSnapshotsScoped,
             "Opting out leaves no marker, upstream cursor, subprocess or visual identity");
         foreach (var space in new[] { "screen", "", "SCREEN", "untrusted" })

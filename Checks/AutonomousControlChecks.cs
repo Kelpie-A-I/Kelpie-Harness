@@ -140,6 +140,7 @@ internal static class AutonomousControlChecks
         await ObservationAndApproval(check);
         await WorkspaceBroker(check);
         await SkyInterruption(check);
+        await ExclusiveModes(check);
         await IndependentVmAutomation(check);
         await SerializedEffectsAndDisposal(check);
         await ScopedSurfaceCancellation(check);
@@ -341,10 +342,11 @@ internal static class AutonomousControlChecks
         var initial = await lease.ObserveAsync(default);
         check(!lease.Status.SkyAttached && initial.Elements.Length > 0 &&
             await RejectAsync(() => lease.ObserveAsync(default, sky: true)) &&
-            lease.SetSky(true).SkyAttached && lease.Status.Phase == ControlPhase.Active &&
-            !lease.SetSky(false).SkyAttached && (await lease.ObserveAsync(default)).Elements.Length > 0 &&
-            lease.SetSky(true).SkyAttached,
-            "A VM operates autonomously without Sky and a user can attach or leave Sky on the same lease");
+            Reject(() => lease.SetSky(true)) && lease.Status.Phase == ControlPhase.Active &&
+            !lease.SetSky(false).SkyAttached && (await lease.ObserveAsync(default)).Elements.Length > 0,
+            "VM control cannot silently join Sky");
+        lease.Signal(ControlSignal.Stop);
+        lease = registry.Open(new("vm", "owner", true, AllowActions: true, Sky: true));
         var change = new Hold();
         var stale = lease.ResolveSkyAsync(async (view, _) =>
         {
@@ -371,8 +373,9 @@ internal static class AutonomousControlChecks
         })
         {
             var hold = new Hold();
-            var map = await lease.ObserveAsync(default, sky: true);
-            var pending = lease.Propose(new(map.Id, "submit", ControlVerb.Activate));
+            var planned = await lease.PlanSkyAsync((map, _) => Task.FromResult((true,
+                (ControlRequest?)new ControlRequest(map.Id, "submit", ControlVerb.Activate))), default);
+            var pending = planned.Proposal!;
             var resolve = lease.ResolveSkyAsync(async (_, _) =>
             {
                 hold.Entered.TrySetResult();
@@ -397,6 +400,64 @@ internal static class AutonomousControlChecks
         }
     }
 
+    private static async Task ExclusiveModes(Action<bool, string> check)
+    {
+        foreach (bool firstSky in new[] { false, true })
+        foreach (bool visible in new[] { false, true })
+        foreach (var signal in new[] { ControlSignal.Pause, ControlSignal.Takeover, ControlSignal.Resume })
+        {
+            var one = new Adapter();
+            var two = new Adapter();
+            await using var registry = new ControlRegistry([
+                new("one", "owner-a", ControlTargetKind.PersonalDesktop, "one", one, true, AllowVoice: true),
+                new("two", "owner-b", ControlTargetKind.DedicatedVm, "two", two, true, AllowVoice: true)]);
+            var first = registry.Open(new("one", "owner-a", true, true, Sky: firstSky, ShowCursor: visible));
+            first.Signal(signal);
+            check(Reject(() => registry.Open(new("two", "owner-b", true, true, Sky: !firstSky, ShowCursor: !visible))) &&
+                Reject(() => first.SetSky(!firstSky)) && one.Actions.Length == 0 && two.Actions.Length == 0 &&
+                first.Status.Mode == (firstSky ? "sky" : "desktop"), $"Mode admission {firstSky}/{visible}/{signal} excludes opposite role before input");
+            if (firstSky)
+                check(Reject(() => registry.Open(new("two", "owner-b", true, true, Sky: true))) &&
+                    Reject(() => ControlGrants.Add(new Dictionary<string, ReadGrant>(), first)),
+                    "A second Sky or Agent Desktop grant cannot attach");
+            first.Signal(ControlSignal.Stop);
+            var second = registry.Open(new("two", "owner-b", true, true, Sky: !firstSky));
+            check(second.Status.Mode != first.Status.Mode, "A drained explicit stop permits a new independent mode");
+        }
+
+        for (int i = 0; i < 32; i++)
+        {
+            var one = new Adapter();
+            var two = new Adapter();
+            await using var registry = new ControlRegistry([
+                new("one", "owner-a", ControlTargetKind.PersonalDesktop, "one", one, true),
+                new("two", "owner-b", ControlTargetKind.PersonalDesktop, "two", two, true)]);
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            async Task<bool> Attempt(ControlOpen request)
+            {
+                await gate.Task;
+                return !Reject(() => registry.Open(request));
+            }
+            var a = Task.Run(() => Attempt(new("one", "owner-a", true, true, Sky: true)));
+            var b = Task.Run(() => Attempt(new("two", "owner-b", true, true, Sky: false)));
+            gate.SetResult();
+            check((await Task.WhenAll(a, b)).Count(x => x) == 1 && one.Actions.Length == 0 && two.Actions.Length == 0,
+                $"Atomic opposite-mode admission race {i + 1}");
+        }
+        await using var separate = new ControlRegistry([
+            new("one", "owner", ControlTargetKind.PersonalDesktop, "one", new Adapter(), true, DesktopSeat: "fixture-one"),
+            new("two", "owner", ControlTargetKind.DedicatedVm, "two", new Adapter(), true, DesktopSeat: "fixture-two"),
+            new("three", "owner", ControlTargetKind.DedicatedVm, "three", new Adapter(), true, DesktopSeat: "fixture-two")]);
+        var sky = separate.Open(new("one", "owner", true, true, Sky: true));
+        var desk = separate.Open(new("two", "owner", true, true));
+        var secondDesk = separate.Open(new("three", "owner", true, true));
+        var skyView = await sky.ObserveAsync(default, sky: true);
+        check(sky.IsSkyMode && !desk.IsSkyMode && !secondDesk.IsSkyMode &&
+            await RejectAsync(() => sky.ObserveAsync(default)) && Reject(() => sky.Propose(new(skyView.Id, "submit", ControlVerb.Activate))) &&
+            await RejectAsync(() => desk.ObserveAsync(default, sky: true)),
+            "Only genuinely separate trusted seats can choose different modes; opposite input APIs cannot cross modes");
+    }
+
     private static async Task IndependentVmAutomation(Action<bool, string> check)
     {
         var hold = new Hold();
@@ -417,17 +478,14 @@ internal static class AutonomousControlChecks
         try
         {
             await hold.Entered.Task.WaitAsync(Deadline);
-            bool joined = lease.SetSky(true).SkyAttached;
-            var skyObservation = lease.ObserveAsync(default, sky: true);
-            bool queued = !skyObservation.IsCompleted;
-            bool left = !lease.SetSky(false).SkyAttached;
-            bool skyCancelled = await RejectAsync(() => skyObservation);
+            bool rejectedJoin = Reject(() => lease.SetSky(true));
+            bool rejectedSky = await RejectAsync(() => lease.ObserveAsync(default, sky: true));
             bool stillAdmitted = !admitted.IsCompleted;
             hold.Release.TrySetResult();
-            check(joined && queued && left && skyCancelled && stillAdmitted &&
+            check(rejectedJoin && rejectedSky && stillAdmitted &&
                 await admitted.WaitAsync(Deadline) &&
                 driver.Actions is [{ Revision: "r1", ElementId: "submit", Verb: ControlVerb.Activate }],
-                "Joining and leaving Sky cancels only Sky work, not an already admitted independent VM action");
+                "An incompatible Sky request is rejected without cancelling an admitted VM action");
         }
         finally { hold.Release.TrySetResult(); }
 
@@ -458,8 +516,9 @@ internal static class AutonomousControlChecks
         try
         {
             var lease = registry.Open(new("desktop", "owner", true, AllowActions: true, Sky: true));
-            var view = await lease.ObserveAsync(default);
-            var review = lease.Propose(new(view.Id, "submit", ControlVerb.Activate));
+            var proposal = await lease.PlanSkyAsync((map, _) => Task.FromResult((true,
+                (ControlRequest?)new ControlRequest(map.Id, "submit", ControlVerb.Activate))), default);
+            var review = proposal.Proposal!;
             var action = lease.ConfirmAsync(review.Id, true, default);
             await hold.Entered.Task.WaitAsync(Deadline);
             using var delayedEpoch = new CancellationHold(lease.ActiveSkyToken());
@@ -473,14 +532,14 @@ internal static class AutonomousControlChecks
             check(stop.Phase == ControlPhase.Stopped, "Stop returns without waiting for cancellation callbacks");
             await delayedEpoch.Entered.WaitAsync(Deadline);
 
-            var successor = registry.Open(new("desktop", "owner", true));
-            var nextView = successor.ObserveAsync(default);
-            check(!nextView.IsCompleted && driver.Observed == 1,
-                "A successor cannot touch the same target before admitted I/O drains");
+            int observedBefore = driver.Observed;
+            check(Reject(() => registry.Open(new("desktop", "owner", true))) && driver.Observed == observedBefore,
+                "A successor is denied before admitted I/O drains");
             hold.Release.TrySetResult();
             check(await RejectAsync(() => action) && driver.Actions.Length == 0,
                 "Stop cancels the admitted adapter token before epoch cancellation callbacks drain");
-            check((await nextView.WaitAsync(Deadline)).Elements.Length > 0 && driver.Observed == 2,
+            var successor = registry.Open(new("desktop", "owner", true));
+            check((await successor.ObserveAsync(default).WaitAsync(Deadline)).Elements.Length > 0 && driver.Observed == observedBefore + 1,
                 "The successor observes the same target once prior I/O drains");
             await delayedAdapter.Entered.WaitAsync(Deadline);
             await registry.DisposeAsync();
@@ -493,7 +552,7 @@ internal static class AutonomousControlChecks
 
     private static async Task ScopedSurfaceCancellation(Action<bool, string> check)
     {
-        foreach (var signal in new ControlSignal?[] { ControlSignal.Pause, ControlSignal.Takeover, null })
+        foreach (var signal in new[] { ControlSignal.Pause, ControlSignal.Takeover, ControlSignal.Stop })
         {
             var hold = new Hold();
             var driver = new Adapter { NextAction = hold };
@@ -503,15 +562,17 @@ internal static class AutonomousControlChecks
             {
                 var lease = registry.Open(new("desktop", "owner", true, AllowActions: true, Sky: true));
                 using var voice = lease.AttachVoice();
-                var (_, proposal) = await lease.PlanSkyAsync((view, _) =>
+                var (_, proposal) = await lease.PlanSkyFromVoiceAsync((view, _) =>
                     Task.FromResult((true, (ControlRequest?)new ControlRequest(view.Id, "submit", ControlVerb.Activate))),
-                    default);
-                var action = lease.ConfirmAsync(proposal!.Id, true, default);
+                    voice, default);
+                check(await RejectAsync(() => lease.ConfirmAsync(proposal!.Id, true, default)),
+                    "HTTP confirmation cannot consume a verbal proposal");
+                var action = lease.ConfirmFromVoiceAsync(proposal!.Id, true, voice, default);
                 await hold.Entered.Task.WaitAsync(Deadline);
-                using var delayed = new CancellationHold(signal.HasValue ? lease.ActiveSkyToken() : voice.Ended);
+                using var delayed = new CancellationHold(lease.ActiveSkyToken());
                 delayed.Register();
 
-                var status = await Task.Run(() => signal is { } transition ? lease.Signal(transition) : lease.SetSky(false))
+                var status = await Task.Run(() => lease.Signal(signal))
                     .WaitAsync(Deadline);
                 await delayed.Entered.WaitAsync(Deadline);
                 hold.Release.TrySetResult();
@@ -519,9 +580,9 @@ internal static class AutonomousControlChecks
                     {
                         ControlSignal.Pause => ControlPhase.Paused,
                         ControlSignal.Takeover => ControlPhase.Manual,
-                        _ => ControlPhase.Active
-                    }) && status.SkyAttached == signal.HasValue,
-                    $"{signal?.ToString() ?? "Sky detach"} cancels admitted Sky I/O before session callbacks drain");
+                        _ => ControlPhase.Stopped
+                    }) && status.SkyAttached == (signal != ControlSignal.Stop),
+                    $"{signal} cancels admitted Sky I/O before session callbacks drain");
             }
             finally { hold.Release.TrySetResult(); }
         }
