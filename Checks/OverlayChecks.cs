@@ -88,7 +88,9 @@ internal static class OverlayChecks
         check(!wire.Calls.Any(a => Equals(a[0], "bind")) && cli.Actions.Count == 0, "Declined actions never bind an overlay target or dispatch input");
         var viaSky = await lease.PlanSkyAsync((view, _) =>
             Task.FromResult<(int, ControlRequest?)>((1, new(view.Id, view.Elements.First().Id, ControlVerb.Activate))), default);
+        int beforeLegacyAction = cli.SnapshotCount;
         await lease.ConfirmAsync(viaSky.Proposal!.Id, true, default);
+        check(cli.SnapshotCount == beforeLegacyAction + 1, "Legacy input takes only its original pre-action snapshot");
         var moves = wire.Calls.Where(a => Equals(a[0], "update") && !Equals(a[4], "")).ToArray();
         check(moves.Any(x => Equals(x[5], 34d) && Equals(x[6], 40d)) && cli.Actions.Count == 1 && cli.CursorCommands.IsEmpty,
             "Approved Sky input translates a newly proven element into logical frame coordinates and dispatches exactly once");

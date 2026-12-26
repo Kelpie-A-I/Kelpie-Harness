@@ -244,6 +244,11 @@ internal static class AutonomousDesktopChecks
         private string? session;
         private int overlayCount;
         private string? lastSnapshotScope;
+        private (double X, double Width, string Space) geometry;
+        internal bool FrozenGeometry { get; set; }
+        internal double VisualWidth { get; set; } = 20;
+        internal int SnapshotCount => snapshots;
+        internal Action? NextSnapshot { get; set; }
         public bool SupportsCursor { get; init; }
         public bool RequiresWaylandRenderer { get; init; }
         internal bool? WaylandRenderer { get; init; }
@@ -308,12 +313,16 @@ internal static class AutonomousDesktopChecks
                 case "snapshot":
                     AllSnapshotsScoped &= arguments.Skip(2).SequenceEqual(new[] { "--surface=window", $"--app={Application}", $"--window-id={Window}",
                         "--max-depth=16", "--interactive-only", "--timeout-ms=3000" });
+                    var duringSnapshot = NextSnapshot;
+                    NextSnapshot = null;
+                    duringSnapshot?.Invoke();
                     if (BlockSnapshot is { } blocked)
                     {
                         blocked.TrySetResult();
                         await Task.Delay(Timeout.Infinite, token);
                     }
                     lastSnapshotScope = scope;
+                    geometry = (VisualX, VisualWidth, BoundsSpace);
                     var revision = $"sfixture{++snapshots}";
                     return Replied(command, new
                     {
@@ -361,8 +370,8 @@ internal static class AutonomousDesktopChecks
         private object Entry(string role, string id, string[] availableActions, string[] states) => new
         {
             pid = 47, process_instance = Instance, source_app = Application, source_window_id = ReferenceWindow,
-            source_window_title = "Drafts", bounds_space = LocalGeometry ? BoundsSpace : null,
-            bounds = LocalGeometry ? new { x = VisualX, y = 32d, width = 20d, height = 32d } : null,
+            source_window_title = "Drafts", bounds_space = LocalGeometry ? (FrozenGeometry ? geometry.Space : BoundsSpace) : null,
+            bounds = LocalGeometry ? new { x = FrozenGeometry ? geometry.X : VisualX, y = 32d, width = FrozenGeometry ? geometry.Width : VisualWidth, height = 32d } : null,
             role, native_id = new { kind = "fixture", value = RewriteSameWindowReference ? "new-" + id : id },
             available_actions = availableActions, states
         };

@@ -148,10 +148,21 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
                 await Kelpie.ExecutionTrace.ReportOverlayAsync(aim.Outcome, started, aim.Stage, aim.Reason);
                 stop.Token.ThrowIfCancellationRequested();
                 if (aim.Revoked) throw new OperationCanceledException("The authorized presentation was retired.", stop.Token);
-                var after = await VerifyWindowAsync(stop.Token);
-                if (aim.Sequence != 0 && after.ExactTitle != current.ExactTitle)
-                    throw new InvalidOperationException("The visual target changed before the authorized action.");
-                await MatchReferenceAsync(current, fresh, stop.Token);
+                if (aim.Sequence == 0)
+                {
+                    await VerifyWindowAsync(stop.Token);
+                    await MatchReferenceAsync(current, fresh, stop.Token);
+                }
+                else
+                {
+                    var (observed, confirmed) = await ReobserveAimAsync(current, fresh, stop.Token);
+                    bool moved = confirmed.Bounds != fresh.Bounds;
+                    if (moved) await overlay.InvalidateTargetAsync(geometryChanged: true);
+                    if (!overlay.AimEpochCurrent(aim))
+                        throw new OperationCanceledException("The authorized presentation was retired.", stop.Token);
+                    if (moved) aim = null;
+                    (current, fresh) = (observed, confirmed);
+                }
             }
 
             var command = action.Verb switch
@@ -258,6 +269,26 @@ public sealed class DesktopAdapter : IControlAdapter, IAsyncDisposable
         string? title = ReadString(window, "title");
         string? exact = Bounded(title) && title == before.ExactTitle && title == after.ExactTitle ? title : null;
         return new View(scope, revision, controls, Display(title, 180), exact);
+    }
+
+    private async Task<(View, Entry)> ReobserveAimAsync(View previous, Entry aimed, CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(3));
+        try
+        {
+            var observed = await RefreshAsync(previous.Session, deadline.Token, includeGeometry: true);
+            if (observed.ExactTitle != previous.ExactTitle ||
+                !observed.Entries.TryGetValue(aimed.Control.Id, out var confirmed) ||
+                confirmed.SourceTitle != aimed.SourceTitle || !SameControl(aimed.Control, confirmed.Control))
+                throw new InvalidOperationException("The visual target changed before the authorized action.");
+            await MatchReferenceAsync(observed, confirmed, deadline.Token);
+            return (observed, confirmed);
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            throw new InvalidOperationException("The visual target could not be reobserved in time.");
+        }
     }
 
     private async Task MatchReferenceAsync(View view, Entry entry, CancellationToken token)

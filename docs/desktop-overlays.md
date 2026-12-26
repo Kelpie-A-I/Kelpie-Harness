@@ -58,6 +58,8 @@ The local wire uses one bounded JSON array per line, sequential replies, and a t
 
 ### Optional motion protocol v2
 
+After a v2 painted arrival, the Harness takes one bounded read-only snapshot of the same authorized window and revalidates the element identity, state and window-local rectangle. Only the new qualified reference may be invoked. A layout-only move, resize or loss of local bounds clears the stale marker and suppresses the ripple without suppressing the independently authorized semantic action. An unconfirmed identity, changed window or observation timeout stops before input; there is no automatic re-aim or replay. V1 and indicator-only fallback do not add this snapshot.
+
 The GNOME bridge keeps the same D-Bus path and interface and pins the same unique Shell owner. `Version() = 1` is unchanged. An absent `MotionVersion` method selects v1; a supported `MotionVersion() = 2` selects `Open(2, …)` and a successful stdio `open` reply of `["ok", lease, 2]`. A refusal, disconnect or malformed response is not an invitation to downgrade or replay input. v1 remains badge/short-lived pin presentation, not an arrival or delivered-click guarantee. A companion may opt in using the same v2 open reply without changing its v1 startup handshake.
 
 For a motion lease, `Motion(s lease, u seq, s state, s phase, s pin, d x, d y, d width, d height, u aimSeq) → (s presentation, s reason)` replaces Update. Stdio uses the same argument order after `"motion"`. Sequence numbers are increasing per lease, including heartbeats.

@@ -95,7 +95,7 @@ internal sealed partial class OverlayPresentation
         finally { if (entered) gate.Release(); }
     }
 
-    internal async Task InvalidateTargetAsync()
+    internal async Task InvalidateTargetAsync(bool geometryChanged = false)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         deadline.CancelAfter(TimeSpan.FromMilliseconds(900));
@@ -107,11 +107,14 @@ internal sealed partial class OverlayPresentation
             {
                 await RecoverMotionAsync();
                 lock (sync)
-                    if (!retired) journal.Add(role, desired, "unavailable", actorNumber, "target", "revalidation_failed");
+                    if (!retired) journal.Add(role, desired, geometryChanged && !clearPending ? "indicator" : "unavailable",
+                        actorNumber, "target", geometryChanged ? "geometry_changed" : "revalidation_failed");
             }
         }
         finally { gate.Release(); }
     }
+
+    internal bool AimEpochCurrent(OverlayAim aim) => Current(aim.Epoch);
 
     private bool Current(long expected)
     {

@@ -170,9 +170,45 @@ internal static class OverlayMotionChecks
 
     internal static async Task Run(Action<bool, string> check)
     {
+        await Reflow(check);
         await Lifecycle(check);
         await Boundaries(check);
         await Matrices(check);
+    }
+
+    private static async Task Reflow(Action<bool, string> check)
+    {
+        foreach (bool sky in new[] { false, true })
+        foreach (var mode in new[] { "stable", "move", "resize", "lost_bounds", "identity", "timeout", "cancel", "pause" })
+        {
+            if (!sky && mode == "pause") continue;
+            await using var rig = new Rig(sky);
+            rig.Cli.FrozenGeometry = true;
+            using var cancel = new CancellationTokenSource();
+            rig.Wire.OnArrival = () =>
+            {
+                switch (mode)
+                {
+                    case "move": rig.Cli.VisualX += 64; break;
+                    case "resize": rig.Cli.VisualWidth += 8; break;
+                    case "lost_bounds": rig.Cli.BoundsSpace = "screen"; break;
+                    case "identity": rig.Cli.RewriteSameWindowReference = true; break;
+                    case "timeout": rig.Cli.BlockSnapshot = Signal(); break;
+                    case "cancel": rig.Cli.BlockSnapshot = Signal(); cancel.CancelAfter(80); break;
+                    case "pause": rig.Cli.NextSnapshot = () => { rig.Marker.State("paused"); rig.Marker.State("active"); }; break;
+                }
+            };
+            bool stopped = false;
+            try { await rig.Act(token: cancel.Token); }
+            catch (Exception ex) when (ex is InvalidOperationException or OperationCanceledException) { stopped = true; }
+            bool refused = mode is "identity" or "timeout" or "cancel" or "pause";
+            bool moved = mode is "move" or "resize" or "lost_bounds";
+            bool cleared = rig.Journal.Read().Events.Any(e => e is { Result: "indicator", Stage: "target", Reason: "geometry_changed" });
+            bool latest = rig.Cli.Actions.All(a => a.Arguments[1] == $"@{rig.Cli.LastRevision}:e1");
+            check(rig.Wire.Count("aim") == 1 && latest && stopped == refused && rig.Cli.Actions.Count == (refused ? 0 : 1) &&
+                rig.Wire.Pulses == (mode == "stable" ? 1 : 0) && rig.Wire.Anchored == (mode == "stable") && cleared == moved &&
+                (refused || rig.Cli.SnapshotCount == 3), $"Post-paint reobservation {sky}/{mode} never pulses stale geometry or repeats input");
+        }
     }
 
     private static async Task Lifecycle(Action<bool, string> check)
@@ -314,7 +350,7 @@ internal static class OverlayMotionChecks
                 "map" => ("map", "mapping_unverified"), "out_of_window" => ("map", "geometry_changed"),
                 _ => ("aim", failure)
             };
-            check(rig.Cli.Actions.Count == 1 && !rig.Wire.Anchored && rig.Wire.Pulses == 0 &&
+            check(rig.Cli.Actions.Count == 1 && rig.Cli.SnapshotCount == 2 && !rig.Wire.Anchored && rig.Wire.Pulses == 0 &&
                 rig.Journal.Read().Events.Any(e => (e.Stage, e.Reason) == expected), $"Badge matrix {sky}/{verb}/{failure}");
         }
         foreach (string? action in new[] { "click", "set-value", null })
